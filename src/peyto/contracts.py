@@ -23,6 +23,7 @@ __all__ = [
     "Forecaster",
     "InsufficientHistoryError",
     "LeakageError",
+    "check_future_coverage",
     "output_schema",
     "quantile_column",
     "value_columns",
@@ -130,6 +131,48 @@ class ForecastInputs:
     def horizon(self) -> int:
         """Number of target periods."""
         return len(self.targets)
+
+    @property
+    def future_steps_required(self) -> int:
+        """Steps a recursive model rolls through: ``max(steps_ahead)`` (gap included)."""
+        return self.steps_ahead[-1]
+
+
+_MAX_REPORTED = 10
+
+
+def check_future_coverage(inputs: ForecastInputs, columns: Sequence[str]) -> None:
+    """Check that ``inputs.future`` covers every series and step ``1..future_steps_required``.
+
+    The future frame is keyed by ``(series_id, h)``; a recursive model reads row ``h`` at
+    step ``h``, including the steps spent crossing the gap, so all of them must be present.
+
+    Args:
+        inputs: Forecast inputs; ``history`` defines the series, ``steps_ahead`` the steps.
+        columns: Covariate columns the model reads from the future frame.
+
+    Raises:
+        ValueError: If there is no future frame, key or covariate columns are missing, or
+            some ``(series_id, h)`` pairs are absent.
+    """
+    future = inputs.future
+    if future is None:
+        raise ValueError("inputs.future is required but missing")
+    missing_cols = [c for c in ("series_id", "h", *columns) if c not in future.column_names]
+    if missing_cols:
+        raise ValueError(f"future is missing required columns {missing_cols}")
+    present = set(zip(future["series_id"].to_pylist(), future["h"].to_pylist(), strict=True))
+    series = sorted(str(s) for s in set(inputs.history["series_id"].to_pylist()))
+    absent = [
+        (sid, h)
+        for sid in series
+        for h in range(1, inputs.future_steps_required + 1)
+        if (sid, h) not in present
+    ]
+    if absent:
+        shown = ", ".join(str(pair) for pair in absent[:_MAX_REPORTED])
+        more = f" (+{len(absent) - _MAX_REPORTED} more)" if len(absent) > _MAX_REPORTED else ""
+        raise ValueError(f"future lacks (series_id, h) rows: {shown}{more}")
 
 
 def quantile_column(q: float) -> str:
