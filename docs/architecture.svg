@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 830" role="img" aria-label="v0 architecture grouped by part. FastAPI writes specs and jobs to Postgres and promotes models in the MLflow registry. In the compute service, worker-exp trains and registers, worker-inf runs batch predictions, and serve answers online forecast requests; both inference processes load the pinned champion read-only. Feast serves historical point-in-time features offline and latest features online from a Postgres online store filled by materialization. The monitor writes metrics and sends alerts; every run emits OpenLineage events."><rect width="1240" height="830" fill="#0c1412"/><style>
+svg { color: #e6eee9; }
+.al { stroke:#ff6f59;stroke-width:1.6;fill:none }
+.bx { fill:rgba(255,255,255,.06);stroke:currentColor;stroke-width:1 }
+.db { fill:rgba(230,245,200,.16);stroke:#e6f5c8;stroke-width:1 }
+.dbo { fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4 }
+.hl { fill:#e6f5c8;stroke:#e6f5c8;stroke-width:1 }
+.ln { stroke:currentColor;stroke-width:1.4;fill:none }
+.m { font:12px ui-monospace,Menlo,monospace;fill:#cfe6c0 }
+.s { font:12.5px Inter,sans-serif;fill:#e6f5c8 }
+.sec { fill:rgba(255,255,255,.03);stroke:rgba(230,245,200,.55);stroke-width:1;stroke-dasharray:6 5 }
+.sl { font:600 12.5px Inter,sans-serif;fill:#e6f5c8;opacity:.85 }
+.t { font:700 15px "Inter Tight",Inter,sans-serif;fill:#fff }
+</style>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#e6f5c8"/></marker>
+<marker id="ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#ff6f59"/></marker>
+</defs>
+<rect class="sec" x="190" y="150" width="190" height="200" rx="14"/><text class="sl" x="204" y="338">Application + web server</text>
+<rect class="sec" x="440" y="20" width="456" height="590" rx="14"/><text class="sl" x="454" y="42">Compute service</text>
+<rect class="sec" x="944" y="20" width="276" height="150" rx="14"/><text class="sl" x="958" y="42">Lineage</text>
+<rect class="sec" x="944" y="210" width="276" height="400" rx="14"/><text class="sl" x="958" y="232">Feature store</text>
+<rect class="sec" x="20" y="360" width="150" height="250" rx="14"/><text class="sl" x="34" y="382">Monitoring</text>
+<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — Postgres (local Docker now, VM later)</text>
+<rect class="sec" x="20" y="20" width="400" height="110" rx="14"/><text class="sl" x="34" y="42">Scheduler — optional profile (Prefect), or cron</text>
+<rect class="bx" x="35" y="52" width="140" height="66" rx="10" style="stroke-dasharray:5 4"/>
+<text class="t" x="105" y="79" text-anchor="middle">prefect-server</text>
+<text class="s" x="105" y="101" text-anchor="middle">UI · schedules</text>
+<rect class="bx" x="205" y="52" width="160" height="66" rx="10" style="stroke-dasharray:5 4"/>
+<text class="t" x="285" y="79" text-anchor="middle">scheduler</text>
+<text class="s" x="285" y="101" text-anchor="middle">fires chains</text>
+<line class="ln" x1="205" y1="85" x2="177" y2="85" marker-end="url(#ah)"/>
+<line class="ln" x1="285" y1="118" x2="285" y2="188" marker-end="url(#ah)"/>
+<text class="s" x="293" y="142">POST /v1/chains</text>
+<rect class="bx" x="30" y="205" width="130" height="70" rx="10"/>
+<text class="t" x="95" y="234" text-anchor="middle">Clients</text>
+<text class="s" x="95" y="256" text-anchor="middle">users · CI</text>
+<rect class="bx" x="205" y="190" width="160" height="100" rx="10"/>
+<text class="t" x="285" y="218" text-anchor="middle">api</text>
+<text class="s" x="285" y="242" text-anchor="middle">FastAPI + Uvicorn</text>
+<text class="m" x="285" y="264" text-anchor="middle">specs · runs · jobs</text>
+<rect class="hl" x="460" y="190" width="170" height="100" rx="10"/>
+<text class="t" x="545" y="218" text-anchor="middle" style="fill:#00463c">Model registry</text>
+<text class="s" x="545" y="242" text-anchor="middle" style="fill:#00463c">MLflow server</text>
+<text class="m" x="545" y="264" text-anchor="middle" style="fill:#00463c">@challenger → @champion</text>
+<rect class="bx" x="720" y="60" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="88" text-anchor="middle">worker-exp</text>
+<text class="s" x="800" y="112" text-anchor="middle">backtest · train</text>
+<text class="m" x="800" y="134" text-anchor="middle">queue: experiment</text>
+<rect class="bx" x="720" y="320" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="348" text-anchor="middle">serve</text>
+<text class="s" x="800" y="372" text-anchor="middle">online forecasts</text>
+<text class="m" x="800" y="394" text-anchor="middle">:8001 · read-only</text>
+<rect class="bx" x="720" y="480" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="508" text-anchor="middle">worker-inf</text>
+<text class="s" x="800" y="532" text-anchor="middle">batch · materialize</text>
+<text class="m" x="800" y="554" text-anchor="middle">queue: inference</text>
+<rect class="bx" x="960" y="65" width="240" height="90" rx="10"/>
+<text class="t" x="1080" y="92" text-anchor="middle">OpenLineage client</text>
+<text class="s" x="1080" y="114" text-anchor="middle">→ Marquez (optional UI)</text>
+<text class="m" x="1080" y="136" text-anchor="middle">jobs · runs · datasets</text>
+<rect class="bx" x="1000" y="250" width="204" height="100" rx="10"/>
+<text class="t" x="1102" y="278" text-anchor="middle">Feast · offline</text>
+<text class="s" x="1102" y="302" text-anchor="middle">point-in-time joins</text>
+<text class="m" x="1102" y="324" text-anchor="middle">historical features</text>
+<rect class="bx" x="1000" y="460" width="204" height="100" rx="10"/>
+<text class="t" x="1102" y="488" text-anchor="middle">Feast · online</text>
+<text class="s" x="1102" y="512" text-anchor="middle">latest values by key</text>
+<text class="m" x="1102" y="534" text-anchor="middle">Postgres online store</text>
+<rect class="bx" x="35" y="395" width="120" height="65" rx="10" style="stroke:#ff6f59"/>
+<text class="t" x="95" y="422" text-anchor="middle">Alerts</text>
+<text class="s" x="95" y="444" text-anchor="middle">Slack / email</text>
+<rect class="bx" x="35" y="500" width="120" height="85" rx="10"/>
+<text class="t" x="95" y="527" text-anchor="middle">monitor</text>
+<text class="s" x="95" y="549" text-anchor="middle">checks · evaluate</text>
+<text class="m" x="95" y="569" text-anchor="middle">queue: monitoring</text>
+<rect class="db" x="30" y="690" width="130" height="90" rx="10"/>
+<text class="t" x="95" y="716" text-anchor="middle">forecast_app</text>
+<text class="t" x="95" y="736" text-anchor="middle">.monitoring</text>
+<text class="s" x="95" y="760" text-anchor="middle">checks · accuracy</text>
+<rect class="db" x="205" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="285" y="722" text-anchor="middle">forecast_app.core</text>
+<text class="s" x="285" y="746" text-anchor="middle">specs · jobs · runs</text>
+<rect class="db" x="465" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="545" y="722" text-anchor="middle">mlflow DB</text>
+<text class="s" x="545" y="746" text-anchor="middle">runs · versions</text>
+<text class="s" x="545" y="766" text-anchor="middle">+ artifact volume</text>
+<rect class="db" x="720" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="800" y="722" text-anchor="middle">forecast schema</text>
+<text class="s" x="800" y="746" text-anchor="middle">forecasts · staging</text>
+<rect class="dbo" x="900" y="690" width="104" height="90" rx="10"/>
+<text class="t" x="952" y="722" text-anchor="middle">marquez</text>
+<text class="s" x="952" y="746" text-anchor="middle">optional</text>
+<rect class="db" x="1024" y="690" width="156" height="90" rx="10"/>
+<text class="t" x="1102" y="722" text-anchor="middle">feast DB</text>
+<text class="s" x="1102" y="746" text-anchor="middle">registry · offline</text>
+<text class="s" x="1102" y="766" text-anchor="middle">+ online tables</text>
+<line class="ln" x1="160" y1="240" x2="203" y2="240" marker-end="url(#ah)"/>
+<text class="s" x="181" y="231" text-anchor="middle">REST</text>
+<line class="ln" x1="285" y1="290" x2="285" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="293" y="540">insert spec / job</text>
+<line class="ln" x1="365" y1="240" x2="458" y2="240" marker-end="url(#ah)"/>
+<text class="s" x="410" y="231" text-anchor="middle">promote</text>
+<path class="ln" d="M720 110 L545 110 L545 188" marker-end="url(#ah)"/>
+<text class="s" x="632" y="100" text-anchor="middle">register @challenger</text>
+<path class="ln" d="M720 370 L650 370 L650 228 L632 228" marker-end="url(#ah)"/>
+<path class="ln" d="M720 530 L670 530 L670 262 L632 262" marker-end="url(#ah)"/>
+<text class="s" x="678" y="455">both load @champion</text>
+<line class="ln" x1="545" y1="290" x2="545" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="553" y="632">backend + artifacts</text>
+<line class="ln" x1="800" y1="580" x2="800" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="808" y="632">write forecasts</text>
+<line class="ln" x1="880" y1="110" x2="958" y2="110" marker-end="url(#ah)"/>
+<text class="s" x="920" y="101" text-anchor="middle">events</text>
+<line class="ln" x1="896" y1="300" x2="998" y2="300" marker-end="url(#ah)"/>
+<text class="s" x="972" y="291" text-anchor="middle">offline</text>
+<path class="ln" d="M880 370 L920 370 L920 510 L998 510" marker-end="url(#ah)"/>
+<text class="s" x="950" y="501">online</text>
+<line class="ln" x1="1102" y1="350" x2="1102" y2="458" marker-end="url(#ah)"/>
+<text class="s" x="1110" y="409">materialize</text>
+<line class="ln" x1="1102" y1="560" x2="1102" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="1094" y="632" text-anchor="end">all feast tables</text>
+<line class="al" x1="95" y1="500" x2="95" y2="462" marker-end="url(#ahc)"/>
+<line class="ln" x1="95" y1="585" x2="95" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="103" y="632">accuracy + checks</text>
+</svg>
