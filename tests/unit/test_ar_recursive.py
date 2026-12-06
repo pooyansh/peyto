@@ -40,16 +40,6 @@ def _model(lags: int = 1) -> ARRecursive:
     return ARRecursive(ARRecursiveParams(lags=lags))
 
 
-def test_recovers_ar1_coefficient_and_propagates_phi_power() -> None:
-    values = _ar1()
-    inputs = _inputs(values, horizon=4)
-    model = _model().fit(inputs)
-    assert model.coefficients[0] == pytest.approx(_PHI, abs=1e-9)
-    mean = model.predict(inputs, quantiles=_QS).table["mean"].to_numpy()
-    expected = [_MU + _PHI**h * (values[-1] - _MU) for h in range(1, 5)]
-    np.testing.assert_allclose(mean, expected, rtol=1e-9)
-
-
 def test_gap_forecast_equals_tail_of_no_gap_forecast() -> None:
     inputs0 = make_inputs(n_series=3, n_periods=60, horizon=5, gap=0)
     inputs2 = make_inputs(n_series=3, n_periods=60, horizon=3, gap=2)
@@ -62,16 +52,17 @@ def test_gap_forecast_equals_tail_of_no_gap_forecast() -> None:
 
 
 def test_recursion_feeds_back_its_own_prediction() -> None:
-    model = _model().fit(_inputs(_ar1(), horizon=1))
-    spiked = [*_ar1(10), 100.0]
+    model = _model().fit(_inputs(_noisy_ar1(100), horizon=1))
+    spiked = [*_noisy_ar1(30), 100.0]
     out = model.predict(_inputs(spiked, horizon=3), quantiles=_QS).table["mean"].to_numpy()
-    level = float(np.mean(spiked))
     coef, intercept = model.coefficients[0], model.intercept
-    step1 = level + intercept + coef * (spiked[-1] - level)
-    step2 = level + intercept + coef * (out[0] - level)  # uses prediction, not an actual
-    assert out[0] == pytest.approx(step1)
-    assert out[1] == pytest.approx(step2)
-    assert out[1] != pytest.approx(level + intercept + coef * (spiked[-1] - level))
+    window = 16  # level window: mean of the 16 values before each point
+    values = list(spiked)
+    for _ in range(3):
+        level = float(np.mean(values[-window:]))
+        values.append(level + intercept + coef * (values[-1] - level))
+    np.testing.assert_allclose(out, values[-3:], rtol=1e-12)
+    assert out[0] != pytest.approx(out[1])
 
 
 def test_save_load_round_trip(tmp_path: Path) -> None:
@@ -115,3 +106,67 @@ def test_declared_capabilities() -> None:
     assert caps.requires_fit and caps.deterministic and caps.global_model
     assert not (caps.past_covariates or caps.future_covariates or caps.static_covariates)
     assert (ARRecursive.name, ARRecursive.version) == ("ar_recursive", "0.1.0")
+
+
+def _noisy_ar1(n: int, seed: int = 3) -> list[float]:
+    rng = np.random.default_rng(seed)
+    values = [_MU]
+    for _ in range(n - 1):
+        values.append(_MU + _PHI * (values[-1] - _MU) + rng.normal(0.0, 0.5))
+    return values
+
+
+def test_forecast_does_not_depend_on_history_window_length() -> None:
+    values = _noisy_ar1(200)
+    full = _inputs(values, horizon=5, gap=1)
+    model = _model(lags=3).fit(full)
+    tail = ForecastInputs(
+        history=full.history.slice(full.history.num_rows - 64),
+        origin=full.origin,
+        targets=full.targets,
+        steps_ahead=full.steps_ahead,
+    )
+    long_out = model.predict(full, quantiles=_QS).table
+    short_out = model.predict(tail, quantiles=_QS).table
+    np.testing.assert_allclose(
+        short_out["mean"].to_numpy(), long_out["mean"].to_numpy(), rtol=1e-12
+    )
+
+
+def test_noisy_ar1_coefficient_is_close_to_phi() -> None:
+    model = _model().fit(_inputs(_noisy_ar1(2000), horizon=1))
+    assert model.coefficients[0] == pytest.approx(_PHI, abs=0.1)
+
+
+def test_explosive_training_series_gives_finite_long_rollout() -> None:
+    explosive = [1.5**t for t in range(30)]
+    inputs = _inputs(explosive, horizon=500)
+    model = _model(lags=2).fit(inputs)
+    assert model.stationarity_adjusted
+    companion = np.zeros((2, 2))
+    companion[0] = model.coefficients
+    companion[1, 0] = 1.0
+    assert np.abs(np.linalg.eigvals(companion)).max() <= 0.999 + 1e-12
+    mean = model.predict(inputs, quantiles=_QS).table["mean"].to_numpy()
+    assert np.isfinite(mean).all()
+
+
+def test_stable_fit_is_not_adjusted_and_flag_is_saved(tmp_path: Path) -> None:
+    model = _model().fit(_inputs(_noisy_ar1(300), horizon=1))
+    assert not model.stationarity_adjusted
+    manifest = model.save(str(tmp_path))
+    assert manifest.extra["stationarity_adjusted"] is False
+
+
+def test_adjusted_flag_survives_save_load(tmp_path: Path) -> None:
+    model = _model(lags=2).fit(_inputs([1.5**t for t in range(30)], horizon=1))
+    restored = ARRecursive.load(str(tmp_path), model.save(str(tmp_path)))
+    assert restored.stationarity_adjusted
+
+
+def test_load_rejects_coefficient_length_mismatch(tmp_path: Path) -> None:
+    model = _model(lags=3).fit(_inputs(_noisy_ar1(100), horizon=1))
+    manifest = model.save(str(tmp_path))
+    (tmp_path / "params.json").write_text('{"lags": 2}', encoding="utf-8")
+    with pytest.raises(ValueError, match="coef"):
+        ARRecursive.load(str(tmp_path), manifest)

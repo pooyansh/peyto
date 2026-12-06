@@ -89,7 +89,7 @@ def _inputs(
         ids += [sid] * len(vals)
         ds += [start + timedelta(days=i) for i in range(len(vals))]
         ys += vals
-    n = len(next(iter(values.values())))
+    n = max(len(v) for v in values.values())
     first = n + gap
     return ForecastInputs(
         history=history_table(ids, ds, ys),
@@ -197,3 +197,55 @@ class _Leveled(_Drift):
 def test_levels_are_removed_then_restored() -> None:
     out = _Leveled().predict(_inputs({"a": [7.0, 9.0, 12.0]}, horizon=2))
     assert out.table["mean"].to_pylist() == [13.0, 14.0]
+
+
+def test_future_series_not_in_history_is_ignored() -> None:
+    extra = pa.table(
+        {
+            "series_id": ["ghost"] * 3,
+            "h": pa.array([1, 2, 3], pa.int32()),
+            "x": [9.0, 9.0, 9.0],
+        }
+    )
+    future = pa.concat_tables([_future(3), extra])
+    inputs = _inputs({"a": [0.0, 0.0], "b": [5.0, 5.0]}, horizon=2, gap=1, future=future)
+    out = _DriftX().predict(inputs).table.to_pydict()
+    assert out["series_id"] == ["a", "a", "b", "b"]
+    assert out["mean"] == [302.0, 603.0, 307.0, 608.0]
+
+
+class _DriftLag(_Drift):
+    """Residuals only where a full lag window exists (empty for series of ``lag`` rows)."""
+
+    def _one_step_residuals(self, series: Sequence[Floats]) -> list[Floats]:
+        return [s[2:] - s[1:-1] - 1.0 for s in series]
+
+
+def test_series_with_too_few_residuals_uses_pooled_spread() -> None:
+    long = [0.0, 1.0, 3.0, 4.0, 6.0, 7.0, 9.0, 10.0]
+    inputs = _inputs({"a": [0.0, 1.0], "b": long}, horizon=2)
+    out = _DriftLag().predict(inputs, quantiles=_QS).table.to_pydict()
+    resid = np.diff(long)[1:] - 1.0
+    lo, hi = np.quantile(resid, [0.1, 0.9])
+    assert lo < hi
+    for sid, h, mean, q10, q90 in zip(
+        out["series_id"], out["h"], out["mean"], out["q10"], out["q90"], strict=True
+    ):
+        assert q10 == pytest.approx(mean + lo * np.sqrt(h)), sid
+        assert q90 == pytest.approx(mean + hi * np.sqrt(h)), sid
+
+
+def test_series_with_min_residuals_keeps_own_spread() -> None:
+    own = [0.0, 1.0, 3.0, 4.0]  # lag 2 + 2 residual rows -> own spread, not pooled
+    other = [0.0, 5.0, 5.0, 10.0, 10.0, 15.0]
+    out = _DriftLag().predict(_inputs({"a": own, "b": other}, horizon=1), quantiles=_QS)
+    rows = out.table.to_pydict()
+    resid = np.diff(own)[1:] - 1.0
+    lo, hi = np.quantile(resid, [0.1, 0.9])
+    assert rows["q10"][0] == pytest.approx(rows["mean"][0] + lo)
+    assert rows["q90"][0] == pytest.approx(rows["mean"][0] + hi)
+
+
+def test_no_residuals_anywhere_raises_insufficient_history() -> None:
+    with pytest.raises(InsufficientHistoryError, match="residual"):
+        _DriftLag().predict(_inputs({"a": [0.0, 1.0], "b": [3.0, 4.0]}), quantiles=_QS)

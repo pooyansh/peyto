@@ -20,6 +20,39 @@ __all__ = ["ARRecursive", "ARRecursiveParams"]
 _PARAMS_FILE = "params.json"
 _COEF_FILE = "coefficients.json"
 _MAX_LAGS = 64
+_LEVEL_WINDOW = 16
+_STATIONARY_TOL = 1e-9
+_TARGET_RADIUS = 0.999
+
+
+def _spectral_radius(coef: Floats) -> float:
+    """Largest eigenvalue modulus of the AR companion matrix (lag 1 first)."""
+    lags = len(coef)
+    companion = np.zeros((lags, lags))
+    companion[0] = coef
+    if lags > 1:
+        companion[1:, :-1] = np.eye(lags - 1)
+    return float(np.abs(np.linalg.eigvals(companion)).max())
+
+
+def _make_stationary(coef: Floats) -> tuple[Floats, bool]:
+    """Shrink ``coef`` until the AR polynomial is stationary.
+
+    A fit is accepted when every companion eigenvalue has modulus below ``1 - 1e-9``.
+    Otherwise ``phi_i`` is replaced by ``phi_i * s**i``, which scales every root of the
+    companion matrix by ``s``, with ``s = 0.999 / radius`` so the spectral radius becomes 0.999.
+
+    Returns:
+        The (possibly shrunk) coefficients and whether they were adjusted.
+    """
+    radius = _spectral_radius(coef)
+    if radius < 1.0 - _STATIONARY_TOL:
+        return coef, False
+    factor = _TARGET_RADIUS / radius
+    shrunk = coef * factor ** np.arange(1, len(coef) + 1)
+    while _spectral_radius(shrunk) > _TARGET_RADIUS:  # guard against rounding
+        shrunk = shrunk * (1.0 - 1e-6) ** np.arange(1, len(coef) + 1)
+    return shrunk, True
 
 
 class ARRecursiveParams(BaseModel):
@@ -33,14 +66,21 @@ class ARRecursiveParams(BaseModel):
 class ARRecursive(RecursiveForecaster):
     """Global AR(``lags``) model rolled recursively over gap and horizon.
 
-    Every series is demeaned by the mean of the history it is given (at fit time its
-    training history, at predict time the provided history window). One coefficient vector
-    plus a shared intercept is fitted by least squares across all series on the demeaned
-    values: ``z[t] = c + sum_i phi_i z[t - i]``. Forecasts roll the recursion forward, feeding
-    each prediction back as the newest lag, and add the series mean back.
+    The level of a point is the mean of the ``W = max(lags, 16)`` values before it, in fit
+    and in predict alike: at fit time every training point is demeaned by its own trailing
+    window, at predict time every rolled step by the mean of the last ``W`` values (observed
+    or predicted). A forecast therefore depends only on the last ``W`` history rows, not on
+    how many rows are passed. One coefficient vector plus a shared intercept is fitted by
+    least squares across all series: ``y[t] - m[t] = c + sum_i phi_i (y[t - i] - m[t])``
+    with ``m[t]`` the trailing mean; forecasts add ``m[t]`` back.
+
+    After the least-squares fit the AR polynomial is checked for stationarity (companion
+    eigenvalues strictly inside the unit circle, tolerance ``1e-9``). If it is not, the
+    coefficients are shrunk (``phi_i * s**i``) until the spectral radius is 0.999;
+    :attr:`stationarity_adjusted` and the saved manifest (``extra``) record this.
 
     ``capabilities.max_lag`` is the parameter upper bound (64), so synthetic inputs are
-    always long enough; the instance requires ``params.lags`` values per series.
+    always long enough; the instance requires ``max(params.lags, 16)`` values per series.
     """
 
     name: ClassVar[str] = "ar_recursive"
@@ -62,6 +102,12 @@ class ARRecursive(RecursiveForecaster):
         self.params = params if params is not None else ARRecursiveParams()
         self._coef: Floats | None = None
         self._intercept = 0.0
+        self._adjusted = False
+
+    @property
+    def stationarity_adjusted(self) -> bool:
+        """True if the fitted coefficients were shrunk to make the AR polynomial stationary."""
+        return self._adjusted
 
     @property
     def coefficients(self) -> Floats:
@@ -83,19 +129,22 @@ class ARRecursive(RecursiveForecaster):
             raise RuntimeError("model is not fitted; call fit() first")
         return self._coef
 
-    def _lag_window(self) -> int:
-        return self.params.lags
+    def _level_window(self) -> int:
+        return max(self.params.lags, _LEVEL_WINDOW)
 
-    def _levels(self, series: Sequence[Floats]) -> Floats:
-        return np.array([float(s.mean()) if len(s) else 0.0 for s in series])
+    def _lag_window(self) -> int:
+        return self._level_window()
 
     def _design(self, values: Floats) -> tuple[Floats, Floats]:
-        """Lag matrix (lag 1 first) and targets of one series; empty if too short."""
-        lags = self.params.lags
-        if len(values) <= lags:
+        """Level-removed lag matrix (lag 1 first) and targets; empty if too short."""
+        lags, width = self.params.lags, self._level_window()
+        if len(values) <= width:
             return np.empty((0, lags)), np.empty(0)
-        windows = sliding_window_view(values, lags + 1)
-        return windows[:, :lags][:, ::-1], windows[:, lags]
+        windows = sliding_window_view(values, width + 1)
+        prior = windows[:, :width]
+        level = prior.mean(axis=1)
+        x = prior[:, width - lags :][:, ::-1] - level[:, None]
+        return x, windows[:, width] - level
 
     def _fit_one_step(self, series: Sequence[Floats], seed: int | None) -> None:
         designs = [self._design(s) for s in series]
@@ -103,18 +152,20 @@ class ARRecursive(RecursiveForecaster):
         y = np.concatenate([d[1] for d in designs]) if designs else np.empty(0)
         if len(y) == 0:
             raise InsufficientHistoryError(
-                f"no series has more than {self.params.lags} rows; cannot fit AR"
+                f"no series has more than {self._level_window()} rows; cannot fit AR"
             )
         design = np.column_stack([x, np.ones(len(y))])
         solution, *_ = np.linalg.lstsq(design, y, rcond=None)
-        self._coef = solution[:-1].copy()
+        self._coef, self._adjusted = _make_stationary(solution[:-1])
         self._intercept = float(solution[-1])
 
     def _predict_step(
         self, windows: Floats, future: Mapping[str, Floats] | None, step: int
     ) -> Floats:
         coef = self._fitted()
-        return windows[:, ::-1] @ coef + self._intercept
+        level = windows.mean(axis=1)
+        recent = windows[:, windows.shape[1] - self.params.lags :][:, ::-1]
+        return level + (recent - level[:, None]) @ coef + self._intercept
 
     def _one_step_residuals(self, series: Sequence[Floats]) -> list[Floats]:
         coef = self._fitted()
@@ -135,13 +186,18 @@ class ARRecursive(RecursiveForecaster):
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         (path / _PARAMS_FILE).write_text(json.dumps(dumped), encoding="utf-8")
-        state = {"coef": coef.tolist(), "intercept": self._intercept}
+        state = {
+            "coef": coef.tolist(),
+            "intercept": self._intercept,
+            "stationarity_adjusted": self._adjusted,
+        }
         (path / _COEF_FILE).write_text(json.dumps(state), encoding="utf-8")
         return ArtifactManifest(
             files={"params": _PARAMS_FILE, "coefficients": _COEF_FILE},
             plugin=self.name,
             plugin_version=self.version,
             params=dumped,
+            extra={"stationarity_adjusted": self._adjusted},
         )
 
     @classmethod
@@ -153,6 +209,10 @@ class ARRecursive(RecursiveForecaster):
         )
         state = json.loads((path / manifest.files["coefficients"]).read_text("utf-8"))
         model = cls(params)
-        model._coef = np.asarray(state["coef"], dtype=np.float64)
+        coef = np.asarray(state["coef"], dtype=np.float64)
+        if coef.shape != (params.lags,):
+            raise ValueError(f"coef has {coef.size} entries, params.lags is {params.lags}")
+        model._coef = coef
         model._intercept = float(state["intercept"])
+        model._adjusted = bool(state.get("stationarity_adjusted", False))
         return model

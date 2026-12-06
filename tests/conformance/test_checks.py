@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+from collections.abc import Mapping
+from typing import ClassVar
+
+import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from broken_plugins import (
     CrossingQuantiles,
@@ -21,9 +27,11 @@ from peyto.conformance import (
     check_roundtrip,
     run_conformance,
 )
-from peyto.contracts import Forecaster
+from peyto.contracts import Capabilities, Forecaster, ForecastInputs, ForecastOutput
+from peyto.plugins._series import Floats
 from peyto.plugins.ar_recursive import ARRecursive
 from peyto.plugins.seasonal_naive import SeasonalNaive
+from peyto.testing import make_inputs
 
 ALL_CHECKS = set(CHECK_NAMES)
 PREREQUISITE_REASON = "prerequisite failed: deterministic"
@@ -103,3 +111,63 @@ def test_malformed_plugin_is_reported_not_raised() -> None:
 
 def test_check_names_include_gap_consistency() -> None:
     assert "gap_consistency" in CHECK_NAMES
+
+
+class _JitteredNaive(SeasonalNaive):
+    """Non-deterministic: a tiny fresh shift on every value column per predict call."""
+
+    capabilities: ClassVar[Capabilities] = dataclasses.replace(
+        SeasonalNaive.capabilities, deterministic=False
+    )
+    _calls = 0
+
+    def predict(
+        self, inputs: ForecastInputs, *, quantiles: tuple[float, ...] = (0.5,)
+    ) -> ForecastOutput:  # type: ignore[override]
+        out = super().predict(inputs, quantiles=quantiles)
+        type(self)._calls += 1
+        shift = pa.scalar(1e-9 * type(self)._calls)
+        table = out.table
+        for name in ("mean", *[c for c in table.column_names if c.startswith("q")]):
+            idx = table.schema.get_field_index(name)
+            table = table.set_column(idx, name, pc.add(table[name], shift))
+        return ForecastOutput(table, out.quantiles)
+
+
+def test_gap_consistency_uses_tolerance_for_non_deterministic_plugin() -> None:
+    report = run_conformance(_JitteredNaive)
+    assert report.failed == {}, report.failed
+    assert "gap_consistency" in report.passed
+
+
+class _ARWithX(ARRecursive):
+    capabilities: ClassVar[Capabilities] = dataclasses.replace(
+        ARRecursive.capabilities, future_covariates=True
+    )
+    future_columns: ClassVar[tuple[str, ...]] = ("x",)
+
+    def _predict_step(
+        self, windows: Floats, future: Mapping[str, Floats] | None, step: int
+    ) -> Floats:
+        assert future is not None
+        return super()._predict_step(windows, None, step) + 0.5 * future["x"]
+
+
+def test_future_covariate_plugin_passes_whole_gate() -> None:
+    report = run_conformance(_ARWithX)
+    assert report.failed == {}, report.failed
+    assert report.skipped == {}
+    assert set(report.passed) == ALL_CHECKS
+
+
+def test_future_covariate_is_really_used() -> None:
+    inputs = make_inputs(n_periods=60, horizon=3, gap=1, future_columns=("x",))
+    assert inputs.future is not None
+    shifted_future = inputs.future.set_column(
+        inputs.future.schema.get_field_index("x"), "x", pc.add(inputs.future["x"], 1.0)
+    )
+    shifted = dataclasses.replace(inputs, future=shifted_future)
+    model = _ARWithX().fit(inputs)
+    a = model.predict(inputs).table["mean"].to_pylist()
+    b = model.predict(shifted).table["mean"].to_pylist()
+    assert a != b

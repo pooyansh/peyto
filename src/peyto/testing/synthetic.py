@@ -12,7 +12,7 @@ import pyarrow as pa
 from peyto.contracts import TS_UTC, ForecastInputs
 from peyto.testing.calendars import weekdays
 from peyto.timegrid import CalendarGrid, TimeGrid, last_complete, target_periods
-from peyto.timegrid.period import previous_periods
+from peyto.timegrid.period import next_periods, previous_periods
 
 __all__ = ["default_grid", "history_table", "make_inputs"]
 
@@ -70,6 +70,7 @@ def make_inputs(
     seed: int = 0,
     zero: bool = False,
     extra_covariate: bool = False,
+    future_columns: Sequence[str] = (),
 ) -> ForecastInputs:
     """Build ``ForecastInputs`` with a seasonal-plus-noise history on ``grid``.
 
@@ -84,6 +85,10 @@ def make_inputs(
         seed: Seed for the noise.
         zero: Make ``y`` all zeros.
         extra_covariate: Add an undeclared random float column ``x_undeclared``.
+        future_columns: Names of future covariate columns. When non-empty, ``future`` is a
+            frame keyed by ``(series_id, h)`` covering steps ``1..gap+horizon`` (gap steps
+            included) with the period start ``ds`` of each step and deterministic values that
+            depend only on series, step and column, never on ``seed`` or ``n_periods``.
 
     Raises:
         ValueError: If the grid has fewer than ``n_periods`` periods up to the origin.
@@ -113,4 +118,24 @@ def make_inputs(
         targets=tuple(p.start for p in targets),
         steps_ahead=tuple(range(gap + 1, gap + horizon + 1)),
         tz=grid.tz.key,
+        future=_future_table(grid, origin.start, n_series, gap + horizon, future_columns),
     )
+
+
+def _future_table(
+    grid: TimeGrid, origin: datetime, n_series: int, n_steps: int, columns: Sequence[str]
+) -> pa.Table | None:
+    """Future frame ``(series_id, h, ds, *columns)`` for steps ``1..n_steps``, or None."""
+    if not columns:
+        return None
+    starts = [p.start for p in next_periods(grid, origin, n_steps)]
+    steps = np.arange(1, n_steps + 1)
+    data: dict[str, pa.Array[Any]] = {
+        "series_id": pa.array(np.repeat([f"s{i}" for i in range(n_series)], n_steps), pa.string()),
+        "h": pa.array(np.tile(steps, n_series), pa.int32()),
+        "ds": pa.array(starts * n_series, TS_UTC),
+    }
+    series_index = np.repeat(np.arange(n_series), n_steps)
+    for j, name in enumerate(columns):
+        data[name] = pa.array(np.sin(0.7 * np.tile(steps, n_series) + series_index + 1.3 * j))
+    return pa.table(data)

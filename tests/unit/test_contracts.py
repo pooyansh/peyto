@@ -298,3 +298,29 @@ def test_future_coverage_requires_key_columns() -> None:
     future = _future(range(1, 5)).drop_columns(["h"])
     with pytest.raises(ValueError, match="'h'"):
         check_future_coverage(_with_future(future), ["x"])
+
+
+def test_future_coverage_rejects_null_covariate_naming_pair() -> None:
+    future = _future(range(1, 5))
+    xs = future["x"].to_pylist()
+    xs[1] = None
+    future = future.set_column(2, "x", pa.array(xs, pa.float64()))
+    with pytest.raises(ValueError, match=r"null.*'x'.*\('a', 2\)"):
+        check_future_coverage(_with_future(future), ["x"])
+
+
+@pytest.mark.parametrize("column", ["series_id", "h"])
+def test_future_coverage_rejects_null_keys(column: str) -> None:
+    future = _future(range(1, 5))
+    values = future[column].to_pylist()
+    values[0] = None
+    idx = future.schema.get_field_index(column)
+    future = future.set_column(idx, column, pa.array(values, future.schema.field(column).type))
+    with pytest.raises(ValueError, match=f"null.*'{column}'"):
+        check_future_coverage(_with_future(future), ["x"])
+
+
+def test_future_coverage_rejects_duplicate_keys_naming_pair() -> None:
+    future = pa.concat_tables([_future(range(1, 5)), _future(range(3, 4))])
+    with pytest.raises(ValueError, match=r"duplicate.*\('a', 3\)"):
+        check_future_coverage(_with_future(future), ["x"])

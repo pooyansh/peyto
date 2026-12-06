@@ -3,13 +3,15 @@
 Plugins are instantiated with no arguments (default params), so every plugin must be
 constructible and usable with defaults. Synthetic inputs are sized from the plugin's
 declared capabilities (min_history, max_lag, max_horizon) so a correct plugin is never
-failed for inputs it never claimed to support.
+failed for inputs it never claimed to support. A plugin declaring ``future_covariates``
+also gets a synthetic future frame for the columns in its ``future_columns`` class
+attribute (see ``RecursiveForecaster``), covering steps ``1..gap+H``.
 """
 
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
@@ -94,6 +96,7 @@ def _build(
     gap: int,
     zero: bool = False,
     extra_covariate: bool = False,
+    future_columns: Sequence[str] = (),
 ) -> ForecastInputs:
     """Synthetic inputs on the ``kind`` grid; same ``history`` gives the same origin and data."""
     if kind == "daily":
@@ -105,6 +108,7 @@ def _build(
             gap=gap,
             zero=zero,
             extra_covariate=extra_covariate,
+            future_columns=future_columns,
         )
     return make_inputs(
         FixedGrid(timedelta(minutes=10), "UTC"),
@@ -116,7 +120,15 @@ def _build(
         data_lag=_FIXED_LAG,
         zero=zero,
         extra_covariate=extra_covariate,
+        future_columns=future_columns,
     )
+
+
+def _declared_future_columns(caps: Capabilities, plugin_cls: type[Forecaster]) -> tuple[str, ...]:
+    """Future columns the plugin reads: its ``future_columns`` class attribute, if declared."""
+    if not caps.future_covariates:
+        return ()
+    return tuple(getattr(plugin_cls, "future_columns", ()))
 
 
 def _variants(
@@ -128,6 +140,7 @@ def _variants(
 ) -> list[tuple[str, ForecastInputs]]:
     caps = plugin_cls.capabilities
     history = n_periods if n_periods is not None else _sized_periods(caps)
+    future_columns = _declared_future_columns(caps, plugin_cls)
     return [
         (
             f"{kind}/gap={gap}",
@@ -138,6 +151,7 @@ def _variants(
                 gap=gap,
                 zero=zero,
                 extra_covariate=extra_covariate,
+                future_columns=future_columns,
             ),
         )
         for gap in _GAPS
@@ -297,7 +311,8 @@ def check_gap_consistency(plugin_cls: type[Forecaster], fixture: _Fixture | None
 
     The gap is rolled through, not published: for the same origin and history, steps
     ``gap+1..gap+H`` must be identical whether they were requested with a gap or as the
-    tail of a no-gap forecast (means and quantiles, exactly).
+    tail of a no-gap forecast (means and quantiles): exactly for deterministic plugins,
+    within tolerance otherwise.
     """
     fixture = fixture or _Fixture(plugin_cls)
     caps = plugin_cls.capabilities
@@ -308,11 +323,17 @@ def check_gap_consistency(plugin_cls: type[Forecaster], fixture: _Fixture | None
             continue
         kind = label.split("/")[0]
         # Sized so gap + H stays within max_horizon, exactly like the gap variant itself.
-        no_gap = _build(kind, history, horizon=gap + inputs.horizon, gap=0)
+        no_gap = _build(
+            kind,
+            history,
+            horizon=gap + inputs.horizon,
+            gap=0,
+            future_columns=_declared_future_columns(caps, plugin_cls),
+        )
         model, with_gap = fixture.baseline(i)
         full = model.predict(no_gap, quantiles=_QUANTILES).table
         tail = full.filter(pc.greater(full["h"], pa.scalar(gap, pa.int32())))
-        if not tail.equals(with_gap):
+        if not _tables_close(tail, with_gap, exact=caps.deterministic):
             raise ConformanceError(f"[{label}] gap forecast differs from tail of no-gap forecast")
 
 

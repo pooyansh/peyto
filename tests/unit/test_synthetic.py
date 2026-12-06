@@ -88,3 +88,23 @@ def test_history_table_schema_and_extra_columns() -> None:
     assert table.schema.field("ds").type == TS_UTC
     assert table.schema.field("y").type == pa.float64()
     assert table.column_names == ["series_id", "ds", "y", "x"]
+
+
+def test_make_inputs_future_frame_covers_gap_and_horizon() -> None:
+    inputs = make_inputs(n_series=2, horizon=3, gap=2, future_columns=("x", "z"))
+    future = inputs.future
+    assert future is not None
+    assert future.column_names == ["series_id", "h", "ds", "x", "z"]
+    assert future["h"].type == pa.int32()
+    assert future.num_rows == 2 * 5
+    rows = future.to_pydict()
+    assert rows["h"][:5] == [1, 2, 3, 4, 5]
+    assert rows["ds"][2:5] == list(inputs.targets)  # steps 3..5 are the targets
+    assert rows["ds"][0] > inputs.origin
+    assert rows["x"] != rows["z"]
+    again = make_inputs(n_series=2, horizon=3, gap=2, future_columns=("x", "z"))
+    assert again.future is not None and again.future.equals(future)
+
+
+def test_make_inputs_has_no_future_by_default() -> None:
+    assert make_inputs().future is None

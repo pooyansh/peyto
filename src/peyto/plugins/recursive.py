@@ -60,6 +60,13 @@ class RecursiveForecaster(ABC):
     version: ClassVar[str]
     capabilities: ClassVar[Capabilities]
     params_schema: ClassVar[type[pydantic.BaseModel]]
+    #: Future covariate columns read per step. Declare them as a class attribute when
+    #: ``capabilities.future_covariates`` is True: the conformance gate reads it to build
+    #: synthetic future frames.
+    future_columns: ClassVar[tuple[str, ...]] = ()
+    #: A series needs at least ``max_lag + min_residuals`` rows for its own residual
+    #: quantiles; shorter series use the residual spread pooled across all series.
+    min_residuals: ClassVar[int] = 2
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -117,8 +124,8 @@ class RecursiveForecaster(ABC):
         return self.capabilities.max_lag
 
     def _future_columns(self) -> tuple[str, ...]:
-        """Future covariate columns read per step when ``future_covariates`` is declared."""
-        return ()
+        """Future covariate columns read per step (defaults to :attr:`future_columns`)."""
+        return self.future_columns
 
     # -- contract ------------------------------------------------------------------------
 
@@ -158,16 +165,30 @@ class RecursiveForecaster(ABC):
         steps = np.asarray(inputs.steps_ahead, dtype=np.int64)
         mean = rolled[:, steps - 1] + levels[:, None]
         scale = np.broadcast_to(np.sqrt(steps.astype(np.float64)), mean.shape)
-        residuals = self._one_step_residuals(centred)
-        spread = (
-            np.vstack([residual_spread(r, qs) for r in residuals])
-            if residuals
-            else np.empty((0, len(qs)))
-        )
+        spread = self._spread(centred, lag, qs)
         table = assemble_forecast(inputs, ids, mean, scale, spread, qs, to_us(inputs.targets))
         return ForecastOutput(table, qs)
 
     # -- internals -----------------------------------------------------------------------
+
+    def _spread(self, centred: list[Floats], lag: int, qs: tuple[float, ...]) -> Floats:
+        """Residual quantiles ``(n_series, n_quantiles)``; short series use the pooled spread."""
+        if not centred:
+            return np.empty((0, len(qs)))
+        residuals = self._one_step_residuals(centred)
+        pooled_values = np.concatenate(residuals) if residuals else np.empty(0)
+        if len(pooled_values) == 0:
+            raise InsufficientHistoryError(
+                "no series has in-sample one-step residuals; cannot form quantiles"
+            )
+        pooled = residual_spread(pooled_values, qs)
+        enough = lag + self.min_residuals
+        return np.vstack(
+            [
+                residual_spread(r, qs) if len(values) >= enough and len(r) else pooled
+                for values, r in zip(centred, residuals, strict=True)
+            ]
+        )
 
     def _roll(
         self, inputs: ForecastInputs, ids: list[str], centred: list[Floats], lag: int, n_steps: int
@@ -192,7 +213,9 @@ class RecursiveForecaster(ABC):
         future = inputs.future
         assert future is not None  # guaranteed by check_future_coverage
         row = {sid: i for i, sid in enumerate(ids)}
-        rows = np.fromiter((row[str(s)] for s in future["series_id"].to_pylist()), dtype=np.int64)
+        rows = np.fromiter(
+            (row.get(str(s), -1) for s in future["series_id"].to_pylist()), dtype=np.int64
+        )
         cols = np.asarray(future["h"].cast(pa.int64()).to_numpy(), dtype=np.int64) - 1
         keep = (rows >= 0) & (cols >= 0) & (cols < n_steps)
         out: dict[str, Floats] = {}
