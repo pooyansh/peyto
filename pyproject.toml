@@ -14,7 +14,15 @@ fixed = "peyto.timegrid.fixed:from_config"
 calendar = "peyto.timegrid.calendar:from_config"
 
 [dependency-groups]
-dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6", "mypy>=1.11", "pyarrow-stubs>=20.0.0.20260819"]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pyarrow-stubs>=20.0.0.20260819",
+    "psycopg[binary]>=3.2",
+    "testcontainers[postgres]>=4.15.0",
+]
 
 [build-system]
 requires = ["hatchling"]
