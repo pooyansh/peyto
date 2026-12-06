@@ -8,7 +8,7 @@ from typing import ClassVar
 
 import pytest
 
-from peyto.conformance import run_conformance
+from peyto.conformance import CHECK_NAMES, run_conformance
 from peyto.contracts import Capabilities, Forecaster, ForecastInputs, ForecastOutput
 from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 
@@ -61,5 +61,5 @@ class ShortHorizon(SeasonalNaive):
 def test_capability_sized_plugin_passes_all_checks(plugin: type[Forecaster]) -> None:
     report = run_conformance(plugin)
     assert report.failed == {}
-    assert len(report.passed) == 6
+    assert len(report.passed) == len(CHECK_NAMES)
     assert report.ok

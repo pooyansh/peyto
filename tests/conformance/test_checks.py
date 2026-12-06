@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from broken_plugins import (
     CrossingQuantiles,
+    GapIgnorant,
     LossyRoundtrip,
     NoisyButIgnoresExtra,
     NonDeterministic,
@@ -21,14 +22,16 @@ from peyto.conformance import (
     run_conformance,
 )
 from peyto.contracts import Forecaster
+from peyto.plugins.ar_recursive import ARRecursive
 from peyto.plugins.seasonal_naive import SeasonalNaive
 
 ALL_CHECKS = set(CHECK_NAMES)
 PREREQUISITE_REASON = "prerequisite failed: deterministic"
 
 
-def test_seasonal_naive_passes_all_checks() -> None:
-    report = run_conformance(SeasonalNaive)
+@pytest.mark.parametrize("plugin", [SeasonalNaive, ARRecursive])
+def test_reference_plugins_pass_all_checks(plugin: type[Forecaster]) -> None:
+    report = run_conformance(plugin)
     assert report.failed == {}
     assert report.skipped == {}
     assert set(report.passed) == ALL_CHECKS
@@ -41,7 +44,12 @@ def test_seasonal_naive_passes_all_checks() -> None:
         (CrossingQuantiles, "quantiles_monotone", set()),
         (WrongRowCount, "output_shape", set()),
         (UsesUndeclaredCovariate, "undeclared_covariates_ignored", set()),
-        (NonDeterministic, "deterministic", {"roundtrip", "undeclared_covariates_ignored"}),
+        (
+            NonDeterministic,
+            "deterministic",
+            {"roundtrip", "undeclared_covariates_ignored", "gap_consistency"},
+        ),
+        (GapIgnorant, "gap_consistency", set()),
         (LossyRoundtrip, "roundtrip", set()),
     ],
 )
@@ -91,3 +99,7 @@ def test_malformed_plugin_is_reported_not_raised() -> None:
     assert set(report.failed) == ALL_CHECKS
     assert report.skipped == {}
     assert all(msg.startswith("unexpected ") for msg in report.failed.values())
+
+
+def test_check_names_include_gap_consistency() -> None:
+    assert "gap_consistency" in CHECK_NAMES

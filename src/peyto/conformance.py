@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from peyto.contracts import (
     Capabilities,
@@ -82,6 +83,42 @@ def _daily_grid(n_periods: int) -> CalendarGrid:
     return default_grid(first=_AT_DAY - timedelta(days=2 * n_periods + 7))
 
 
+_KINDS = ("daily", "10min")
+
+
+def _build(
+    kind: str,
+    history: int,
+    *,
+    horizon: int,
+    gap: int,
+    zero: bool = False,
+    extra_covariate: bool = False,
+) -> ForecastInputs:
+    """Synthetic inputs on the ``kind`` grid; same ``history`` gives the same origin and data."""
+    if kind == "daily":
+        return make_inputs(
+            _daily_grid(history),
+            n_series=_N_SERIES,
+            n_periods=history,
+            horizon=horizon,
+            gap=gap,
+            zero=zero,
+            extra_covariate=extra_covariate,
+        )
+    return make_inputs(
+        FixedGrid(timedelta(minutes=10), "UTC"),
+        n_series=_N_SERIES,
+        n_periods=history,
+        horizon=horizon,
+        gap=gap,
+        at=_FIXED_AT,
+        data_lag=_FIXED_LAG,
+        zero=zero,
+        extra_covariate=extra_covariate,
+    )
+
+
 def _variants(
     plugin_cls: type[Forecaster],
     *,
@@ -91,40 +128,21 @@ def _variants(
 ) -> list[tuple[str, ForecastInputs]]:
     caps = plugin_cls.capabilities
     history = n_periods if n_periods is not None else _sized_periods(caps)
-    out: list[tuple[str, ForecastInputs]] = []
-    for gap in _GAPS:
-        horizon = _sized_horizon(caps, gap)
-        out.append(
-            (
-                f"daily/gap={gap}",
-                make_inputs(
-                    _daily_grid(history),
-                    n_series=_N_SERIES,
-                    n_periods=history,
-                    horizon=horizon,
-                    gap=gap,
-                    zero=zero,
-                    extra_covariate=extra_covariate,
-                ),
-            )
+    return [
+        (
+            f"{kind}/gap={gap}",
+            _build(
+                kind,
+                history,
+                horizon=_sized_horizon(caps, gap),
+                gap=gap,
+                zero=zero,
+                extra_covariate=extra_covariate,
+            ),
         )
-        out.append(
-            (
-                f"10min/gap={gap}",
-                make_inputs(
-                    FixedGrid(timedelta(minutes=10), "UTC"),
-                    n_series=_N_SERIES,
-                    n_periods=history,
-                    horizon=horizon,
-                    gap=gap,
-                    at=_FIXED_AT,
-                    data_lag=_FIXED_LAG,
-                    zero=zero,
-                    extra_covariate=extra_covariate,
-                ),
-            )
-        )
-    return out
+        for gap in _GAPS
+        for kind in _KINDS
+    ]
 
 
 def _fit_predict(plugin_cls: type[Forecaster], inputs: ForecastInputs) -> pa.Table:
@@ -271,6 +289,31 @@ def check_undeclared_covariates_ignored(
             continue
         if not _tables_close(base, _fit_predict(plugin_cls, extra), exact=False):
             raise ConformanceError(f"[{label}] fit on extra column changed forecast")
+
+
+@_check("gap_consistency", requires=("deterministic",))
+def check_gap_consistency(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
+    """A forecast with a gap equals the matching tail of the same forecast without one.
+
+    The gap is rolled through, not published: for the same origin and history, steps
+    ``gap+1..gap+H`` must be identical whether they were requested with a gap or as the
+    tail of a no-gap forecast (means and quantiles, exactly).
+    """
+    fixture = fixture or _Fixture(plugin_cls)
+    caps = plugin_cls.capabilities
+    history = _sized_periods(caps)
+    for i, (label, inputs) in enumerate(fixture.variants):
+        gap = inputs.steps_ahead[0] - 1
+        if gap == 0:
+            continue
+        kind = label.split("/")[0]
+        # Sized so gap + H stays within max_horizon, exactly like the gap variant itself.
+        no_gap = _build(kind, history, horizon=gap + inputs.horizon, gap=0)
+        model, with_gap = fixture.baseline(i)
+        full = model.predict(no_gap, quantiles=_QUANTILES).table
+        tail = full.filter(pc.greater(full["h"], pa.scalar(gap, pa.int32())))
+        if not tail.equals(with_gap):
+            raise ConformanceError(f"[{label}] gap forecast differs from tail of no-gap forecast")
 
 
 @_check("edge_cases")
