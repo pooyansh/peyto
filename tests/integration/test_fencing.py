@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -11,8 +12,9 @@ from uuid import UUID
 import psycopg
 import pytest
 from psycopg.rows import dict_row
+from testcontainers.community.postgres import PostgresContainer
 
-from peyto.jobqueue import Lease, QueueClient
+from peyto.jobqueue import Lease, LeaseKeeper, LeaseLost, QueueClient
 
 pytestmark = pytest.mark.integration
 
@@ -187,3 +189,97 @@ def test_deferrals_do_not_use_up_attempts(db: Db, insert_job: Callable[..., UUID
     assert row["deferrals"] == 4
     assert row["attempts"] == 4
     assert row["state"] == "PENDING"
+
+
+def _keeper_connect(container: PostgresContainer) -> Callable[[], psycopg.Connection[Any]]:
+    """Fresh inf_role connections for the keeper thread — never the worker's connection."""
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            user="inf_role",
+            dbname="forecast_app",
+            autocommit=True,
+        )
+
+    return connect
+
+
+def test_keeper_keeps_lease_alive(
+    db: Db, insert_job: Callable[..., UUID], postgres_container: PostgresContainer
+) -> None:
+    job_id = insert_job(db["api"])
+    lease = QueueClient(db["inf"]).claim("inference", "w1", lease_seconds=1)
+    assert lease is not None
+    keeper = LeaseKeeper(_keeper_connect(postgres_container), lease, interval=0.2)
+    keeper.start()
+    try:
+        time.sleep(2.5)  # well past the 1 s lease; only the heartbeats keep it alive
+        assert keeper.lost is False
+        assert QueueClient(db["exp"]).claim("inference", "w2", lease_seconds=1) is None
+        row = _job(db, job_id)
+        assert row["state"] == "RUNNING"
+        assert row["worker_id"] == "w1"
+        assert row["attempts"] == 1
+    finally:
+        keeper.stop()
+
+
+def test_stopped_keeper_is_reaped(
+    db: Db, insert_job: Callable[..., UUID], postgres_container: PostgresContainer
+) -> None:
+    job_id = insert_job(db["api"])
+    lease = QueueClient(db["inf"]).claim("inference", "w1", lease_seconds=1)
+    assert lease is not None
+    keeper = LeaseKeeper(_keeper_connect(postgres_container), lease, interval=0.2)
+    keeper.start()
+    keeper.stop()
+    time.sleep(1.5)  # no heartbeats: the 1 s lease expires
+    new = QueueClient(db["exp"]).claim("inference", "w2", lease_seconds=1)
+    assert new is not None and new.attempt == 2
+    assert _job(db, job_id)["worker_id"] == "w2"
+
+
+def test_lost_lease_detected(
+    db: Db, insert_job: Callable[..., UUID], postgres_container: PostgresContainer
+) -> None:
+    job_id = insert_job(db["api"])
+    inf = QueueClient(db["inf"])
+    lease = inf.claim("inference", "w1", lease_seconds=60)
+    assert lease is not None
+    keeper = LeaseKeeper(_keeper_connect(postgres_container), lease, interval=0.2)
+    keeper.start()
+    try:
+        db["super"].execute(
+            "UPDATE core.jobs SET heartbeat_at = now() - interval '1 hour' WHERE id = %s",
+            (job_id,),
+        )
+        new = inf.claim("inference", "w2", lease_seconds=1)  # reaps w1's stale lease
+        assert new is not None and new.attempt == 2
+        stop = time.monotonic() + 2
+        while time.monotonic() < stop and not keeper.lost:
+            time.sleep(0.05)
+        assert keeper.lost is True
+        with pytest.raises(LeaseLost):
+            keeper.check()
+    finally:
+        keeper.stop()
+
+
+def test_context_manager_stops_thread(
+    db: Db, insert_job: Callable[..., UUID], postgres_container: PostgresContainer
+) -> None:
+    insert_job(db["api"])
+    lease = QueueClient(db["inf"]).claim("inference", "w1")
+    assert lease is not None
+    keeper = LeaseKeeper(_keeper_connect(postgres_container), lease, interval=0.2)
+    name = f"peyto-lease-keeper-{lease.job.id}"
+    with keeper as k:
+        assert k is keeper
+        threads = [t for t in threading.enumerate() if t.name == name]
+        assert len(threads) == 1
+        assert threads[0].is_alive()
+    assert not threads[0].is_alive()  # __exit__ stopped and joined the thread
+    keeper.stop()  # idempotent: a second stop is a no-op
+    assert keeper.lost is False
