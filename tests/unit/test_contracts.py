@@ -18,6 +18,7 @@ from peyto.contracts import (
     ForecastOutput,
     InsufficientHistoryError,
     LeakageError,
+    check_future_coverage,
     output_schema,
     quantile_column,
 )
@@ -248,3 +249,78 @@ def test_nanosecond_history_is_floored_to_microseconds() -> None:
     assert inputs.history["ds"].type == TS
     expected = datetime(2026, 12, 6, tzinfo=UTC)
     assert inputs.history["ds"][0].as_py() == expected
+
+
+def _future(steps: range, *, x: bool = True, skip: tuple[str, int] | None = None) -> pa.Table:
+    rows = [("a", h) for h in steps if ("a", h) != skip]
+    cols: dict[str, Any] = {
+        "series_id": pa.array([r[0] for r in rows], pa.string()),
+        "h": pa.array([r[1] for r in rows], pa.int32()),
+    }
+    if x:
+        cols["x"] = pa.array([float(r[1]) for r in rows])
+    return pa.table(cols)
+
+
+def _with_future(future: pa.Table | None, gap: int = 2) -> ForecastInputs:
+    return make(
+        targets=(datetime(2026, 12, 9, tzinfo=UTC), datetime(2026, 12, 10, tzinfo=UTC)),
+        steps_ahead=(gap + 1, gap + 2),
+        future=future,
+    )
+
+
+def test_future_steps_required_is_last_step() -> None:
+    assert _with_future(None, gap=2).future_steps_required == 4
+
+
+def test_future_coverage_complete_passes() -> None:
+    check_future_coverage(_with_future(_future(range(1, 5))), ["x"])
+
+
+def test_future_coverage_missing_step_in_gap_names_pair() -> None:
+    inputs = _with_future(_future(range(1, 5), skip=("a", 2)))
+    with pytest.raises(ValueError, match=r"\('a', 2\)"):
+        check_future_coverage(inputs, ["x"])
+
+
+def test_future_coverage_missing_column_rejected() -> None:
+    with pytest.raises(ValueError, match="'x'"):
+        check_future_coverage(_with_future(_future(range(1, 5), x=False)), ["x"])
+
+
+def test_future_coverage_requires_future_table() -> None:
+    with pytest.raises(ValueError, match="future"):
+        check_future_coverage(_with_future(None), ["x"])
+
+
+def test_future_coverage_requires_key_columns() -> None:
+    future = _future(range(1, 5)).drop_columns(["h"])
+    with pytest.raises(ValueError, match="'h'"):
+        check_future_coverage(_with_future(future), ["x"])
+
+
+def test_future_coverage_rejects_null_covariate_naming_pair() -> None:
+    future = _future(range(1, 5))
+    xs = future["x"].to_pylist()
+    xs[1] = None
+    future = future.set_column(2, "x", pa.array(xs, pa.float64()))
+    with pytest.raises(ValueError, match=r"null.*'x'.*\('a', 2\)"):
+        check_future_coverage(_with_future(future), ["x"])
+
+
+@pytest.mark.parametrize("column", ["series_id", "h"])
+def test_future_coverage_rejects_null_keys(column: str) -> None:
+    future = _future(range(1, 5))
+    values = future[column].to_pylist()
+    values[0] = None
+    idx = future.schema.get_field_index(column)
+    future = future.set_column(idx, column, pa.array(values, future.schema.field(column).type))
+    with pytest.raises(ValueError, match=f"null.*'{column}'"):
+        check_future_coverage(_with_future(future), ["x"])
+
+
+def test_future_coverage_rejects_duplicate_keys_naming_pair() -> None:
+    future = pa.concat_tables([_future(range(1, 5)), _future(range(3, 4))])
+    with pytest.raises(ValueError, match=r"duplicate.*\('a', 3\)"):
+        check_future_coverage(_with_future(future), ["x"])

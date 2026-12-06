@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,6 +24,7 @@ __all__ = [
     "Forecaster",
     "InsufficientHistoryError",
     "LeakageError",
+    "check_future_coverage",
     "output_schema",
     "quantile_column",
     "value_columns",
@@ -130,6 +132,78 @@ class ForecastInputs:
     def horizon(self) -> int:
         """Number of target periods."""
         return len(self.targets)
+
+    @property
+    def future_steps_required(self) -> int:
+        """Steps a recursive model rolls through: ``max(steps_ahead)`` (gap included)."""
+        return self.steps_ahead[-1]
+
+
+_MAX_REPORTED = 10
+
+
+def check_future_coverage(inputs: ForecastInputs, columns: Sequence[str]) -> None:
+    """Check that ``inputs.future`` covers every series and step ``1..future_steps_required``.
+
+    The future frame is keyed by ``(series_id, h)``; a recursive model reads row ``h`` at
+    step ``h``, including the steps spent crossing the gap, so all of them must be present.
+
+    Args:
+        inputs: Forecast inputs; ``history`` defines the series, ``steps_ahead`` the steps.
+        columns: Covariate columns the model reads from the future frame.
+
+    Raises:
+        ValueError: If there is no future frame, key or covariate columns are missing, or
+            some ``(series_id, h)`` pairs are absent.
+    """
+    future = inputs.future
+    if future is None:
+        raise ValueError("inputs.future is required but missing")
+    missing_cols = [c for c in ("series_id", "h", *columns) if c not in future.column_names]
+    if missing_cols:
+        raise ValueError(f"future is missing required columns {missing_cols}")
+    _check_future_values(future, columns)
+    keys = list(zip(future["series_id"].to_pylist(), future["h"].to_pylist(), strict=True))
+    present = set(keys)
+    if len(present) != len(keys):
+        counts = Counter(keys)
+        dupes = sorted((k for k, n in counts.items() if n > 1), key=str)
+        raise ValueError(f"future has duplicate (series_id, h) keys: {_format_pairs(dupes)}")
+    series = sorted(str(s) for s in set(inputs.history["series_id"].to_pylist()))
+    absent = [
+        (sid, h)
+        for sid in series
+        for h in range(1, inputs.future_steps_required + 1)
+        if (sid, h) not in present
+    ]
+    if absent:
+        raise ValueError(f"future lacks (series_id, h) rows: {_format_pairs(absent)}")
+
+
+def _format_pairs(pairs: Sequence[tuple[Any, Any]]) -> str:
+    shown = ", ".join(str(pair) for pair in pairs[:_MAX_REPORTED])
+    more = f" (+{len(pairs) - _MAX_REPORTED} more)" if len(pairs) > _MAX_REPORTED else ""
+    return f"{shown}{more}"
+
+
+def _check_future_values(future: pa.Table, columns: Sequence[str]) -> None:
+    """Reject nulls in the key columns and in the declared covariate columns."""
+    for name in ("series_id", "h"):
+        if future[name].null_count:
+            raise ValueError(f"future has null values in key column {name!r}")
+    for name in columns:
+        nulls = pc.is_null(future[name]).to_pylist()
+        if any(nulls):
+            bad = [
+                (sid, h)
+                for sid, h, is_null in zip(
+                    future["series_id"].to_pylist(), future["h"].to_pylist(), nulls, strict=True
+                )
+                if is_null
+            ]
+            raise ValueError(
+                f"future has null values in column {name!r} at (series_id, h): {_format_pairs(bad)}"
+            )
 
 
 def quantile_column(q: float) -> str:

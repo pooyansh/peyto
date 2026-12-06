@@ -22,6 +22,7 @@ from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 
 __all__ = [
     "CrossingQuantiles",
+    "GapIgnorant",
     "LossyRoundtrip",
     "NoisyButIgnoresExtra",
     "NonDeterministic",
@@ -198,3 +199,21 @@ class SaveMutatesState(SeasonalNaive):
     @classmethod
     def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
         return super().load(directory, manifest)
+
+
+class GapIgnorant(SeasonalNaive):
+    """Restarts the step counter after the gap: forecasts steps 1..H labelled gap+1..gap+H."""
+
+    name: ClassVar[str] = "broken_gap_ignorant"
+
+    def predict(
+        self, inputs: ForecastInputs, *, quantiles: Sequence[float] = (0.5,)
+    ) -> ForecastOutput:
+        restarted = tuple(range(1, inputs.horizon + 1))
+        out = super().predict(
+            dataclasses.replace(inputs, steps_ahead=restarted), quantiles=quantiles
+        )
+        n_series = out.table.num_rows // inputs.horizon
+        labels = pa.array(np.tile(np.asarray(inputs.steps_ahead, dtype=np.int32), n_series))
+        table = out.table.set_column(out.table.schema.get_field_index("h"), "h", labels)
+        return _rebuild(out, table)

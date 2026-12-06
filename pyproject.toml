@@ -9,6 +9,7 @@ dependencies = ["pyarrow>=17", "numpy>=2.0", "pydantic>=2.7", "tzdata"]
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
+ar_recursive = "peyto.plugins.ar_recursive:ARRecursive"
 
 [project.entry-points."peyto.grids"]
 fixed = "peyto.timegrid.fixed:from_config"
