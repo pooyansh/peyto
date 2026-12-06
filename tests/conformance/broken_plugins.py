@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,7 +23,9 @@ from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 __all__ = [
     "CrossingQuantiles",
     "LossyRoundtrip",
+    "NoisyButIgnoresExtra",
     "NonDeterministic",
+    "SaveMutatesState",
     "UsesUndeclaredCovariate",
     "WrongRowCount",
 ]
@@ -149,3 +152,49 @@ class LossyRoundtrip(SeasonalNaive):
         model = super().load(directory, manifest)
         model._bump = 1.0
         return model
+
+
+class NoisyButIgnoresExtra(SeasonalNaive):
+    """Honestly non-deterministic: unseeded fit-time noise, extra columns ignored."""
+
+    name: ClassVar[str] = "noisy_ignores_extra"
+    capabilities: ClassVar = dataclasses.replace(SeasonalNaive.capabilities, deterministic=False)
+
+    def __init__(self, params: SeasonalNaiveParams | None = None) -> None:
+        super().__init__(params)
+        self._offset = 0.0
+
+    def fit(self, inputs: ForecastInputs, *, seed: int | None = None) -> Self:
+        self._offset = float(np.random.default_rng().normal())
+        return self
+
+    def predict(
+        self, inputs: ForecastInputs, *, quantiles: Sequence[float] = (0.5,)
+    ) -> ForecastOutput:
+        out = super().predict(inputs, quantiles=quantiles)
+        return _shift(out, np.full(out.table.num_rows, self._offset))
+
+
+class SaveMutatesState(SeasonalNaive):
+    """Saving clears the offset that predict needs; reloading restores it."""
+
+    name: ClassVar[str] = "save_mutates_state"
+
+    def __init__(self, params: SeasonalNaiveParams | None = None) -> None:
+        super().__init__(params)
+        self._offset: float | None = 0.0
+
+    def predict(
+        self, inputs: ForecastInputs, *, quantiles: Sequence[float] = (0.5,)
+    ) -> ForecastOutput:
+        out = super().predict(inputs, quantiles=quantiles)
+        assert self._offset is not None, "state lost"
+        return _shift(out, np.full(out.table.num_rows, self._offset))
+
+    def save(self, directory: str) -> ArtifactManifest:
+        self._offset = None
+        return super().save(directory)
+
+    @classmethod
+    def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
+        return super().load(directory, manifest)

@@ -242,8 +242,10 @@ def check_roundtrip(plugin_cls: type[Forecaster], fixture: _Fixture | None = Non
     """Predictions survive save/load."""
     fixture = fixture or _Fixture(plugin_cls)
     exact = plugin_cls.capabilities.deterministic
-    for i, (label, inputs) in enumerate(fixture.variants):
-        model, before = fixture.baseline(i)
+    for label, inputs in fixture.variants:
+        # A fresh model: save() may have side effects the shared baseline must not see.
+        model = plugin_cls().fit(inputs, seed=0)
+        before = model.predict(inputs, quantiles=_QUANTILES).table
         with tempfile.TemporaryDirectory() as tmp:
             restored = plugin_cls.load(tmp, model.save(tmp))
             after = restored.predict(inputs, quantiles=_QUANTILES).table
@@ -264,6 +266,9 @@ def check_undeclared_covariates_ignored(
         model, base = fixture.baseline(i)
         if not _tables_close(base, model.predict(extra, quantiles=_QUANTILES).table, exact=False):
             raise ConformanceError(f"[{label}] predict changed with extra column")
+        # Fit-time noise of a non-deterministic plugin would make this comparison flaky.
+        if not plugin_cls.capabilities.deterministic:
+            continue
         if not _tables_close(base, _fit_predict(plugin_cls, extra), exact=False):
             raise ConformanceError(f"[{label}] fit on extra column changed forecast")
 
@@ -292,7 +297,12 @@ def run_conformance(plugin_cls: type[Forecaster]) -> ConformanceReport:
 
     A check whose prerequisite failed (or was skipped) is recorded as skipped.
     """
-    fixture = _Fixture(plugin_cls)
+    try:
+        fixture = _Fixture(plugin_cls)
+    except Exception as exc:
+        message = f"unexpected {type(exc).__name__}: {exc}"
+        name = getattr(plugin_cls, "name", plugin_cls.__name__)
+        return ConformanceReport(name, (), {c.name: message for c in _REGISTRY})
     passed: list[str] = []
     failed: dict[str, str] = {}
     skipped: dict[str, str] = {}

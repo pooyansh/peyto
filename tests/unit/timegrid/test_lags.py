@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from peyto.timegrid import CalendarGrid, DurationLag, max_resolved_lag, resolve_lag
 
 TOR = ZoneInfo("America/Toronto")
@@ -30,3 +32,16 @@ def test_max_resolved_lag_daily_market_grid(daily_grid: CalendarGrid) -> None:
     )
     assert n >= 10
     assert n <= 12
+
+
+@pytest.mark.parametrize("bad", [0, -3, True])
+def test_max_resolved_lag_rejects_invalid_int_lags(daily_grid: CalendarGrid, bad: int) -> None:
+    with pytest.raises(ValueError):
+        max_resolved_lag(daily_grid, [bad], 5, datetime(2026, 12, 8, tzinfo=TOR))
+
+
+def test_max_resolved_lag_rejects_non_positive_duration(daily_grid: CalendarGrid) -> None:
+    with pytest.raises(ValueError):
+        max_resolved_lag(
+            daily_grid, [DurationLag(timedelta(0))], 5, datetime(2026, 12, 8, tzinfo=TOR)
+        )

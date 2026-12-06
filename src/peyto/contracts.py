@@ -95,8 +95,9 @@ class ForecastInputs:
         if not (pa.types.is_timestamp(ds_type) and ds_type.tz is not None):
             raise ValueError(f"history column 'ds' must be a tz-aware timestamp, got {ds_type}")
         if ds_type != TS_UTC:
-            # Plugins always see microsecond UTC timestamps.
-            ds = self.history["ds"].cast(TS_UTC)
+            # Plugins always see microsecond UTC timestamps; finer values are floored.
+            options = pc.CastOptions(target_type=TS_UTC, allow_time_truncate=True)
+            ds = self.history["ds"].cast(options=options)
             history = self.history.set_column(schema.get_field_index("ds"), "ds", ds)
             object.__setattr__(self, "history", history)
         if self.history.num_rows:

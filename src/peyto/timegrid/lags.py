@@ -97,6 +97,8 @@ def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datet
     window that reaches back far enough to hold every resolved start. Lags that do not
     resolve are skipped. The result is the deepest value over lags and samples plus ``window``.
     """
+    for lag in lags:
+        _validate_lag(lag)
     at = to_utc(at)
     scan_start = at - _SCAN
     durations = [lag.every for lag in lags if isinstance(lag, DurationLag)]

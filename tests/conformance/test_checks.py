@@ -6,7 +6,9 @@ import pytest
 from broken_plugins import (
     CrossingQuantiles,
     LossyRoundtrip,
+    NoisyButIgnoresExtra,
     NonDeterministic,
+    SaveMutatesState,
     UsesUndeclaredCovariate,
     WrongRowCount,
 )
@@ -67,3 +69,25 @@ def test_report_skipped_defaults_to_empty() -> None:
 def test_checks_are_callable_with_only_the_plugin() -> None:
     check_output_shape(SeasonalNaive)
     check_roundtrip(SeasonalNaive)
+
+
+def test_non_deterministic_plugin_ignoring_extra_column_passes_covariate_check() -> None:
+    report = run_conformance(NoisyButIgnoresExtra)
+    assert "undeclared_covariates_ignored" in report.passed, report.failed
+
+
+def test_save_side_effect_does_not_affect_other_checks() -> None:
+    report = run_conformance(SaveMutatesState)
+    assert set(report.failed) <= {"roundtrip"}, report.failed
+    assert "undeclared_covariates_ignored" in report.passed
+
+
+def test_malformed_plugin_is_reported_not_raised() -> None:
+    class NoCapabilities:
+        name = "no_caps"
+
+    report = run_conformance(NoCapabilities)  # type: ignore[arg-type]
+    assert not report.ok
+    assert set(report.failed) == ALL_CHECKS
+    assert report.skipped == {}
+    assert all(msg.startswith("unexpected ") for msg in report.failed.values())

@@ -237,3 +237,14 @@ def test_history_ds_is_cast_to_utc_microseconds() -> None:
     inputs = make(history=history(6, 7, 8, ds_type=toronto))
     assert inputs.history.schema.field("ds").type == TS
     assert inputs.history["ds"].to_pylist()[-1] == ORIGIN
+
+
+def test_nanosecond_history_is_floored_to_microseconds() -> None:
+    table = history(6, 7, 8, ds_type=pa.timestamp("ns", tz="UTC"))
+    ns = table["ds"].cast(pa.int64()).to_pylist()
+    ns[0] += 1_000_000_001 - 1_000_000_000
+    table = table.set_column(1, "ds", pa.array(ns, pa.int64()).cast(pa.timestamp("ns", tz="UTC")))
+    inputs = make(history=table)
+    assert inputs.history["ds"].type == TS
+    expected = datetime(2026, 12, 6, tzinfo=UTC)
+    assert inputs.history["ds"][0].as_py() == expected

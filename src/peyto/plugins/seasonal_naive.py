@@ -227,7 +227,12 @@ class _DurationSeason:
         return np.asarray(cache[:k], dtype=np.int64)
 
     def series(self, ds: _Ints, y: _Floats) -> tuple[_Floats, _Floats, _Floats]:
-        """Mean, quantile scale and seasonal errors of one series (``ds`` sorted ascending)."""
+        """Mean, quantile scale and seasonal errors of one series (``ds`` sorted ascending).
+
+        Rows sharing a timestamp are deduplicated, keeping the last.
+        """
+        keep = np.append(ds[1:] != ds[:-1], True)
+        ds, y = ds[keep], y[keep]
         mean = np.empty(len(self.targets))
         scale = np.empty(len(self.targets))
         for j, t in enumerate(self.targets):
