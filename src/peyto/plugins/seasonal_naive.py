@@ -2,46 +2,42 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, Self, cast
+from typing import Any, ClassVar, Self
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict
 
 from peyto.contracts import (
+    TS_UTC,
     ArtifactManifest,
     Capabilities,
     ForecastInputs,
     ForecastOutput,
     InsufficientHistoryError,
     output_schema,
-    quantile_column,
 )
-from peyto.timegrid import parse_duration
+from peyto.timegrid import DurationLag, LagSpec
 
-__all__ = ["DurationSpec", "SeasonalNaive", "SeasonalNaiveParams"]
+__all__ = ["SeasonalNaive", "SeasonalNaiveParams"]
 
 _PARAMS_FILE = "params.json"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_US = timedelta(microseconds=1)
+_FIRST_WALK = 8
+_WALK_GROWTH = 4
 
-
-class DurationSpec(BaseModel):
-    """A wall-clock season such as ``{"every": "1d"}``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    every: str
-
-    @field_validator("every")
-    @classmethod
-    def _valid_duration(cls, value: str) -> str:
-        parse_duration(value)
-        return value
+_Ints = npt.NDArray[np.int64]
+_Floats = npt.NDArray[np.float64]
 
 
 class SeasonalNaiveParams(BaseModel):
@@ -49,14 +45,7 @@ class SeasonalNaiveParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    season_length: int | DurationSpec = 5
-
-    @field_validator("season_length")
-    @classmethod
-    def _positive(cls, value: int | DurationSpec) -> int | DurationSpec:
-        if isinstance(value, int) and value < 1:
-            raise ValueError("season_length must be >= 1")
-        return value
+    season_length: LagSpec = 5
 
 
 class SeasonalNaive:
@@ -100,37 +89,31 @@ class SeasonalNaive:
             InsufficientHistoryError: If an integer season exceeds a series' history length.
         """
         qs = tuple(quantiles)
-        series = _split_series(inputs.history)
-        cols: dict[str, list[Any]] = {"series_id": [], "ds": [], "h": [], "mean": []}
-        qcols: dict[str, list[float]] = {quantile_column(q): [] for q in qs}
+        ids, bounds, ds, y = _group_history(inputs.history)
+        targets = _to_us(inputs.targets)
+        steps = np.asarray(inputs.steps_ahead, dtype=np.int64)
         season = self.params.season_length
-        for sid in sorted(series):
-            ds, y = series[sid]
-            if isinstance(season, int):
-                mean, scale, errors = _int_season(sid, ds, y, season, inputs.steps_ahead)
-            else:
-                every = parse_duration(season.every)
-                mean, scale, errors = _duration_season(inputs, ds, y, every)
-            spread = np.quantile(errors, qs) if len(errors) else np.zeros(len(qs))
-            cols["series_id"] += [sid] * len(mean)
-            cols["ds"] += list(inputs.targets)
-            cols["h"] += list(inputs.steps_ahead)
-            cols["mean"] += mean
-            for i, q in enumerate(qs):
-                qcols[quantile_column(q)] += [
-                    m + float(spread[i]) * s for m, s in zip(mean, scale, strict=True)
-                ]
-        schema = output_schema(qs)
-        n = len(cols["mean"])
-        data: dict[str, pa.Array[Any]] = {
-            "series_id": pa.array(cols["series_id"], pa.string()),
-            "origin": pa.array([inputs.origin] * n, schema.field("origin").type),
-            "ds": pa.array(cols["ds"], schema.field("ds").type),
-            "h": pa.array(cols["h"], pa.int32()),
-            "mean": pa.array(cols["mean"], pa.float64()),
-        }
-        data.update({k: pa.array(v, pa.float64()) for k, v in qcols.items()})
-        return ForecastOutput(pa.table(data, schema=schema), qs)
+        n_series, horizon = len(ids), len(targets)
+        mean = np.empty((n_series, horizon))
+        scale = np.empty((n_series, horizon))
+        spread = np.zeros((n_series, len(qs)))
+        if isinstance(season, int):
+            fixed_scale = np.sqrt(np.ceil(steps / season))
+            for i, (lo, hi) in enumerate(bounds):
+                yi = y[lo:hi]
+                if len(yi) < season:
+                    raise InsufficientHistoryError(
+                        f"series {ids[i]!r} has {len(yi)} rows, season_length is {season}"
+                    )
+                mean[i] = yi[len(yi) - season + (steps - 1) % season]
+                scale[i] = fixed_scale
+                spread[i] = _spread(yi[season:] - yi[:-season], qs)
+        else:
+            walker = _DurationSeason(inputs, season, ds, targets)
+            for i, (lo, hi) in enumerate(bounds):
+                mean[i], scale[i], errors = walker.series(ds[lo:hi], y[lo:hi])
+                spread[i] = _spread(errors, qs)
+        return ForecastOutput(_assemble(inputs, ids, mean, scale, spread, qs, targets), qs)
 
     def save(self, directory: str) -> ArtifactManifest:
         """Write ``params.json`` into ``directory``, creating it if needed."""
@@ -152,56 +135,129 @@ class SeasonalNaive:
         return cls(SeasonalNaiveParams.model_validate(raw))
 
 
-def _split_series(history: pa.Table) -> dict[str, tuple[list[datetime], np.ndarray]]:
-    # to_pylist() elements are untyped; the history contract guarantees str ids and
-    # tz-aware timestamp ds, so cast once at the boundary.
-    ids = cast("list[str]", history["series_id"].to_pylist())
-    ds = cast("list[datetime]", history["ds"].to_pylist())
-    y = history["y"].to_numpy(zero_copy_only=False).astype(float)
-    grouped: dict[str, list[int]] = {}
-    for i, sid in enumerate(ids):
-        grouped.setdefault(sid, []).append(i)
-    result: dict[str, tuple[list[datetime], np.ndarray]] = {}
-    for sid, idx in grouped.items():
-        idx.sort(key=lambda i: ds[i])
-        result[sid] = ([ds[i] for i in idx], y[idx])
-    return result
+def _us(value: datetime) -> int:
+    return (value - _EPOCH) // _US
 
 
-def _int_season(
-    sid: str, ds: list[datetime], y: np.ndarray, m: int, steps: Sequence[int]
-) -> tuple[list[float], list[float], np.ndarray]:
-    n = len(y)
-    if n < m:
-        raise InsufficientHistoryError(f"series {sid!r} has {n} rows, season_length is {m}")
-    mean = [float(y[n - m + ((h - 1) % m)]) for h in steps]
-    scale = [math.sqrt(math.ceil(h / m)) for h in steps]
-    return mean, scale, y[m:] - y[:-m]
+def _to_us(values: Sequence[datetime]) -> _Ints:
+    return np.fromiter((_us(v) for v in values), dtype=np.int64, count=len(values))
 
 
-def _duration_season(
-    inputs: ForecastInputs, ds: list[datetime], y: np.ndarray, every: timedelta
-) -> tuple[list[float], list[float], np.ndarray]:
-    tz = ZoneInfo(inputs.tz)
-    lookup = dict(zip(ds, y.tolist(), strict=True))
-    first = ds[0]
-    mean: list[float] = []
-    scale: list[float] = []
-    for t in inputs.targets:
-        local = t.astimezone(tz)
-        k_max = max(1, math.ceil((t - first) / every))
-        for k in range(1, k_max + 1):
-            cand = (local - k * every).astimezone(ds[0].tzinfo)
-            if cand <= inputs.origin and cand in lookup:
-                mean.append(lookup[cand])
-                scale.append(math.sqrt(k))
-                break
-        else:
-            mean.append(float(y[-1]))
-            scale.append(math.sqrt(k_max))
-    errors = []
-    for d, value in lookup.items():
-        lagged = (d.astimezone(tz) - every).astimezone(d.tzinfo)
-        if lagged in lookup:
-            errors.append(value - lookup[lagged])
-    return mean, scale, np.asarray(errors, dtype=float)
+def _from_us(value: int) -> datetime:
+    return _EPOCH + value * _US
+
+
+def _group_history(history: pa.Table) -> tuple[list[str], list[tuple[int, int]], _Ints, _Floats]:
+    """Sort by (series, ds) and return ids, row bounds per series, int64 us ds and float y."""
+    table = history.select(["series_id", "ds", "y"]).sort_by(
+        [("series_id", "ascending"), ("ds", "ascending")]
+    )
+    encoded = table["series_id"].combine_chunks().dictionary_encode()
+    ids = [str(v) for v in encoded.dictionary.to_pylist()]
+    codes = encoded.indices.to_numpy(zero_copy_only=False)
+    cuts = np.flatnonzero(np.diff(codes)) + 1
+    edges = [0, *cuts.tolist(), len(codes)] if len(codes) else [0]
+    bounds = list(itertools.pairwise(edges))
+    ds = table["ds"].cast(pa.int64()).to_numpy()
+    y = table["y"].cast(pa.float64()).to_numpy()
+    return ids, bounds, ds, y
+
+
+def _spread(errors: _Floats, qs: Sequence[float]) -> _Floats:
+    return np.quantile(errors, qs) if len(errors) else np.zeros(len(qs))
+
+
+def _assemble(
+    inputs: ForecastInputs,
+    ids: list[str],
+    mean: _Floats,
+    scale: _Floats,
+    spread: _Floats,
+    qs: tuple[float, ...],
+    targets: _Ints,
+) -> pa.Table:
+    n_series, horizon = mean.shape
+    flat_mean = mean.ravel()
+    flat_scale = scale.ravel()
+    quantile_values = flat_mean[:, None] + np.repeat(spread, horizon, axis=0) * flat_scale[:, None]
+    schema = output_schema(qs)
+    n_rows = n_series * horizon
+    columns: list[pa.Array[Any]] = [
+        pa.array(np.repeat(np.asarray(ids, dtype=object), horizon), pa.string()),
+        pa.array(
+            np.full(n_rows, _us(inputs.origin), dtype=np.int64).view("datetime64[us]"), TS_UTC
+        ),
+        pa.array(np.tile(targets, n_series).view("datetime64[us]"), TS_UTC),
+        pa.array(np.tile(np.asarray(inputs.steps_ahead, dtype=np.int32), n_series)),
+        pa.array(flat_mean),
+    ]
+    columns.extend(pa.array(quantile_values[:, j]) for j in range(len(qs)))
+    return pa.table(columns, schema=schema)
+
+
+@dataclass
+class _DurationSeason:
+    """Wall-clock season lookups sharing lagged instants across series."""
+
+    inputs: ForecastInputs
+    season: DurationLag
+    ds: _Ints
+    targets: _Ints
+
+    def __post_init__(self) -> None:
+        self._every_us = self.season.every // _US
+        self._tz = ZoneInfo(self.inputs.tz)
+        self._origin = _us(self.inputs.origin)
+        self._candidates: list[list[int]] = [[] for _ in self.targets]
+        unique = np.unique(self.ds)
+        self._unique = unique
+        self._unique_lagged = np.fromiter(
+            (self._lagged(int(v), 1) for v in unique), dtype=np.int64, count=len(unique)
+        )
+
+    def _lagged(self, instant: int, k: int) -> int:
+        local = _from_us(instant).astimezone(self._tz)
+        return _us((local - k * self.season.every).astimezone(UTC))
+
+    def _upto(self, target_idx: int, k: int) -> _Ints:
+        """Instants ``target - j * every`` (wall-clock) for ``j = 1..k``, cached per target."""
+        cache = self._candidates[target_idx]
+        while len(cache) < k:
+            cache.append(self._lagged(int(self.targets[target_idx]), len(cache) + 1))
+        return np.asarray(cache[:k], dtype=np.int64)
+
+    def series(self, ds: _Ints, y: _Floats) -> tuple[_Floats, _Floats, _Floats]:
+        """Mean, quantile scale and seasonal errors of one series (``ds`` sorted ascending)."""
+        mean = np.empty(len(self.targets))
+        scale = np.empty(len(self.targets))
+        for j, t in enumerate(self.targets):
+            k_max = max(1, -(-(int(t) - int(ds[0])) // self._every_us))
+            k, row = self._first_hit(j, k_max, ds)
+            mean[j] = y[row] if k else y[-1]
+            scale[j] = math.sqrt(k or k_max)
+        lagged = self._unique_lagged[np.searchsorted(self._unique, ds)]
+        pos = _last_index(ds, lagged)
+        valid = (pos >= 0) & (ds[np.maximum(pos, 0)] == lagged)
+        return mean, scale, y[valid] - y[pos[valid]]
+
+    def _first_hit(self, target_idx: int, k_max: int, ds: _Ints) -> tuple[int, int]:
+        """Smallest ``k <= k_max`` whose instant is in ``ds`` and <= origin, with its row.
+
+        Returns ``(0, -1)`` if there is none.
+        """
+        upto = min(k_max, _FIRST_WALK)
+        while True:
+            cands = self._upto(target_idx, upto)
+            pos = _last_index(ds, cands)
+            hit = (pos >= 0) & (ds[np.maximum(pos, 0)] == cands) & (cands <= self._origin)
+            if hit.any():
+                first = int(np.argmax(hit))
+                return first + 1, int(pos[first])
+            if upto == k_max:
+                return 0, -1
+            upto = min(k_max, upto * _WALK_GROWTH)
+
+
+def _last_index(sorted_ds: _Ints, values: _Ints) -> _Ints:
+    """Index of the last element <= each value (-1 if none)."""
+    return np.searchsorted(sorted_ds, values, side="right") - 1

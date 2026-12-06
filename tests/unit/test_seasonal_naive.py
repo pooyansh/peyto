@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
@@ -10,10 +11,10 @@ import pyarrow as pa
 import pytest
 from pydantic import ValidationError
 
-from peyto.contracts import ForecastInputs, InsufficientHistoryError
+from peyto.contracts import ArtifactManifest, ForecastInputs, InsufficientHistoryError
 from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 from peyto.testing import make_inputs
-from peyto.timegrid import CalendarGrid, FixedGrid
+from peyto.timegrid import CalendarGrid, DurationLag, FixedGrid
 
 _QS = (0.1, 0.5, 0.9)
 
@@ -86,7 +87,17 @@ def test_params_reject_invalid(bad: dict) -> None:
 
 
 def test_params_accept_duration_spec() -> None:
-    assert SeasonalNaiveParams(season_length={"every": "1d"}).season_length.every == "1d"  # type: ignore[union-attr]
+    params = SeasonalNaiveParams(season_length={"every": "1d"})  # type: ignore[arg-type]
+    assert params.season_length == DurationLag(timedelta(days=1))
+    assert params.model_dump(mode="json") == {"season_length": {"every": "1d"}}
+
+
+@pytest.mark.parametrize("saved", [5, {"every": "1d"}])
+def test_load_accepts_previously_saved_params(tmp_path: Path, saved: object) -> None:
+    (tmp_path / "params.json").write_text(json.dumps({"season_length": saved}), "utf-8")
+    manifest = ArtifactManifest({"params": "params.json"}, "seasonal_naive", "0.1.0", {})
+    loaded = SeasonalNaive.load(str(tmp_path), manifest)
+    assert loaded.params.model_dump(mode="json") == {"season_length": saved}
 
 
 def test_save_load_predict_is_identical(tmp_path) -> None:  # type: ignore[no-untyped-def]
