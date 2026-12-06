@@ -2,6 +2,7 @@
 name = "peyto"
 version = "0.1.0"
 description = "Forecast platform v0"
+license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = ["pyarrow>=17", "numpy>=2.0", "pydantic>=2.7", "tzdata"]
@@ -14,7 +15,15 @@ fixed = "peyto.timegrid.fixed:from_config"
 calendar = "peyto.timegrid.calendar:from_config"
 
 [dependency-groups]
-dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6", "mypy>=1.11", "pyarrow-stubs>=20.0.0.20260819"]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pyarrow-stubs>=20.0.0.20260819",
+    "psycopg[binary]>=3.2",
+    "testcontainers[postgres]>=4.15.0",
+]
 
 [build-system]
 requires = ["hatchling"]

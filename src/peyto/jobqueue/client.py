@@ -1,0 +1,156 @@
+"""Queue client: claim leases and drive the fenced state-change functions.
+
+Every worker state change goes through the SECURITY DEFINER functions in
+``020_queue_functions.sql``; this module is a thin typed wrapper. The lease token
+is ``(worker_id, attempts)`` — a False return means the token no longer matches
+(lease lost) and the caller must stop.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+
+__all__ = ["Job", "Lease", "QueueClient"]
+
+
+@dataclass(frozen=True)
+class Job:
+    """A ``core.jobs`` row, as returned by claim."""
+
+    id: UUID
+    queue: str
+    kind: str
+    spec_name: str | None
+    origin: datetime | None
+    as_of: datetime | None
+    attempts: int
+    state: str
+    worker_id: str | None
+    payload: dict[str, Any]
+    depends_on: tuple[UUID, ...]
+    purpose: str
+    model_version: int | None
+    pin_as_of: bool
+    not_before: datetime | None
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> Job:
+        """Map a dict row (``psycopg.rows.dict_row``) onto the job fields we expose."""
+        return cls(
+            id=row["id"],
+            queue=row["queue"],
+            kind=row["kind"],
+            spec_name=row["spec_name"],
+            origin=row["origin"],
+            as_of=row["as_of"],
+            attempts=row["attempts"],
+            state=row["state"],
+            worker_id=row["worker_id"],
+            payload=row["payload"],
+            depends_on=tuple(row["depends_on"]),
+            purpose=row["purpose"],
+            model_version=row["model_version"],
+            pin_as_of=row["pin_as_of"],
+            not_before=row["not_before"],
+        )
+
+
+@dataclass(frozen=True)
+class Lease:
+    """A claimed attempt: the fencing token is ``(worker_id, attempt)``."""
+
+    job: Job
+    worker_id: str
+    attempt: int
+    as_of: datetime
+
+
+class QueueClient:
+    """Typed wrapper over the queue's fenced functions, on one connection.
+
+    The connection may use any row factory; this client reads dict rows itself.
+    Connections are not thread-safe: one client (and connection) per worker thread.
+    """
+
+    def __init__(self, conn: psycopg.Connection[Any]) -> None:
+        self._conn = conn
+
+    def _scalar(self, sql: str, params: tuple[Any, ...]) -> Any:
+        with self._conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            row = cur.fetchone()
+        assert row is not None
+        return next(iter(row.values()))
+
+    def claim(
+        self,
+        queue: str,
+        worker_id: str,
+        *,
+        image: str | None = None,
+        lease_seconds: int = 120,
+        max_attempts: int = 3,
+    ) -> Lease | None:
+        """Reap expired leases, then take the next runnable job on ``queue``.
+
+        Returns None when nothing is claimable. The returned lease fixes this
+        attempt's ``as_of`` (now, unless the job pins it for a rerun).
+        """
+        with self._conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT * FROM core.claim_job(%s, %s, %s, %s, %s)",
+                (worker_id, queue, image, lease_seconds, max_attempts),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        job = Job.from_row(row)
+        assert job.as_of is not None  # claim always fixes as_of
+        return Lease(job=job, worker_id=worker_id, attempt=job.attempts, as_of=job.as_of)
+
+    def heartbeat(self, lease: Lease) -> bool:
+        """Refresh the lease. False = lease lost: stop working, do not publish."""
+        return bool(
+            self._scalar(
+                "SELECT core.heartbeat_job(%s, %s, %s)",
+                (lease.job.id, lease.worker_id, lease.attempt),
+            )
+        )
+
+    def finish(
+        self,
+        lease: Lease,
+        state: Literal["SUCCEEDED", "FAILED", "CANCELLED"],
+        error: str | None = None,
+    ) -> bool:
+        """Fenced finish. FAILED/CANCELLED propagates UPSTREAM_FAILED downstream."""
+        return bool(
+            self._scalar(
+                "SELECT core.finish_job(%s, %s, %s, %s, %s)",
+                (lease.job.id, state, error, lease.worker_id, lease.attempt),
+            )
+        )
+
+    def defer(self, lease: Lease, *, delay_seconds: int, reason: str, deadline: datetime) -> bool:
+        """Give the job back with a backoff (e.g. stale history); doesn't cost an attempt.
+
+        Refused (False) once ``deadline`` has passed or when the job pins its as_of;
+        the caller then finishes the job FAILED. The backoff is clamped to the deadline.
+        """
+        return bool(
+            self._scalar(
+                "SELECT core.defer_job(%s, %s, %s, %s, %s, %s)",
+                (lease.job.id, lease.worker_id, lease.attempt, delay_seconds, reason, deadline),
+            )
+        )
+
+    def cancel(self, job_id: UUID) -> bool:
+        """Cancel a PENDING job (api_role only); dependents become UPSTREAM_FAILED."""
+        return bool(self._scalar("SELECT core.cancel_job(%s)", (job_id,)))

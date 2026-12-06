@@ -1,0 +1,125 @@
+"""Integration infrastructure: throwaway postgres:16, migrations, per-role connections.
+
+Trust auth (POSTGRES_HOST_AUTH_METHOD=trust) lets the cluster roles from 001_roles.sql
+log in without passwords. Unit tests never import this module's fixtures, so the unit
+suite stays runnable without Docker.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import psycopg
+import pytest
+from testcontainers.community.postgres import PostgresContainer
+
+MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "db" / "migrations"
+APP_DB = "forecast_app"
+ROLE_USERS = {
+    "api": "api_role",
+    "exp": "exp_role",
+    "inf": "inf_role",
+    "monitor": "monitor_role",
+    "super": "postgres",
+}
+
+
+def _connect(
+    container: PostgresContainer, user: str, dbname: str, *, autocommit: bool = True
+) -> psycopg.Connection[Any]:
+    return psycopg.connect(
+        host=container.get_container_host_ip(),
+        port=int(container.get_exposed_port(5432)),
+        user=user,
+        dbname=dbname,
+        autocommit=autocommit,
+    )
+
+
+def _mountable_docker_socket() -> None:
+    """Docker Desktop's ~/.docker/run/docker.sock cannot be bind-mounted into the ryuk
+    reaper ("mkdir /host_mnt/... operation not supported"); /var/run/docker.sock is a
+    symlink to it that the VM accepts. Only override when nothing else is configured.
+    """
+    if (
+        not os.environ.get("TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE")
+        and not os.environ.get("DOCKER_HOST")
+        and Path("/var/run/docker.sock").exists()
+    ):
+        os.environ["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
+
+
+@pytest.fixture(scope="session")
+def postgres_container() -> Iterator[PostgresContainer]:
+    _mountable_docker_socket()
+    container = PostgresContainer(
+        "postgres:16", username="postgres", password="postgres", dbname="postgres"
+    )
+    container.with_env("POSTGRES_HOST_AUTH_METHOD", "trust")
+    with container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def migrated_db(postgres_container: PostgresContainer) -> Iterator[None]:
+    """Create forecast_app and apply db/migrations/*.sql in sorted order, one transaction each."""
+    with _connect(postgres_container, "postgres", "postgres") as conn:
+        conn.execute(f"CREATE DATABASE {APP_DB}")
+    with _connect(postgres_container, "postgres", APP_DB, autocommit=False) as conn:
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            with conn.transaction():
+                conn.execute(path.read_text(encoding="utf-8"))
+    yield
+
+
+@pytest.fixture
+def db(
+    postgres_container: PostgresContainer, migrated_db: None
+) -> Iterator[dict[str, psycopg.Connection[Any]]]:
+    """Per-role autocommit connections to forecast_app, with empty queue tables."""
+    conns: dict[str, psycopg.Connection[Any]] = {}
+    try:
+        for key, user in ROLE_USERS.items():
+            conns[key] = _connect(postgres_container, user, APP_DB)
+        conns["super"].execute("TRUNCATE core.runs, core.jobs, core.chains CASCADE")
+        yield conns
+    finally:
+        for conn in conns.values():
+            conn.close()
+
+
+def _insert_job(conn: psycopg.Connection[Any], **overrides: Any) -> UUID:
+    """Insert a minimal valid core.jobs row (connect as api_role) and return its id.
+
+    Defaults: kind='predict', queue='inference', spec_name='test_spec', origin=now,
+    idempotency_key=gen_random_uuid()::text (unique per call). Any column can be overridden.
+    """
+    values: dict[str, Any] = {
+        "kind": "predict",
+        "queue": "inference",
+        "spec_name": "test_spec",
+        "origin": datetime.now(UTC),
+        **overrides,
+    }
+    columns = ", ".join(values)
+    placeholders = ", ".join(["%s"] * len(values))
+    if "idempotency_key" not in values:
+        columns += ", idempotency_key"
+        placeholders += ", gen_random_uuid()::text"
+    row = conn.execute(
+        f"INSERT INTO core.jobs ({columns}) VALUES ({placeholders}) RETURNING id",
+        tuple(values.values()),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+@pytest.fixture
+def insert_job() -> Callable[..., UUID]:
+    """Test helper: insert_job(conn, **overrides) -> job id (see _insert_job)."""
+    return _insert_job
