@@ -23,6 +23,7 @@ def test_to_tags_contains_lineage_and_pending_gate() -> None:
         backtest_run_id="bt",
     )
     assert manifest.to_tags() == {
+        "spec_name": "s",
         "spec_hash": "h",
         "plugin": "p",
         "plugin_version": "1",
@@ -44,3 +45,9 @@ def test_model_version_rejects_zero_number_and_naive_datetime() -> None:
 
 def test_validate_alias_accepts_good_names() -> None:
     assert validate_alias("champion_2") == "champion_2"
+
+
+def test_to_tags_includes_spec_name() -> None:
+    from contract import make_manifest
+
+    assert make_manifest().to_tags()["spec_name"] == "demo"

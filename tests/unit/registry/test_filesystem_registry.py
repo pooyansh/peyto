@@ -49,3 +49,16 @@ def test_read_only_registry_has_no_hidden_write_attributes(tmp_path: Path) -> No
     ro = ReadOnlyRegistry(FilesystemRegistry(tmp_path))
     with pytest.raises(AttributeError):
         ro.something_else  # noqa: B018
+
+
+def test_version_json_persists_params_and_metrics(
+    tmp_path: Path, saved_model: tuple[Path, ArtifactManifest]
+) -> None:
+    import json
+
+    root = tmp_path / "reg"
+    directory, artifact = saved_model
+    FilesystemRegistry(root).register(NAME, str(directory), artifact, make_manifest(), {"m": 1.0})
+    data = json.loads((root / NAME / "versions" / "1" / "version.json").read_text("utf-8"))
+    assert data["params"] == {"season_length": 5}
+    assert data["metrics"] == {"m": 1.0}

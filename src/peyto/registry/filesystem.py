@@ -120,6 +120,7 @@ class FilesystemRegistry:
                         "tags": manifest.to_tags(),
                         "created_at": datetime.now(UTC).isoformat(),
                         "metrics": dict(metrics),
+                        "params": dict(manifest.params),
                     },
                 )
                 final = model / "versions" / str(number)

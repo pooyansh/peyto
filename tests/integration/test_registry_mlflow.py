@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from contract import RegistryContract, make_manifest, save_model
+from mlflow.exceptions import MlflowException
 
-from peyto.registry import ReadOnlyRegistry, ReadOnlyRegistryError
+from peyto.registry import ReadOnlyRegistry, ReadOnlyRegistryError, VersionNotFound
 from peyto.registry.mlflow import MlflowRegistry
 
 pytestmark = pytest.mark.integration
@@ -58,3 +61,111 @@ def test_load_is_cached(mlflow_registry: MlflowRegistry, tmp_path: Path) -> None
     _, artifact = save_model(directory)
     mlflow_registry.register("m", str(directory), artifact, make_manifest(), {"rmse": 1.0})
     assert mlflow_registry.load("m", 1) is mlflow_registry.load("m", 1)
+
+
+@pytest.fixture
+def registered(mlflow_registry: MlflowRegistry, tmp_path: Path) -> MlflowRegistry:
+    directory = tmp_path / "m"
+    _, artifact = save_model(directory)
+    mlflow_registry.register("m", str(directory), artifact, make_manifest(), {"rmse": 1.0})
+    return mlflow_registry
+
+
+@pytest.mark.parametrize(
+    "code", ["RESOURCE_DOES_NOT_EXIST", "INTERNAL_ERROR", "INVALID_PARAMETER_VALUE"]
+)
+def test_resolve_propagates_generic_not_found_errors(
+    registered: MlflowRegistry, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    def boom(*_: object, **__: object) -> None:
+        raise MlflowException("Not Found", error_code=code)
+
+    monkeypatch.setattr(registered._client, "get_model_version_by_alias", boom)
+    with pytest.raises(MlflowException):
+        registered.resolve("m", "challenger")
+
+
+def test_resolve_unknown_model_is_none(mlflow_registry: MlflowRegistry) -> None:
+    assert mlflow_registry.resolve("ghost", "challenger") is None
+
+
+def test_register_failure_after_version_creation_deletes_orphan(
+    registered: MlflowRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("alias failed")
+
+    monkeypatch.setattr(registered._client, "set_registered_model_alias", boom)
+    _, artifact = save_model(tmp_path / "m2")
+    with pytest.raises(RuntimeError, match="alias failed"):
+        registered.register("m", str(tmp_path / "m2"), artifact, make_manifest("r2"), {})
+    assert [v.number for v in registered.list_versions("m")] == [1]
+    with pytest.raises(VersionNotFound):
+        registered.get_version("m", 2)
+
+
+def test_register_sets_tags_in_create_call(
+    mlflow_registry: MlflowRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, object]] = []
+    original = mlflow_registry._client.create_model_version
+
+    def spy(*args: object, **kwargs: object) -> object:
+        calls.append(dict(kwargs))
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mlflow_registry._client, "create_model_version", spy)
+    directory = tmp_path / "m"
+    _, artifact = save_model(directory)
+    mlflow_registry.register("m", str(directory), artifact, make_manifest(), {})
+    assert calls[0]["tags"] == make_manifest().to_tags()
+
+
+def test_list_versions_rejects_invalid_name(mlflow_registry: MlflowRegistry) -> None:
+    with pytest.raises(ValueError, match="model name"):
+        mlflow_registry.list_versions("x' OR name != '")
+
+
+def test_list_versions_paginates_across_pages(
+    mlflow_registry: MlflowRegistry, tmp_path: Path
+) -> None:
+    directory = tmp_path / "m"
+    _, artifact = save_model(directory)
+    for i in range(5):
+        mlflow_registry.register("m", str(directory), artifact, make_manifest(f"r{i}"), {})
+    mlflow_registry._page_size = 2
+    assert [v.number for v in mlflow_registry.list_versions("m")] == [1, 2, 3, 4, 5]
+
+
+def test_concurrent_loads_share_one_model_and_close_removes_cache(
+    registered: MlflowRegistry,
+) -> None:
+    n = 8
+    barrier = threading.Barrier(n)
+
+    def worker(_: int) -> object:
+        barrier.wait()
+        return registered.load("m", 1)
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        models = list(pool.map(worker, range(n)))
+    assert all(m is models[0] for m in models)
+    cache_dir = registered._cache_dir
+    assert cache_dir.exists()
+    registered.close()
+    assert not cache_dir.exists()
+
+
+def test_context_manager_closes(mlflow_registry: MlflowRegistry) -> None:
+    cache_dir = mlflow_registry._cache_dir
+    with mlflow_registry as reg:
+        assert reg is mlflow_registry
+    assert not cache_dir.exists()
+
+
+def test_logged_model_has_no_uv_project_files(registered: MlflowRegistry) -> None:
+    client = registered._client
+    mv = client.get_model_version("m", "1")
+    names = {a.path for a in client.list_artifacts(mv.run_id, "model")}
+    assert "model/MLmodel" in names
+    assert not {"model/uv.lock", "model/pyproject.toml", "model/.python-version"} & names

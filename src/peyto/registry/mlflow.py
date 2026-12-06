@@ -6,6 +6,10 @@ imported lazily inside methods so ``import peyto.registry`` works without it.
 Registration is serialised with a process-local lock: MLflow's SQL stores allocate version
 numbers with a read-then-insert that can collide under concurrent writers. Across processes,
 the store's own retry/uniqueness handling applies.
+
+``load`` caches models per ``(name, version)`` under per-key locks and downloads into a fresh
+temp directory below the registry's cache dir; call :meth:`MlflowRegistry.close` (or use the
+registry as a context manager) to remove that directory.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 from peyto.contracts import ArtifactManifest
@@ -39,7 +44,9 @@ __all__ = ["MlflowRegistry"]
 _MODEL_PATH = "model"
 _MANIFEST_FILE = "manifest.json"
 _RESOURCE_DOES_NOT_EXIST = "RESOURCE_DOES_NOT_EXIST"
+_INVALID_PARAMETER_VALUE = "INVALID_PARAMETER_VALUE"
 _MS_PER_SECOND = 1000
+_SEARCH_PAGE_SIZE = 1000
 
 
 class MlflowRegistry:
@@ -60,8 +67,29 @@ class MlflowRegistry:
         self._client: MlflowClient = MlflowClient(tracking_uri, registry_uri)
         self._artifact_root = artifact_root
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._key_locks: dict[tuple[str, int], threading.Lock] = {}
+        self._page_size = _SEARCH_PAGE_SIZE
         self._cache: dict[tuple[str, int], LoadedModel] = {}
         self._cache_dir = Path(tempfile.mkdtemp(prefix="peyto-mlflow-"))
+
+    def close(self) -> None:
+        """Drop the model cache and remove the download directory."""
+        with self._cache_lock:
+            self._cache.clear()
+            self._key_locks.clear()
+        shutil.rmtree(self._cache_dir, ignore_errors=True)
+
+    def __enter__(self) -> MlflowRegistry:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     # -- helpers -----------------------------------------------------------------------
     def _is_missing(self, exc: Exception) -> bool:
@@ -127,17 +155,27 @@ class MlflowRegistry:
         manifest: RegistrationManifest,
         metrics: Mapping[str, float],
     ) -> int:
-        """Log a training run with a pyfunc model, register it and point ``@challenger``."""
+        """Log a training run with a pyfunc model, register it and point ``@challenger``.
+
+        Tags are set in the same ``create_model_version`` call. If anything after version
+        creation fails (e.g. setting the alias), the new version is deleted again so no
+        untagged orphan remains, and the original error is re-raised.
+        """
         validate_model_name(name)
         with self._lock:
             run_id = self._log_run(name, model_dir, artifact, manifest, metrics)
             self._ensure_model(name)
             mv = self._client.create_model_version(
-                name, f"runs:/{run_id}/{_MODEL_PATH}", run_id=run_id
+                name,
+                f"runs:/{run_id}/{_MODEL_PATH}",
+                run_id=run_id,
+                tags=manifest.to_tags(),
             )
-            for key, value in manifest.to_tags().items():
-                self._client.set_model_version_tag(name, mv.version, key, value)
-            self._client.set_registered_model_alias(name, ALIAS_CHALLENGER, mv.version)
+            try:
+                self._client.set_registered_model_alias(name, ALIAS_CHALLENGER, mv.version)
+            except BaseException:
+                self._client.delete_model_version(name, mv.version)
+                raise
             return int(mv.version)
 
     def _log_run(
@@ -172,11 +210,16 @@ class MlflowRegistry:
                 manifest_path = Path(tmp) / "artifact_manifest.json"
                 manifest_path.write_text(json.dumps(artifact_json), "utf-8")
                 saved = Path(tmp) / _MODEL_PATH
+                no_uv = Path(tmp) / "no_uv_project"
+                no_uv.mkdir()
                 mlflow.pyfunc.save_model(
                     path=str(saved),
                     python_model=ForecasterPyFunc(),
                     artifacts={MODEL_DIR_KEY: str(staged_dir), MANIFEST_KEY: str(manifest_path)},
                     pip_requirements=[],
+                    # An empty dir has no uv.lock, so MLflow does not copy this repo's
+                    # uv.lock/pyproject.toml into the logged model.
+                    uv_project_path=no_uv,
                 )
                 client.log_artifacts(run_id, str(saved), _MODEL_PATH)
         except BaseException:
@@ -216,7 +259,7 @@ class MlflowRegistry:
         try:
             return int(self._client.get_model_version_by_alias(name, alias).version)
         except MlflowException as exc:
-            if self._is_missing(exc) or _is_alias_not_found(exc):
+            if _is_missing_alias(exc):
                 return None
             raise
 
@@ -235,38 +278,75 @@ class MlflowRegistry:
         Raises:
             VersionNotFound: If the model is unknown or has no versions.
         """
+        validate_model_name(name)
         aliases = self._alias_map(name)
-        found = self._client.search_model_versions(f"name = '{name}'", max_results=10_000)
+        found: list[Any] = []
+        token: str | None = None
+        while True:
+            page = self._client.search_model_versions(
+                f"name = '{name}'", max_results=self._page_size, page_token=token
+            )
+            found.extend(page)
+            token = page.token
+            if not token:
+                break
         if not found:
             raise VersionNotFound(f"unknown model {name!r}")
         return tuple(self._to_version(mv, aliases) for mv in sorted(found, key=_number))
 
     def load(self, name: str, version: int) -> LoadedModel:
         """Download the version's artifacts and restore its forecaster (cached)."""
-        cached = self._cache.get((name, version))
-        if cached is not None:
-            return cached
+        key = (name, version)
+        with self._cache_lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._cache_lock:
+                cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            loaded = self._download_and_load(name, version)
+            with self._cache_lock:
+                self._cache[key] = loaded
+            return loaded
+
+    def _download_and_load(self, name: str, version: int) -> LoadedModel:
         info = self.get_version(name, version)
         mv = self._get_mv(name, version)
-        dest = self._cache_dir / name / str(version)
-        dest.mkdir(parents=True, exist_ok=True)
-        local = Path(self._client.download_artifacts(mv.run_id, _MODEL_PATH, str(dest)))
-        data = json.loads((local / "artifacts" / "artifact_manifest.json").read_text("utf-8"))
-        artifact = _artifact_from_json(data)
-        forecaster = load_forecaster(
-            str(local / "artifacts" / "model_dir"),
-            artifact,
-            image_tag=info.tags.get("image_tag"),
-        )
-        loaded = LoadedModel(name=name, version=version, artifact=artifact, forecaster=forecaster)
-        self._cache[(name, version)] = loaded
-        return loaded
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        dest = Path(tempfile.mkdtemp(dir=self._cache_dir, prefix=f"{version}-"))
+        try:
+            local = Path(self._client.download_artifacts(mv.run_id, _MODEL_PATH, str(dest)))
+            data = json.loads((local / "artifacts" / "artifact_manifest.json").read_text("utf-8"))
+            artifact = _artifact_from_json(data)
+            forecaster = load_forecaster(
+                str(local / "artifacts" / "model_dir"),
+                artifact,
+                image_tag=info.tags.get("image_tag"),
+            )
+        except BaseException:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+        return LoadedModel(name=name, version=version, artifact=artifact, forecaster=forecaster)
 
 
 def _number(mv: Any) -> int:
     return int(mv.version)
 
 
-def _is_alias_not_found(exc: Exception) -> bool:
-    # MLflow reports a missing alias as INVALID_PARAMETER_VALUE ("... alias x not found").
-    return "not found" in str(exc).lower()
+def _is_missing_alias(exc: Exception) -> bool:
+    """True only for MLflow's "no such alias" / "no such registered model" errors.
+
+    MLflow reports a missing alias as INVALID_PARAMETER_VALUE ("Registered model alias x not
+    found.") and an unknown model as RESOURCE_DOES_NOT_EXIST ("Registered Model with name=x not
+    found"). Anything else (a bare 404, connection problems) must propagate.
+    """
+    code = getattr(exc, "error_code", None)
+    message = str(exc).lower()
+    if code == _INVALID_PARAMETER_VALUE:
+        return "alias" in message and "not found" in message
+    if code == _RESOURCE_DOES_NOT_EXIST:
+        return "registered model" in message and "not found" in message
+    return False

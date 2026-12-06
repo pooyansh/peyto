@@ -101,6 +101,7 @@ class RegistrationManifest:
     def to_tags(self) -> dict[str, str]:
         """Version tags; the promotion gate starts as ``pending``."""
         return {
+            "spec_name": self.spec_name,
             "spec_hash": self.spec_hash,
             "plugin": self.plugin,
             "plugin_version": self.plugin_version,
