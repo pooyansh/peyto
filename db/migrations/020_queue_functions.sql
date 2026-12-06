@@ -161,7 +161,4 @@ GRANT EXECUTE ON FUNCTION core.claim_job(text, text, text, int, int), core.heart
   core.reap_jobs(int, int), core.finish_job(uuid, text, text, text, int),
   core.defer_job(uuid, text, int, int, text, timestamptz)
   TO exp_role, inf_role, monitor_role;
--- M3 (030_publish.sql): the publish function finishes jobs and row-locks them
--- (FOR UPDATE needs UPDATE on a column). These grants move there with the publishing block:
---   GRANT SELECT, UPDATE (heartbeat_at) ON core.jobs TO forecast_publisher;
---   GRANT EXECUTE ON FUNCTION core.finish_job(uuid, text, text, text, int) TO forecast_publisher;
+-- The forecast_publisher grants (SELECT + UPDATE (heartbeat_at) on core.jobs, EXECUTE on finish_job) live in 030_publish.sql.
