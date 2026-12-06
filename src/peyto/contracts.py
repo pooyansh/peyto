@@ -152,7 +152,7 @@ def output_schema(quantiles: Sequence[float]) -> pa.Schema:
     names = [quantile_column(q) for q in quantiles]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate quantiles: {list(quantiles)}")
-    fields = [
+    fields: list[pa.Field[Any]] = [
         pa.field("series_id", pa.string()),
         pa.field("origin", _TS_UTC),
         pa.field("ds", _TS_UTC),

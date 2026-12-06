@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from peyto.timegrid.durations import parse_duration
 
@@ -27,7 +27,7 @@ class RunRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    steps: list[str]
+    steps: Annotated[list[str], Field(min_length=1)]
     deadline: Duration | None = None
     on: Literal["period"] | None = None
     cron: str | None = None

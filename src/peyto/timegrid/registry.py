@@ -20,12 +20,13 @@ def build_grid(
     """Build a grid from config using the plugin named by ``cfg["kind"]``.
 
     Raises:
-        GridError: If ``kind`` is missing or unknown (message lists installed kinds), or the
-            plugin does not return a TimeGrid.
+        GridError: If ``kind`` is missing, not a string or unknown (message lists installed
+            kinds), or the plugin does not return a TimeGrid.
     """
     eps = {ep.name: ep for ep in entry_points(group=GROUP)}
     kind = cfg.get("kind")
-    if kind not in eps:
+    # Guard against unhashable kinds (e.g. lists) before the dict lookup.
+    if not isinstance(kind, str) or kind not in eps:
         raise GridError(f"unknown grid kind {kind!r}; installed kinds: {sorted(eps)}")
     grid = eps[kind].load()(cfg, tz, calendars)
     if not isinstance(grid, TimeGrid):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -23,10 +24,15 @@ _LAST_DAY = date(2027, 6, 30)
 _WEEKDAY_LIMIT = 5
 
 
-def default_grid() -> CalendarGrid:
-    """Daily grid over weekdays 2026-06-01..2027-06-30 in America/Toronto."""
-    n_days = (_LAST_DAY - _FIRST_DAY).days + 1
-    days = (_FIRST_DAY + timedelta(days=i) for i in range(n_days))
+def default_grid(*, first: date = _FIRST_DAY) -> CalendarGrid:
+    """Daily grid over weekdays ``first``..2027-06-30 in America/Toronto.
+
+    Args:
+        first: Earliest possible listed day; defaults to 2026-06-01. Pass an earlier date
+            when more history before the origin is needed.
+    """
+    n_days = (_LAST_DAY - first).days + 1
+    days = (first + timedelta(days=i) for i in range(n_days))
     return CalendarGrid([d for d in days if d.weekday() < _WEEKDAY_LIMIT], "America/Toronto")
 
 
@@ -75,7 +81,7 @@ def make_inputs(
     y = np.zeros(n_rows) if zero else levels + _PATTERN[position % _CYCLE] + noise
 
     ds = [p.start for p in periods] * n_series
-    columns: dict[str, pa.Array] = {
+    columns: dict[str, pa.Array[Any]] = {
         "series_id": pa.array(
             np.repeat([f"s{i}" for i in range(n_series)], n_periods), pa.string()
         ),

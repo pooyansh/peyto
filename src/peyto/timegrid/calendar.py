@@ -77,7 +77,6 @@ class CalendarGrid:
     def _day_periods(self, d: date) -> tuple[Period, ...]:
         if self.session is None:
             return (Period(self._midnight(d), self._midnight(d + _DAY)),)
-        assert self.every is not None or self.session is not None
         open_t, close_t = self.session
         open_utc = datetime.combine(d, open_t, tzinfo=self.tz).astimezone(UTC)
         close_utc = datetime.combine(d, close_t, tzinfo=self.tz).astimezone(UTC)

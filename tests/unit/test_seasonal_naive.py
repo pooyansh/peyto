@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -94,6 +95,17 @@ def test_save_load_predict_is_identical(tmp_path) -> None:  # type: ignore[no-un
     manifest = model.save(str(tmp_path))
     assert manifest.files == {"params": "params.json"}
     loaded = SeasonalNaive.load(str(tmp_path), manifest)
+    assert loaded.predict(inputs, quantiles=_QS).table.equals(
+        model.predict(inputs, quantiles=_QS).table
+    )
+
+
+def test_save_creates_missing_directory(tmp_path: Path) -> None:
+    inputs = make_inputs(seed=2)
+    model = SeasonalNaive().fit(inputs)
+    directory = tmp_path / "nested" / "model"
+    manifest = model.save(str(directory))
+    loaded = SeasonalNaive.load(str(directory), manifest)
     assert loaded.predict(inputs, quantiles=_QS).table.equals(
         model.predict(inputs, quantiles=_QS).table
     )

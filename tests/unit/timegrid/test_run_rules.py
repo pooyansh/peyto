@@ -33,6 +33,11 @@ def test_period_validation() -> None:
         Period(datetime(2026, 1, 2, tzinfo=UTC), datetime(2026, 1, 1, tzinfo=UTC))
 
 
+def test_run_rule_rejects_empty_steps() -> None:
+    with pytest.raises(ValidationError):
+        RunRule(name="a", steps=[], on="period")
+
+
 def test_run_rule_requires_exactly_one_trigger() -> None:
     RunRule(name="a", steps=["x"], on="period")
     RunRule(name="a", steps=["x"], cron="0 * * * *")

@@ -38,6 +38,11 @@ def test_missing_kind() -> None:
         build_grid({}, tz="UTC")
 
 
+def test_unhashable_kind_rejected() -> None:
+    with pytest.raises(GridError):
+        build_grid({"kind": ["fixed"]}, tz="UTC")
+
+
 def test_plugin_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeEP:
         name = "fake"

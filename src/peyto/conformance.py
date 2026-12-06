@@ -1,7 +1,9 @@
 """CMP-1 registration gate: behavioural checks every model plugin must pass.
 
 Plugins are instantiated with no arguments (default params), so every plugin must be
-constructible and usable with defaults.
+constructible and usable with defaults. Synthetic inputs are sized from the plugin's
+declared capabilities (min_history, max_lag, max_horizon) so a correct plugin is never
+failed for inputs it never claimed to support.
 """
 
 from __future__ import annotations
@@ -9,21 +11,30 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pyarrow as pa
 
-from peyto.contracts import Forecaster, ForecastInputs, InsufficientHistoryError, output_schema
-from peyto.testing import make_inputs
-from peyto.timegrid import FixedGrid
+from peyto.contracts import (
+    Capabilities,
+    Forecaster,
+    ForecastInputs,
+    InsufficientHistoryError,
+    output_schema,
+)
+from peyto.testing import default_grid, make_inputs
+from peyto.timegrid import CalendarGrid, FixedGrid
 
 __all__ = ["ConformanceError", "ConformanceReport", "run_conformance"]
 
 _QUANTILES = (0.1, 0.5, 0.9)
 _GAPS = (0, 2)
 _N_SERIES = 3
+_MIN_PERIODS = 60
 _HORIZON = 5
+# Day of make_inputs' default ``at``; the daily origin is at most one day earlier.
+_AT_DAY = date(2026, 12, 8)
 _FIXED_AT = datetime(2026, 12, 8, 10, 23, tzinfo=UTC)
 _FIXED_LAG = timedelta(minutes=2)
 _RTOL = 1e-6
@@ -52,13 +63,47 @@ class ConformanceReport:
         return not self.failed
 
 
-def _variants(**kwargs: object) -> list[tuple[str, ForecastInputs]]:
+def _sized_periods(caps: Capabilities) -> int:
+    return max(_MIN_PERIODS, caps.min_history, caps.max_lag or 0)
+
+
+def _sized_horizon(caps: Capabilities, gap: int) -> int:
+    # max_horizon counts grid periods including the gap; keep at least one target.
+    if caps.max_horizon is None:
+        return _HORIZON
+    return max(1, min(_HORIZON, caps.max_horizon - gap))
+
+
+def _daily_grid(n_periods: int) -> CalendarGrid:
+    # Two calendar days per period plus a week of slack guarantees enough listed
+    # weekdays before the default origin for any sized history.
+    return default_grid(first=_AT_DAY - timedelta(days=2 * n_periods + 7))
+
+
+def _variants(
+    plugin_cls: type[Forecaster],
+    *,
+    n_periods: int | None = None,
+    zero: bool = False,
+    extra_covariate: bool = False,
+) -> list[tuple[str, ForecastInputs]]:
+    caps = plugin_cls.capabilities
+    history = n_periods if n_periods is not None else _sized_periods(caps)
     out: list[tuple[str, ForecastInputs]] = []
     for gap in _GAPS:
+        horizon = _sized_horizon(caps, gap)
         out.append(
             (
                 f"daily/gap={gap}",
-                make_inputs(n_series=_N_SERIES, horizon=_HORIZON, gap=gap, **kwargs),  # type: ignore[arg-type]
+                make_inputs(
+                    _daily_grid(history),
+                    n_series=_N_SERIES,
+                    n_periods=history,
+                    horizon=horizon,
+                    gap=gap,
+                    zero=zero,
+                    extra_covariate=extra_covariate,
+                ),
             )
         )
         out.append(
@@ -67,11 +112,13 @@ def _variants(**kwargs: object) -> list[tuple[str, ForecastInputs]]:
                 make_inputs(
                     FixedGrid(timedelta(minutes=10), "UTC"),
                     n_series=_N_SERIES,
-                    horizon=_HORIZON,
+                    n_periods=history,
+                    horizon=horizon,
                     gap=gap,
                     at=_FIXED_AT,
                     data_lag=_FIXED_LAG,
-                    **kwargs,  # type: ignore[arg-type]
+                    zero=zero,
+                    extra_covariate=extra_covariate,
                 ),
             )
         )
@@ -102,7 +149,7 @@ def _tables_close(a: pa.Table, b: pa.Table, *, exact: bool) -> bool:
 def check_output_shape(plugin_cls: type[Forecaster]) -> None:
     """Row count, schema, ds/h alignment and non-NaN mean."""
     name = "output_shape"
-    for label, inputs in _variants():
+    for label, inputs in _variants(plugin_cls):
         table = _fit_predict(plugin_cls, inputs)
         n_series = len(set(inputs.history["series_id"].to_pylist()))
         if table.num_rows != n_series * inputs.horizon:
@@ -124,7 +171,7 @@ def check_output_shape(plugin_cls: type[Forecaster]) -> None:
 
 def check_quantiles_monotone(plugin_cls: type[Forecaster]) -> None:
     """q10 <= q50 <= q90 on every row."""
-    for label, inputs in _variants():
+    for label, inputs in _variants(plugin_cls):
         table = _fit_predict(plugin_cls, inputs)
         q10, q50, q90 = (np.asarray(table[c]) for c in ("q10", "q50", "q90"))
         if not ((q10 <= q50) & (q50 <= q90)).all():
@@ -134,7 +181,7 @@ def check_quantiles_monotone(plugin_cls: type[Forecaster]) -> None:
 def check_roundtrip(plugin_cls: type[Forecaster]) -> None:
     """Predictions survive save/load."""
     exact = plugin_cls.capabilities.deterministic
-    for label, inputs in _variants():
+    for label, inputs in _variants(plugin_cls):
         model = plugin_cls().fit(inputs, seed=0)
         before = model.predict(inputs, quantiles=_QUANTILES).table
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,7 +196,7 @@ def check_deterministic(plugin_cls: type[Forecaster]) -> None:
     """Two fresh seeded runs agree, if the plugin declares determinism."""
     if not plugin_cls.capabilities.deterministic:
         return
-    for label, inputs in _variants():
+    for label, inputs in _variants(plugin_cls):
         if not _fit_predict(plugin_cls, inputs).equals(_fit_predict(plugin_cls, inputs)):
             raise ConformanceError("deterministic", f"[{label}] seeded runs differ")
 
@@ -165,7 +212,7 @@ def check_undeclared_covariates_ignored(plugin_cls: type[Forecaster]) -> None:
         return
     name = "undeclared_covariates_ignored"
     for (label, plain), (_, extra) in zip(
-        _variants(), _variants(extra_covariate=True), strict=True
+        _variants(plugin_cls), _variants(plugin_cls, extra_covariate=True), strict=True
     ):
         model = plugin_cls().fit(plain, seed=0)
         base = model.predict(plain, quantiles=_QUANTILES).table
@@ -180,11 +227,11 @@ def check_undeclared_covariates_ignored(plugin_cls: type[Forecaster]) -> None:
 def check_edge_cases(plugin_cls: type[Forecaster]) -> None:
     """All-zero series and single-row histories are handled gracefully."""
     name = "edge_cases"
-    for label, inputs in _variants(zero=True):
+    for label, inputs in _variants(plugin_cls, zero=True):
         table = _fit_predict(plugin_cls, inputs)
         if not all(np.isfinite(np.asarray(table[c])).all() for c in _value_columns(table)):
             raise ConformanceError(name, f"[{label}] non-finite output for all-zero series")
-    for label, inputs in _variants(n_periods=1):
+    for label, inputs in _variants(plugin_cls, n_periods=1):
         try:
             table = _fit_predict(plugin_cls, inputs)
         except InsufficientHistoryError:

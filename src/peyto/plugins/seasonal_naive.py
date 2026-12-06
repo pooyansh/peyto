@@ -7,7 +7,7 @@ import math
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Self, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -122,7 +122,7 @@ class SeasonalNaive:
                 ]
         schema = output_schema(qs)
         n = len(cols["mean"])
-        data: dict[str, pa.Array] = {
+        data: dict[str, pa.Array[Any]] = {
             "series_id": pa.array(cols["series_id"], pa.string()),
             "origin": pa.array([inputs.origin] * n, schema.field("origin").type),
             "ds": pa.array(cols["ds"], schema.field("ds").type),
@@ -133,9 +133,11 @@ class SeasonalNaive:
         return ForecastOutput(pa.table(data, schema=schema), qs)
 
     def save(self, directory: str) -> ArtifactManifest:
-        """Write ``params.json`` into ``directory``."""
+        """Write ``params.json`` into ``directory``, creating it if needed."""
         dumped = self.params.model_dump(mode="json")
-        (Path(directory) / _PARAMS_FILE).write_text(json.dumps(dumped), encoding="utf-8")
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / _PARAMS_FILE).write_text(json.dumps(dumped), encoding="utf-8")
         return ArtifactManifest(
             files={"params": _PARAMS_FILE},
             plugin=self.name,
@@ -151,8 +153,10 @@ class SeasonalNaive:
 
 
 def _split_series(history: pa.Table) -> dict[str, tuple[list[datetime], np.ndarray]]:
-    ids = history["series_id"].to_pylist()
-    ds = history["ds"].to_pylist()
+    # to_pylist() elements are untyped; the history contract guarantees str ids and
+    # tz-aware timestamp ds, so cast once at the boundary.
+    ids = cast("list[str]", history["series_id"].to_pylist())
+    ds = cast("list[datetime]", history["ds"].to_pylist())
     y = history["y"].to_numpy(zero_copy_only=False).astype(float)
     grouped: dict[str, list[int]] = {}
     for i, sid in enumerate(ids):
