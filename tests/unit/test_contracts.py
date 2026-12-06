@@ -21,6 +21,7 @@ from peyto.contracts import (
     output_schema,
     quantile_column,
 )
+from peyto.testing import history_table
 
 ORIGIN = datetime(2026, 12, 8, tzinfo=UTC)
 TS = pa.timestamp("us", tz="UTC")
@@ -28,13 +29,10 @@ TS = pa.timestamp("us", tz="UTC")
 
 def history(*days: int, ds_type: pa.DataType = TS) -> pa.Table:
     ds = [datetime(2026, 12, d, tzinfo=UTC) for d in days]
-    return pa.table(
-        {
-            "series_id": pa.array(["a"] * len(days), pa.string()),
-            "ds": pa.array(ds, ds_type),
-            "y": pa.array([1.0] * len(days), pa.float64()),
-        }
-    )
+    table = history_table(["a"] * len(days), ds, [1.0] * len(days))
+    if ds_type != TS:
+        table = table.set_column(1, "ds", table["ds"].cast(ds_type))
+    return table
 
 
 def make(**overrides: Any) -> ForecastInputs:

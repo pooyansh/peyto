@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
-from peyto.testing import default_grid, make_inputs
+from peyto.contracts import TS_UTC
+from peyto.testing import default_grid, history_table, make_inputs, weekdays
 from peyto.timegrid import FixedGrid
 
 
@@ -73,3 +75,16 @@ def test_extra_covariate_adds_column() -> None:
 
 def test_default_grid_is_daily_toronto() -> None:
     assert default_grid().tz.key == "America/Toronto"
+
+
+def test_weekdays_skips_weekends_and_excluded_days() -> None:
+    days = weekdays(date(2026, 12, 4), date(2026, 12, 9), exclude={date(2026, 12, 8)})
+    assert days == [date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 9)]
+
+
+def test_history_table_schema_and_extra_columns() -> None:
+    ds = [datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC)]
+    table = history_table(["a", "b"], ds, [1, 2], x=[0.5, 1.5])
+    assert table.schema.field("ds").type == TS_UTC
+    assert table.schema.field("y").type == pa.float64()
+    assert table.column_names == ["series_id", "ds", "y", "x"]

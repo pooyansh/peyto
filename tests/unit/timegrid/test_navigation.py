@@ -1,13 +1,13 @@
 """Navigation primitives agree with the generic search; plugin grids keep working."""
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from conftest import TZ, market_days
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from peyto.testing import MARKET_TZ, daily_market_grid, session_market_grid
 from peyto.timegrid import (
     CalendarGrid,
     FixedGrid,
@@ -26,10 +26,8 @@ NAVIGABLE: list[CalendarGrid | FixedGrid] = [
     FixedGrid(timedelta(days=1), "America/Toronto"),
     FixedGrid(timedelta(days=3), "America/Toronto"),
     FixedGrid(timedelta(hours=7), "America/Toronto", anchor=datetime(2026, 3, 1, 5, tzinfo=UTC)),
-    CalendarGrid(market_days(), TZ),
-    CalendarGrid(
-        market_days(), TZ, every=timedelta(minutes=10), session=(time(9, 30), time(16, 0))
-    ),
+    daily_market_grid(),
+    session_market_grid(),
 ]
 START = datetime(2026, 10, 25, tzinfo=UTC)  # spans both Toronto DST changes' neighbourhood
 SPAN_S = int((datetime(2027, 3, 20, tzinfo=UTC) - START).total_seconds())
@@ -74,7 +72,7 @@ def test_period_starting_matches_periods_lookup(g: CalendarGrid | FixedGrid, t: 
 
 @pytest.mark.parametrize("g", NAVIGABLE)
 def test_navigation_accepts_non_utc_instants(g: CalendarGrid | FixedGrid) -> None:
-    t = datetime(2026, 12, 7, 10, 0, tzinfo=ZoneInfo(TZ))
+    t = datetime(2026, 12, 7, 10, 0, tzinfo=ZoneInfo(MARKET_TZ))
     assert g.after(t, 3) == g.after(t.astimezone(UTC), 3)
     assert g.before(t, 3) == g.before(t.astimezone(UTC), 3)
 
@@ -89,7 +87,7 @@ def test_fixed_after_and_before_exclude_exact_boundary() -> None:
 def test_calendar_navigation_runs_out_gracefully(daily_grid: CalendarGrid) -> None:
     far = datetime(2030, 1, 1, tzinfo=UTC)
     assert daily_grid.after(far, 3) == ()
-    assert len(daily_grid.before(datetime(2026, 11, 3, tzinfo=ZoneInfo(TZ)), 5)) == 1
+    assert len(daily_grid.before(datetime(2026, 11, 3, tzinfo=ZoneInfo(MARKET_TZ)), 5)) == 1
 
 
 def test_calendar_table_is_built_once(session_grid: CalendarGrid) -> None:

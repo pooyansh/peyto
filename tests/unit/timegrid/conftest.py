@@ -2,23 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import date, time, timedelta
-
 import pytest
 
+from peyto.testing import daily_market_grid, market_days, session_market_grid
 from peyto.timegrid import CalendarGrid, InMemoryCalendarSource
-
-HOLIDAYS = {date(2026, 12, 25), date(2026, 12, 28)}
-TZ = "America/Toronto"
-
-
-def market_days() -> list[date]:
-    d, out = date(2026, 11, 2), []
-    while d <= date(2027, 1, 31):
-        if d.weekday() < 5 and d not in HOLIDAYS:
-            out.append(d)
-        d += timedelta(days=1)
-    return out
 
 
 @pytest.fixture
@@ -28,11 +15,9 @@ def calendars() -> InMemoryCalendarSource:
 
 @pytest.fixture
 def daily_grid() -> CalendarGrid:
-    return CalendarGrid(market_days(), tz=TZ)
+    return daily_market_grid()
 
 
 @pytest.fixture
 def session_grid() -> CalendarGrid:
-    return CalendarGrid(
-        market_days(), tz=TZ, every=timedelta(minutes=10), session=(time(9, 30), time(16, 0))
-    )
+    return session_market_grid()
