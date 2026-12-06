@@ -132,7 +132,7 @@ def test_steps_ahead_must_start_at_one_or_more() -> None:
 
 
 def test_invalid_tz_rejected() -> None:
-    with pytest.raises(ValueError, match="tz"):
+    with pytest.raises(ValueError, match="time zone"):
         make(tz="Mars/Olympus")
 
 
@@ -232,3 +232,10 @@ def test_capabilities_defaults() -> None:
     assert caps.deterministic is True
     assert caps.max_lag is None
     assert caps.max_horizon is None
+
+
+def test_history_ds_is_cast_to_utc_microseconds() -> None:
+    toronto = pa.timestamp("ns", tz="America/Toronto")
+    inputs = make(history=history(6, 7, 8, ds_type=toronto))
+    assert inputs.history.schema.field("ds").type == TS
+    assert inputs.history["ds"].to_pylist()[-1] == ORIGIN
