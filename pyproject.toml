@@ -2,6 +2,7 @@
 name = "peyto"
 version = "0.1.0"
 description = "Forecast platform v0"
+license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = ["pyarrow>=17", "numpy>=2.0", "pydantic>=2.7", "tzdata"]
