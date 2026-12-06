@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
 
-from peyto.contracts import ForecastInputs
+from peyto.contracts import TS_UTC, ForecastInputs
+from peyto.testing.calendars import weekdays
 from peyto.timegrid import CalendarGrid, TimeGrid, last_complete, target_periods
 from peyto.timegrid.period import previous_periods
 
-__all__ = ["default_grid", "make_inputs"]
+__all__ = ["default_grid", "history_table", "make_inputs"]
 
 _CYCLE = 5
 _PATTERN = np.array([0.0, 1.0, 2.0, 1.0, 0.0])
@@ -21,7 +23,6 @@ _LEVEL_STEP = 10.0
 _DEFAULT_AT = datetime(2026, 12, 8, 12, tzinfo=UTC)
 _FIRST_DAY = date(2026, 6, 1)
 _LAST_DAY = date(2027, 6, 30)
-_WEEKDAY_LIMIT = 5
 
 
 def default_grid(*, first: date = _FIRST_DAY) -> CalendarGrid:
@@ -31,9 +32,30 @@ def default_grid(*, first: date = _FIRST_DAY) -> CalendarGrid:
         first: Earliest possible listed day; defaults to 2026-06-01. Pass an earlier date
             when more history before the origin is needed.
     """
-    n_days = (_LAST_DAY - first).days + 1
-    days = (first + timedelta(days=i) for i in range(n_days))
-    return CalendarGrid([d for d in days if d.weekday() < _WEEKDAY_LIMIT], "America/Toronto")
+    return CalendarGrid(weekdays(first, _LAST_DAY), "America/Toronto")
+
+
+def history_table(
+    series_ids: Sequence[str] | pa.Array[Any] | np.ndarray[Any, Any],
+    ds: Sequence[datetime] | pa.Array[Any] | np.ndarray[Any, Any],
+    y: Sequence[float] | pa.Array[Any] | np.ndarray[Any, Any],
+    **extra_columns: Any,
+) -> pa.Table:
+    """Build a history table with string ``series_id``, UTC ``ds`` and float ``y`` columns.
+
+    Args:
+        series_ids: Series id per row.
+        ds: Timestamp per row (tz-aware datetimes or numpy datetime64).
+        y: Target value per row.
+        **extra_columns: Additional columns, converted with ``pa.array``.
+    """
+    columns: dict[str, pa.Array[Any]] = {
+        "series_id": pa.array(series_ids, pa.string()),
+        "ds": pa.array(ds, TS_UTC),
+        "y": pa.array(y, pa.float64()),
+    }
+    columns.update({name: pa.array(values) for name, values in extra_columns.items()})
+    return pa.table(columns)
 
 
 def make_inputs(
@@ -81,19 +103,12 @@ def make_inputs(
     y = np.zeros(n_rows) if zero else levels + _PATTERN[position % _CYCLE] + noise
 
     ds = [p.start for p in periods] * n_series
-    columns: dict[str, pa.Array[Any]] = {
-        "series_id": pa.array(
-            np.repeat([f"s{i}" for i in range(n_series)], n_periods), pa.string()
-        ),
-        "ds": pa.array(ds, pa.timestamp("us", tz="UTC")),
-        "y": pa.array(y, pa.float64()),
-    }
-    if extra_covariate:
-        columns["x_undeclared"] = pa.array(rng.normal(size=n_rows), pa.float64())
+    series_ids = np.repeat([f"s{i}" for i in range(n_series)], n_periods)
+    extra = {"x_undeclared": rng.normal(size=n_rows)} if extra_covariate else {}
 
     targets = target_periods(grid, origin.start, horizon, gap)
     return ForecastInputs(
-        history=pa.table(columns),
+        history=history_table(series_ids, ds, y, **extra),
         origin=origin.start,
         targets=tuple(p.start for p in targets),
         steps_ahead=tuple(range(gap + 1, gap + horizon + 1)),

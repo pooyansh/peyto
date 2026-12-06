@@ -1,19 +1,17 @@
 import itertools
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 
-from conftest import TZ, market_days
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from peyto.timegrid import CalendarGrid, FixedGrid, TimeGrid, last_complete, next_periods
+from peyto.testing import daily_market_grid, session_market_grid
+from peyto.timegrid import FixedGrid, TimeGrid, last_complete, next_periods
 
 GRIDS: list[TimeGrid] = [
     FixedGrid(timedelta(minutes=10), "UTC"),
     FixedGrid(timedelta(days=1), "America/Toronto"),
-    CalendarGrid(market_days(), TZ),
-    CalendarGrid(
-        market_days(), TZ, every=timedelta(minutes=10), session=(time(9, 30), time(16, 0))
-    ),
+    daily_market_grid(),
+    session_market_grid(),
 ]
 START = datetime(2026, 11, 5, tzinfo=UTC)
 SPAN_S = int((datetime(2027, 1, 25, tzinfo=UTC) - START).total_seconds())

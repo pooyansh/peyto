@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
+from typing import Annotated, Any
 
-__all__ = ["parse_duration"]
+from pydantic import BeforeValidator
+
+__all__ = ["Duration", "format_duration", "parse_duration"]
 
 _PATTERN = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
@@ -30,3 +33,27 @@ def parse_duration(s: str) -> timedelta:
     if value <= timedelta(0):
         raise ValueError(f"duration must be positive, got {s!r}")
     return value
+
+
+def format_duration(value: timedelta) -> str:
+    """Format a whole-second positive timedelta with its largest exact unit (inverse of parse).
+
+    Raises:
+        ValueError: If ``value`` is not a positive whole number of seconds.
+    """
+    seconds = value.total_seconds()
+    if seconds <= 0 or seconds != int(seconds):
+        raise ValueError(f"cannot format {value!r} as a duration string")
+    total = int(seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if total % size == 0:
+            return f"{total // size}{unit}"
+    return f"{total}s"
+
+
+def _to_timedelta(v: Any) -> Any:
+    return parse_duration(v) if isinstance(v, str) else v
+
+
+# Parsed from "10m"-style strings at validation time; stored as a timedelta.
+Duration = Annotated[timedelta, BeforeValidator(_to_timedelta)]

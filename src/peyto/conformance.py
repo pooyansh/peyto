@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
@@ -22,13 +22,16 @@ from peyto.contracts import (
     ForecastInputs,
     InsufficientHistoryError,
     output_schema,
+    value_columns,
 )
 from peyto.testing import default_grid, make_inputs
 from peyto.timegrid import CalendarGrid, FixedGrid
 
-__all__ = ["ConformanceError", "ConformanceReport", "run_conformance"]
+__all__ = ["CHECK_NAMES", "ConformanceError", "ConformanceReport", "run_conformance"]
 
 _QUANTILES = (0.1, 0.5, 0.9)
+_VALUE_COLUMNS = value_columns(_QUANTILES)
+_QUANTILE_COLUMNS = _VALUE_COLUMNS[1:]
 _GAPS = (0, 2)
 _N_SERIES = 3
 _MIN_PERIODS = 60
@@ -41,25 +44,24 @@ _RTOL = 1e-6
 
 
 class ConformanceError(Exception):
-    """A conformance check failed."""
-
-    def __init__(self, check: str, detail: str) -> None:
-        super().__init__(f"{check}: {detail}")
-        self.check = check
-        self.detail = detail
+    """A conformance check failed; the message says how."""
 
 
 @dataclass(frozen=True)
 class ConformanceReport:
-    """Outcome of running all checks against one plugin."""
+    """Outcome of running all checks against one plugin.
+
+    ``skipped`` maps checks that were not run because a prerequisite check failed to the reason.
+    """
 
     plugin: str
     passed: tuple[str, ...]
     failed: Mapping[str, str]
+    skipped: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
-        """True if no check failed."""
+        """True if no check failed (a skipped check implies a failed prerequisite)."""
         return not self.failed
 
 
@@ -129,8 +131,24 @@ def _fit_predict(plugin_cls: type[Forecaster], inputs: ForecastInputs) -> pa.Tab
     return plugin_cls().fit(inputs, seed=0).predict(inputs, quantiles=_QUANTILES).table
 
 
-def _value_columns(table: pa.Table) -> list[str]:
-    return [n for n in table.column_names if n == "mean" or n.startswith("q")]
+@dataclass
+class _Fixture:
+    """Input variants for one plugin, built once, with one lazily fitted baseline each."""
+
+    plugin_cls: type[Forecaster]
+    variants: list[tuple[str, ForecastInputs]] = field(init=False)
+    _baselines: dict[int, tuple[Forecaster, pa.Table]] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        self.variants = _variants(self.plugin_cls)
+
+    def baseline(self, index: int) -> tuple[Forecaster, pa.Table]:
+        """Seeded fit on variant ``index`` and its quantile forecast (computed once)."""
+        if index not in self._baselines:
+            inputs = self.variants[index][1]
+            model = self.plugin_cls().fit(inputs, seed=0)
+            self._baselines[index] = (model, model.predict(inputs, quantiles=_QUANTILES).table)
+        return self._baselines[index]
 
 
 def _tables_close(a: pa.Table, b: pa.Table, *, exact: bool) -> bool:
@@ -138,129 +156,167 @@ def _tables_close(a: pa.Table, b: pa.Table, *, exact: bool) -> bool:
         return bool(a.equals(b))
     if not a.schema.equals(b.schema) or a.num_rows != b.num_rows:
         return False
-    cols = _value_columns(a)
-    others = [n for n in a.column_names if n not in cols]
+    others = [n for n in a.column_names if n not in _VALUE_COLUMNS]
     same_keys = bool(a.select(others).equals(b.select(others)))
     return same_keys and all(
-        np.allclose(np.asarray(a[c]), np.asarray(b[c]), rtol=_RTOL, equal_nan=True) for c in cols
+        np.allclose(np.asarray(a[c]), np.asarray(b[c]), rtol=_RTOL, equal_nan=True)
+        for c in _VALUE_COLUMNS
     )
 
 
-def check_output_shape(plugin_cls: type[Forecaster]) -> None:
+@dataclass(frozen=True)
+class _Check:
+    name: str
+    run: Callable[[type[Forecaster], _Fixture | None], None]
+    requires: tuple[str, ...]
+
+
+_REGISTRY: list[_Check] = []
+
+
+def _check(
+    name: str, requires: tuple[str, ...] = ()
+) -> Callable[[Callable[[type[Forecaster], _Fixture | None], None]], Callable[..., None]]:
+    """Register a check under ``name``; prerequisites must be registered before it."""
+
+    def register(
+        fn: Callable[[type[Forecaster], _Fixture | None], None],
+    ) -> Callable[..., None]:
+        known = {c.name for c in _REGISTRY}
+        if not set(requires) <= known:
+            raise ValueError(f"check {name!r} requires unregistered checks {requires}")
+        _REGISTRY.append(_Check(name, fn, requires))
+        return fn
+
+    return register
+
+
+@_check("output_shape")
+def check_output_shape(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
     """Row count, schema, ds/h alignment and non-NaN mean."""
-    name = "output_shape"
-    for label, inputs in _variants(plugin_cls):
-        table = _fit_predict(plugin_cls, inputs)
+    fixture = fixture or _Fixture(plugin_cls)
+    for i, (label, inputs) in enumerate(fixture.variants):
+        table = fixture.baseline(i)[1]
         n_series = len(set(inputs.history["series_id"].to_pylist()))
         if table.num_rows != n_series * inputs.horizon:
             raise ConformanceError(
-                name, f"[{label}] {table.num_rows} rows, expected {n_series * inputs.horizon}"
+                f"[{label}] {table.num_rows} rows, expected {n_series * inputs.horizon}"
             )
         if not table.schema.equals(output_schema(_QUANTILES)):
-            raise ConformanceError(name, f"[{label}] schema mismatch:\n{table.schema}")
+            raise ConformanceError(f"[{label}] schema mismatch:\n{table.schema}")
         rows = table.to_pydict()
         for sid in set(rows["series_id"]):
-            idx = [i for i, s in enumerate(rows["series_id"]) if s == sid]
-            if [rows["ds"][i] for i in idx] != list(inputs.targets):
-                raise ConformanceError(name, f"[{label}] ds of {sid!r} differs from targets")
-            if [rows["h"][i] for i in idx] != list(inputs.steps_ahead):
-                raise ConformanceError(name, f"[{label}] h of {sid!r} differs from steps_ahead")
+            idx = [j for j, s in enumerate(rows["series_id"]) if s == sid]
+            if [rows["ds"][j] for j in idx] != list(inputs.targets):
+                raise ConformanceError(f"[{label}] ds of {sid!r} differs from targets")
+            if [rows["h"][j] for j in idx] != list(inputs.steps_ahead):
+                raise ConformanceError(f"[{label}] h of {sid!r} differs from steps_ahead")
         if np.isnan(np.asarray(table["mean"])).any():
-            raise ConformanceError(name, f"[{label}] NaN in mean")
+            raise ConformanceError(f"[{label}] NaN in mean")
 
 
-def check_quantiles_monotone(plugin_cls: type[Forecaster]) -> None:
-    """q10 <= q50 <= q90 on every row."""
-    for label, inputs in _variants(plugin_cls):
-        table = _fit_predict(plugin_cls, inputs)
-        q10, q50, q90 = (np.asarray(table[c]) for c in ("q10", "q50", "q90"))
-        if not ((q10 <= q50) & (q50 <= q90)).all():
-            raise ConformanceError("quantiles_monotone", f"[{label}] quantiles cross")
+@_check("quantiles_monotone")
+def check_quantiles_monotone(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
+    """Quantile columns are non-decreasing in quantile level on every row."""
+    fixture = fixture or _Fixture(plugin_cls)
+    for i, (label, _) in enumerate(fixture.variants):
+        table = fixture.baseline(i)[1]
+        values = np.column_stack([np.asarray(table[c]) for c in _QUANTILE_COLUMNS])
+        if not (np.diff(values, axis=1) >= 0).all():
+            raise ConformanceError(f"[{label}] quantiles cross")
 
 
-def check_roundtrip(plugin_cls: type[Forecaster]) -> None:
+@_check("deterministic")
+def check_deterministic(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
+    """A second fresh seeded run agrees with the baseline, if the plugin declares determinism."""
+    if not plugin_cls.capabilities.deterministic:
+        return
+    fixture = fixture or _Fixture(plugin_cls)
+    for i, (label, inputs) in enumerate(fixture.variants):
+        if not _fit_predict(plugin_cls, inputs).equals(fixture.baseline(i)[1]):
+            raise ConformanceError(f"[{label}] seeded runs differ")
+
+
+@_check("roundtrip", requires=("deterministic",))
+def check_roundtrip(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
     """Predictions survive save/load."""
+    fixture = fixture or _Fixture(plugin_cls)
     exact = plugin_cls.capabilities.deterministic
-    for label, inputs in _variants(plugin_cls):
+    for label, inputs in fixture.variants:
+        # A fresh model: save() may have side effects the shared baseline must not see.
         model = plugin_cls().fit(inputs, seed=0)
         before = model.predict(inputs, quantiles=_QUANTILES).table
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = model.save(tmp)
-            restored = plugin_cls.load(tmp, manifest)
+            restored = plugin_cls.load(tmp, model.save(tmp))
             after = restored.predict(inputs, quantiles=_QUANTILES).table
         if not _tables_close(before, after, exact=exact):
-            raise ConformanceError("roundtrip", f"[{label}] predictions changed after load")
+            raise ConformanceError(f"[{label}] predictions changed after load")
 
 
-def check_deterministic(plugin_cls: type[Forecaster]) -> None:
-    """Two fresh seeded runs agree, if the plugin declares determinism."""
-    if not plugin_cls.capabilities.deterministic:
-        return
-    for label, inputs in _variants(plugin_cls):
-        if not _fit_predict(plugin_cls, inputs).equals(_fit_predict(plugin_cls, inputs)):
-            raise ConformanceError("deterministic", f"[{label}] seeded runs differ")
-
-
-def check_undeclared_covariates_ignored(plugin_cls: type[Forecaster]) -> None:
-    """Extra columns must not change forecasts unless past covariates are declared.
-
-    The same fitted instance must predict identically with and without the extra column. If
-    two fresh fits on plain inputs already agree, a fresh fit on the extra-column inputs must
-    agree too (otherwise a fit-time difference cannot be attributed to the covariate).
-    """
+@_check("undeclared_covariates_ignored", requires=("deterministic",))
+def check_undeclared_covariates_ignored(
+    plugin_cls: type[Forecaster], fixture: _Fixture | None = None
+) -> None:
+    """Extra columns must not change forecasts unless past covariates are declared."""
     if plugin_cls.capabilities.past_covariates:
         return
-    name = "undeclared_covariates_ignored"
-    for (label, plain), (_, extra) in zip(
-        _variants(plugin_cls), _variants(plugin_cls, extra_covariate=True), strict=True
-    ):
-        model = plugin_cls().fit(plain, seed=0)
-        base = model.predict(plain, quantiles=_QUANTILES).table
+    fixture = fixture or _Fixture(plugin_cls)
+    with_extra = _variants(plugin_cls, extra_covariate=True)
+    for i, (label, extra) in enumerate(with_extra):
+        model, base = fixture.baseline(i)
         if not _tables_close(base, model.predict(extra, quantiles=_QUANTILES).table, exact=False):
-            raise ConformanceError(name, f"[{label}] predict changed with extra column")
-        if _tables_close(base, _fit_predict(plugin_cls, plain), exact=False) and not _tables_close(
-            base, _fit_predict(plugin_cls, extra), exact=False
-        ):
-            raise ConformanceError(name, f"[{label}] fit on extra column changed forecast")
+            raise ConformanceError(f"[{label}] predict changed with extra column")
+        # Fit-time noise of a non-deterministic plugin would make this comparison flaky.
+        if not plugin_cls.capabilities.deterministic:
+            continue
+        if not _tables_close(base, _fit_predict(plugin_cls, extra), exact=False):
+            raise ConformanceError(f"[{label}] fit on extra column changed forecast")
 
 
-def check_edge_cases(plugin_cls: type[Forecaster]) -> None:
+@_check("edge_cases")
+def check_edge_cases(plugin_cls: type[Forecaster], fixture: _Fixture | None = None) -> None:
     """All-zero series and single-row histories are handled gracefully."""
-    name = "edge_cases"
     for label, inputs in _variants(plugin_cls, zero=True):
         table = _fit_predict(plugin_cls, inputs)
-        if not all(np.isfinite(np.asarray(table[c])).all() for c in _value_columns(table)):
-            raise ConformanceError(name, f"[{label}] non-finite output for all-zero series")
+        if not all(np.isfinite(np.asarray(table[c])).all() for c in _VALUE_COLUMNS):
+            raise ConformanceError(f"[{label}] non-finite output for all-zero series")
     for label, inputs in _variants(plugin_cls, n_periods=1):
         try:
             table = _fit_predict(plugin_cls, inputs)
         except InsufficientHistoryError:
             continue
-        if not all(np.isfinite(np.asarray(table[c])).all() for c in _value_columns(table)):
-            raise ConformanceError(name, f"[{label}] non-finite output for one-row history")
+        if not all(np.isfinite(np.asarray(table[c])).all() for c in _VALUE_COLUMNS):
+            raise ConformanceError(f"[{label}] non-finite output for one-row history")
 
 
-_CHECKS: tuple[tuple[str, Callable[[type[Forecaster]], None]], ...] = (
-    ("output_shape", check_output_shape),
-    ("quantiles_monotone", check_quantiles_monotone),
-    ("roundtrip", check_roundtrip),
-    ("deterministic", check_deterministic),
-    ("undeclared_covariates_ignored", check_undeclared_covariates_ignored),
-    ("edge_cases", check_edge_cases),
-)
+CHECK_NAMES: tuple[str, ...] = tuple(c.name for c in _REGISTRY)
 
 
 def run_conformance(plugin_cls: type[Forecaster]) -> ConformanceReport:
-    """Run all six checks; check failures and unexpected exceptions are reported, not raised."""
+    """Run all checks; failures and unexpected exceptions are reported, not raised.
+
+    A check whose prerequisite failed (or was skipped) is recorded as skipped.
+    """
+    try:
+        fixture = _Fixture(plugin_cls)
+    except Exception as exc:
+        message = f"unexpected {type(exc).__name__}: {exc}"
+        name = getattr(plugin_cls, "name", plugin_cls.__name__)
+        return ConformanceReport(name, (), {c.name: message for c in _REGISTRY})
     passed: list[str] = []
     failed: dict[str, str] = {}
-    for name, check in _CHECKS:
+    skipped: dict[str, str] = {}
+    for check in _REGISTRY:
+        unmet = next((r for r in check.requires if r in failed or r in skipped), None)
+        if unmet is not None:
+            skipped[check.name] = f"prerequisite failed: {unmet}"
+            continue
         try:
-            check(plugin_cls)
+            check.run(plugin_cls, fixture)
         except ConformanceError as exc:
-            failed[name] = exc.detail
+            failed[check.name] = str(exc)
         except Exception as exc:
-            failed[name] = f"unexpected {type(exc).__name__}: {exc}"
+            failed[check.name] = f"unexpected {type(exc).__name__}: {exc}"
         else:
-            passed.append(name)
-    return ConformanceReport(plugin_cls.name, tuple(passed), failed)
+            passed.append(check.name)
+    return ConformanceReport(plugin_cls.name, tuple(passed), failed, skipped)

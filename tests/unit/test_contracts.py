@@ -21,6 +21,7 @@ from peyto.contracts import (
     output_schema,
     quantile_column,
 )
+from peyto.testing import history_table
 
 ORIGIN = datetime(2026, 12, 8, tzinfo=UTC)
 TS = pa.timestamp("us", tz="UTC")
@@ -28,13 +29,10 @@ TS = pa.timestamp("us", tz="UTC")
 
 def history(*days: int, ds_type: pa.DataType = TS) -> pa.Table:
     ds = [datetime(2026, 12, d, tzinfo=UTC) for d in days]
-    return pa.table(
-        {
-            "series_id": pa.array(["a"] * len(days), pa.string()),
-            "ds": pa.array(ds, ds_type),
-            "y": pa.array([1.0] * len(days), pa.float64()),
-        }
-    )
+    table = history_table(["a"] * len(days), ds, [1.0] * len(days))
+    if ds_type != TS:
+        table = table.set_column(1, "ds", table["ds"].cast(ds_type))
+    return table
 
 
 def make(**overrides: Any) -> ForecastInputs:
@@ -132,7 +130,7 @@ def test_steps_ahead_must_start_at_one_or_more() -> None:
 
 
 def test_invalid_tz_rejected() -> None:
-    with pytest.raises(ValueError, match="tz"):
+    with pytest.raises(ValueError, match="time zone"):
         make(tz="Mars/Olympus")
 
 
@@ -232,3 +230,21 @@ def test_capabilities_defaults() -> None:
     assert caps.deterministic is True
     assert caps.max_lag is None
     assert caps.max_horizon is None
+
+
+def test_history_ds_is_cast_to_utc_microseconds() -> None:
+    toronto = pa.timestamp("ns", tz="America/Toronto")
+    inputs = make(history=history(6, 7, 8, ds_type=toronto))
+    assert inputs.history.schema.field("ds").type == TS
+    assert inputs.history["ds"].to_pylist()[-1] == ORIGIN
+
+
+def test_nanosecond_history_is_floored_to_microseconds() -> None:
+    table = history(6, 7, 8, ds_type=pa.timestamp("ns", tz="UTC"))
+    ns = table["ds"].cast(pa.int64()).to_pylist()
+    ns[0] += 1_000_000_001 - 1_000_000_000
+    table = table.set_column(1, "ds", pa.array(ns, pa.int64()).cast(pa.timestamp("ns", tz="UTC")))
+    inputs = make(history=table)
+    assert inputs.history["ds"].type == TS
+    expected = datetime(2026, 12, 6, tzinfo=UTC)
+    assert inputs.history["ds"][0].as_py() == expected

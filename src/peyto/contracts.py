@@ -7,15 +7,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
 
-from peyto.timegrid.period import to_utc
+from peyto.timegrid.period import to_utc, validate_tz
 
 __all__ = [
+    "TS_UTC",
     "ArtifactManifest",
     "Capabilities",
     "ForecastInputs",
@@ -25,11 +25,12 @@ __all__ = [
     "LeakageError",
     "output_schema",
     "quantile_column",
+    "value_columns",
 ]
 
 _REQUIRED_HISTORY_COLUMNS = ("series_id", "ds", "y")
 _PERCENT = 100
-_TS_UTC = pa.timestamp("us", tz="UTC")
+TS_UTC = pa.timestamp("us", tz="UTC")
 
 
 class LeakageError(ValueError):
@@ -78,19 +79,14 @@ class ForecastInputs:
     static: pa.Table | None = None
 
     def __post_init__(self) -> None:
-        origin = to_utc(self.origin)
-        targets = tuple(to_utc(t) for t in self.targets)
-        object.__setattr__(self, "origin", origin)
-        object.__setattr__(self, "targets", targets)
-        self._check_history(origin)
-        self._check_targets(origin, targets)
-        self._check_steps(targets)
-        try:
-            ZoneInfo(self.tz)
-        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
-            raise ValueError(f"invalid tz name: {self.tz!r}") from exc
+        object.__setattr__(self, "origin", to_utc(self.origin))
+        object.__setattr__(self, "targets", tuple(to_utc(t) for t in self.targets))
+        self._check_history()
+        self._check_targets()
+        self._check_steps()
+        validate_tz(self.tz)
 
-    def _check_history(self, origin: datetime) -> None:
+    def _check_history(self) -> None:
         schema = self.history.schema
         for col in _REQUIRED_HISTORY_COLUMNS:
             if col not in schema.names:
@@ -98,25 +94,32 @@ class ForecastInputs:
         ds_type = schema.field("ds").type
         if not (pa.types.is_timestamp(ds_type) and ds_type.tz is not None):
             raise ValueError(f"history column 'ds' must be a tz-aware timestamp, got {ds_type}")
+        if ds_type != TS_UTC:
+            # Plugins always see microsecond UTC timestamps; finer values are floored.
+            options = pc.CastOptions(target_type=TS_UTC, allow_time_truncate=True)
+            ds = self.history["ds"].cast(options=options)
+            history = self.history.set_column(schema.get_field_index("ds"), "ds", ds)
+            object.__setattr__(self, "history", history)
         if self.history.num_rows:
             latest = pc.max(self.history["ds"]).as_py()
-            if latest > origin:
+            if latest > self.origin:
                 raise LeakageError(
-                    f"history contains rows after origin {origin.isoformat()} "
+                    f"history contains rows after origin {self.origin.isoformat()} "
                     f"(latest {latest.isoformat()})"
                 )
 
-    def _check_targets(self, origin: datetime, targets: tuple[datetime, ...]) -> None:
+    def _check_targets(self) -> None:
+        targets = self.targets
         if not targets:
             raise ValueError("targets must not be empty")
         if any(b <= a for a, b in itertools.pairwise(targets)):
             raise ValueError("targets must be strictly increasing")
-        if targets[0] <= origin:
+        if targets[0] <= self.origin:
             raise ValueError("every target must be after the origin")
 
-    def _check_steps(self, targets: tuple[datetime, ...]) -> None:
+    def _check_steps(self) -> None:
         steps = self.steps_ahead
-        if len(steps) != len(targets):
+        if len(steps) != len(self.targets):
             raise ValueError("steps_ahead must have the same length as targets")
         if any(b <= a for a, b in itertools.pairwise(steps)):
             raise ValueError("steps_ahead must be strictly increasing")
@@ -143,6 +146,15 @@ def quantile_column(q: float) -> str:
     return f"q{pct:02d}"
 
 
+def value_columns(quantiles: Sequence[float]) -> tuple[str, ...]:
+    """Names of the forecast value columns: ``mean`` then one per quantile, in order.
+
+    Raises:
+        ValueError: On invalid quantiles.
+    """
+    return ("mean", *(quantile_column(q) for q in quantiles))
+
+
 def output_schema(quantiles: Sequence[float]) -> pa.Schema:
     """Arrow schema of a forecast table with one column per quantile, in the given order.
 
@@ -154,8 +166,8 @@ def output_schema(quantiles: Sequence[float]) -> pa.Schema:
         raise ValueError(f"duplicate quantiles: {list(quantiles)}")
     fields: list[pa.Field[Any]] = [
         pa.field("series_id", pa.string()),
-        pa.field("origin", _TS_UTC),
-        pa.field("ds", _TS_UTC),
+        pa.field("origin", TS_UTC),
+        pa.field("ds", TS_UTC),
         pa.field("h", pa.int32()),
         pa.field("mean", pa.float64()),
     ]

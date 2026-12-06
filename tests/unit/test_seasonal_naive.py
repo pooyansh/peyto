@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time, timedelta
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
-import pyarrow as pa
 import pytest
 from pydantic import ValidationError
 
-from peyto.contracts import ForecastInputs, InsufficientHistoryError
+from peyto.contracts import ArtifactManifest, ForecastInputs, InsufficientHistoryError
 from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
-from peyto.testing import make_inputs
-from peyto.timegrid import CalendarGrid, FixedGrid
+from peyto.testing import MARKET_TZ, history_table, make_inputs, session_market_grid
+from peyto.timegrid import DurationLag, FixedGrid
 
 _QS = (0.1, 0.5, 0.9)
 
@@ -25,15 +26,8 @@ def _daily_inputs(values: list[float], horizon: int = 7, gap: int = 0) -> Foreca
     origin = ds[-1]
     first = n + gap
     targets = tuple(start + timedelta(days=first + i) for i in range(horizon))
-    history = pa.table(
-        {
-            "series_id": pa.array(["a"] * n, pa.string()),
-            "ds": pa.array(ds, pa.timestamp("us", tz="UTC")),
-            "y": pa.array(values, pa.float64()),
-        }
-    )
     return ForecastInputs(
-        history=history,
+        history=history_table(["a"] * n, ds, values),
         origin=origin,
         targets=targets,
         steps_ahead=tuple(range(gap + 1, gap + horizon + 1)),
@@ -86,7 +80,17 @@ def test_params_reject_invalid(bad: dict) -> None:
 
 
 def test_params_accept_duration_spec() -> None:
-    assert SeasonalNaiveParams(season_length={"every": "1d"}).season_length.every == "1d"  # type: ignore[union-attr]
+    params = SeasonalNaiveParams(season_length={"every": "1d"})  # type: ignore[arg-type]
+    assert params.season_length == DurationLag(timedelta(days=1))
+    assert params.model_dump(mode="json") == {"season_length": {"every": "1d"}}
+
+
+@pytest.mark.parametrize("saved", [5, {"every": "1d"}])
+def test_load_accepts_previously_saved_params(tmp_path: Path, saved: object) -> None:
+    (tmp_path / "params.json").write_text(json.dumps({"season_length": saved}), "utf-8")
+    manifest = ArtifactManifest({"params": "params.json"}, "seasonal_naive", "0.1.0", {})
+    loaded = SeasonalNaive.load(str(tmp_path), manifest)
+    assert loaded.params.model_dump(mode="json") == {"season_length": saved}
 
 
 def test_save_load_predict_is_identical(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -119,31 +123,17 @@ def test_fixed_ten_minute_grid() -> None:
 
 
 def test_duration_season_on_session_calendar_matches_previous_day() -> None:
-    days = [date(2026, 12, d) for d in (1, 2, 3, 4, 7, 8)]
-    grid = CalendarGrid(
-        days,
-        "America/Toronto",
-        every=timedelta(minutes=10),
-        session=(time(9, 30), time(16, 0)),
-    )
+    grid = session_market_grid()
     origin_end = datetime(2026, 12, 7, 22, tzinfo=UTC)  # after Monday close
     periods = grid.periods(datetime(2026, 12, 1, tzinfo=UTC), origin_end)
-    from zoneinfo import ZoneInfo
-
-    tz = ZoneInfo("America/Toronto")
+    tz = ZoneInfo(MARKET_TZ)
 
     def minute_of_day(p: datetime) -> float:
         loc = p.astimezone(tz)
         return float(loc.hour * 60 + loc.minute)
 
     ds = [p.start for p in periods]
-    history = pa.table(
-        {
-            "series_id": pa.array(["a"] * len(ds), pa.string()),
-            "ds": pa.array(ds, pa.timestamp("us", tz="UTC")),
-            "y": pa.array([minute_of_day(d) for d in ds], pa.float64()),
-        }
-    )
+    history = history_table(["a"] * len(ds), ds, [minute_of_day(d) for d in ds])
     targets = tuple(
         p.start
         for p in grid.periods(
@@ -155,9 +145,23 @@ def test_duration_season_on_session_calendar_matches_previous_day() -> None:
         origin=ds[-1],
         targets=targets,
         steps_ahead=tuple(range(1, len(targets) + 1)),
-        tz="America/Toronto",
+        tz=MARKET_TZ,
     )
     params = SeasonalNaiveParams(season_length={"every": "1d"})
     out = SeasonalNaive(params).fit(inputs).predict(inputs, quantiles=_QS).table.to_pydict()
     assert len(out["mean"]) == len(targets) > 30
     assert out["mean"] == [minute_of_day(t) for t in targets]
+
+
+def test_duplicate_history_row_does_not_change_duration_season_forecast() -> None:
+    inputs = _daily_inputs([float(v) for v in range(1, 21)], horizon=3)
+    params = SeasonalNaiveParams(season_length=DurationLag(timedelta(days=2)))
+    base = _predict(inputs, params)
+    rows = inputs.history.take([*range(inputs.history.num_rows), 7])
+    dup = ForecastInputs(
+        history=rows,
+        origin=inputs.origin,
+        targets=inputs.targets,
+        steps_ahead=inputs.steps_ahead,
+    )
+    assert _predict(dup, params) == base
