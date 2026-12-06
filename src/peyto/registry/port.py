@@ -1,0 +1,202 @@
+"""Model registry port: versions, registration manifest, errors and the read-only wrapper."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from peyto.contracts import ArtifactManifest
+
+if TYPE_CHECKING:
+    from peyto.registry.loader import LoadedModel
+
+__all__ = [
+    "ALIAS_CHALLENGER",
+    "ModelRegistry",
+    "ModelVersion",
+    "ReadOnlyRegistry",
+    "ReadOnlyRegistryError",
+    "RegistrationManifest",
+    "RegistryError",
+    "VersionNotFound",
+    "validate_alias",
+    "validate_model_name",
+]
+
+ALIAS_CHALLENGER = "challenger"
+_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+class RegistryError(Exception):
+    """Base class for registry errors."""
+
+
+class VersionNotFound(RegistryError):
+    """The model name or version does not exist."""
+
+
+class ReadOnlyRegistryError(RegistryError):
+    """A write was attempted through a read-only registry."""
+
+
+def validate_alias(alias: str) -> str:
+    """Return ``alias`` if valid.
+
+    Raises:
+        ValueError: If it does not match ``^[a-z][a-z0-9_]{0,63}$``.
+    """
+    if not _ALIAS_RE.fullmatch(alias):
+        raise ValueError(f"invalid alias {alias!r}: must match {_ALIAS_RE.pattern}")
+    return alias
+
+
+def validate_model_name(name: str) -> str:
+    """Return ``name`` if valid (letters, digits, ``_``, ``-``, ``.``; starts alphanumeric).
+
+    Raises:
+        ValueError: If invalid.
+    """
+    if not _NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid model name {name!r}: must match {_NAME_RE.pattern}")
+    return name
+
+
+@dataclass(frozen=True)
+class ModelVersion:
+    """One registered model version."""
+
+    name: str
+    number: int
+    run_id: str
+    tags: Mapping[str, str]
+    aliases: tuple[str, ...]
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.number < 1:
+            raise ValueError(f"version number must be >= 1, got {self.number}")
+        if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise ValueError("created_at must be timezone-aware")
+
+
+@dataclass(frozen=True)
+class RegistrationManifest:
+    """Lineage recorded with a version as tags."""
+
+    run_id: str
+    spec_name: str
+    spec_version: int
+    spec_hash: str
+    plugin: str
+    plugin_version: str
+    feast_repo_sha: str
+    image_tag: str
+    params: Mapping[str, Any] = field(default_factory=dict)
+    backtest_run_id: str = ""
+
+    def to_tags(self) -> dict[str, str]:
+        """Version tags; the promotion gate starts as ``pending``."""
+        return {
+            "spec_name": self.spec_name,
+            "spec_hash": self.spec_hash,
+            "plugin": self.plugin,
+            "plugin_version": self.plugin_version,
+            "feast_repo_sha": self.feast_repo_sha,
+            "backtest_run_id": self.backtest_run_id,
+            "gate": "pending",
+            "spec_version": str(self.spec_version),
+            "image_tag": self.image_tag,
+            "platform_run_id": self.run_id,
+        }
+
+
+@runtime_checkable
+class ModelRegistry(Protocol):
+    """Registry of model versions with movable aliases."""
+
+    def register(
+        self,
+        name: str,
+        model_dir: str,
+        artifact: ArtifactManifest,
+        manifest: RegistrationManifest,
+        metrics: Mapping[str, float],
+    ) -> int:
+        """Register a new version, point ``@challenger`` at it and return its number."""
+        ...
+
+    def set_alias(self, name: str, alias: str, version: int) -> None:
+        """Point ``alias`` at ``version``."""
+        ...
+
+    def delete_alias(self, name: str, alias: str) -> None:
+        """Remove ``alias`` (no error if absent)."""
+        ...
+
+    def resolve(self, name: str, alias: str) -> int | None:
+        """Version the alias points at, or ``None``."""
+        ...
+
+    def get_version(self, name: str, version: int) -> ModelVersion:
+        """Fetch one version.
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        ...
+
+    def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
+        """All versions, ascending by number.
+
+        Raises:
+            VersionNotFound: If the name is unknown.
+        """
+        ...
+
+    def set_tag(self, name: str, version: int, key: str, value: str) -> None:
+        """Set or overwrite a version tag."""
+        ...
+
+    def load(self, name: str, version: int) -> LoadedModel:
+        """Load the forecaster of a version.
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        ...
+
+
+_WRITE_METHODS = frozenset({"register", "set_alias", "delete_alias", "set_tag"})
+
+
+class ReadOnlyRegistry:
+    """Inference-side view: only resolve, get_version, list_versions and load."""
+
+    def __init__(self, inner: ModelRegistry) -> None:
+        self._inner = inner
+
+    def resolve(self, name: str, alias: str) -> int | None:
+        """See :meth:`ModelRegistry.resolve`."""
+        return self._inner.resolve(name, alias)
+
+    def get_version(self, name: str, version: int) -> ModelVersion:
+        """See :meth:`ModelRegistry.get_version`."""
+        return self._inner.get_version(name, version)
+
+    def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
+        """See :meth:`ModelRegistry.list_versions`."""
+        return self._inner.list_versions(name)
+
+    def load(self, name: str, version: int) -> LoadedModel:
+        """See :meth:`ModelRegistry.load`."""
+        return self._inner.load(name, version)
+
+    def __getattr__(self, attr: str) -> Any:
+        # Only reached for attributes not defined above, so write access fails loudly.
+        if attr in _WRITE_METHODS:
+            raise ReadOnlyRegistryError(f"registry is read-only; {attr!r} is not available")
+        raise AttributeError(attr)
