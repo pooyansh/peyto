@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 __all__ = [
+    "DAY",
     "GridError",
+    "NavigableGrid",
     "Period",
     "TimeGrid",
     "deadline_for",
     "last_complete",
+    "local_midnight",
     "next_periods",
+    "period_starting",
     "previous_periods",
     "require_aware",
     "run_times",
     "target_periods",
     "to_utc",
+    "validate_tz",
 ]
 
+DAY = timedelta(days=1)
 _MAX_SPAN = timedelta(days=3660)
+_EPSILON = timedelta(microseconds=1)
 
 
 class GridError(Exception):
@@ -45,6 +52,23 @@ def to_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def validate_tz(name: str) -> ZoneInfo:
+    """Return the zone called ``name``.
+
+    Raises:
+        ValueError: If ``name`` is not a known IANA time zone.
+    """
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError) as exc:
+        raise ValueError(f"unknown time zone {name!r}") from exc
+
+
+def local_midnight(d: date, tz: ZoneInfo) -> datetime:
+    """Midnight at the start of local date ``d`` in ``tz``."""
+    return datetime.combine(d, time(0), tzinfo=tz)
+
+
 @dataclass(frozen=True, order=True)
 class Period:
     """Half-open interval ``[start, end)`` labelled by ``start``."""
@@ -53,13 +77,14 @@ class Period:
     end: datetime
 
     def __post_init__(self) -> None:
-        if self.start.tzinfo is None or self.end.tzinfo is None:
-            raise ValueError("period bounds must be timezone-aware")
+        require_aware(self.start, self.end)
         if self.start >= self.end:
             raise ValueError("period start must be before end")
         # Stored in UTC so that ``end - start`` is the true elapsed time (23/25 h on DST days).
-        object.__setattr__(self, "start", self.start.astimezone(UTC))
-        object.__setattr__(self, "end", self.end.astimezone(UTC))
+        if self.start.tzinfo is not UTC:
+            object.__setattr__(self, "start", self.start.astimezone(UTC))
+        if self.end.tzinfo is not UTC:
+            object.__setattr__(self, "end", self.end.astimezone(UTC))
 
 
 @runtime_checkable
@@ -73,19 +98,86 @@ class TimeGrid(Protocol):
         ...
 
 
+@runtime_checkable
+class NavigableGrid(TimeGrid, Protocol):
+    """A grid that can also navigate directly; the free functions prefer these methods.
+
+    Grids implementing only ``tz`` and ``periods`` remain fully supported through a generic
+    search. ``t`` is always an aware datetime.
+    """
+
+    def after(self, t: datetime, n: int) -> tuple[Period, ...]:
+        """Up to ``n`` periods with start strictly after ``t``, ordered."""
+        ...
+
+    def before(self, t: datetime, n: int) -> tuple[Period, ...]:
+        """Up to ``n`` periods with start strictly before ``t``, the latest ``n``, ordered."""
+        ...
+
+    def period_starting(self, t: datetime) -> Period | None:
+        """The period starting exactly at ``t``, if any."""
+        ...
+
+
+def _search_after(grid: TimeGrid, t: datetime, n: int) -> tuple[Period, ...]:
+    """Generic ``after``: widen the window forward until ``n`` periods are found."""
+    found: list[Period] = []
+    lo, span = t, DAY
+    while len(found) < n and span <= _MAX_SPAN:
+        found.extend(p for p in grid.periods(lo, t + span) if p.start > t)
+        lo, span = t + span, span * 2
+    return tuple(found[:n])
+
+
+def _search_before(grid: TimeGrid, t: datetime, n: int) -> tuple[Period, ...]:
+    """Generic ``before``: widen the window backward until ``n`` periods are found."""
+    found: list[Period] = []
+    hi, span = t, DAY
+    while len(found) < n and span <= _MAX_SPAN:
+        found[:0] = (p for p in grid.periods(t - span, hi) if p.start < t)
+        hi, span = t - span, span * 2
+    return tuple(found[-n:])
+
+
+def _after(grid: TimeGrid, t: datetime, n: int) -> tuple[Period, ...]:
+    fast = getattr(grid, "after", None)
+    if fast is not None:
+        result: tuple[Period, ...] = fast(t, n)
+        return result
+    return _search_after(grid, t, n)
+
+
+def _before(grid: TimeGrid, t: datetime, n: int) -> tuple[Period, ...]:
+    fast = getattr(grid, "before", None)
+    if fast is not None:
+        result: tuple[Period, ...] = fast(t, n)
+        return result
+    return _search_before(grid, t, n)
+
+
+def period_starting(grid: TimeGrid, t: datetime) -> Period | None:
+    """The period of ``grid`` starting exactly at ``t``, or None."""
+    t = to_utc(t)
+    fast = getattr(grid, "period_starting", None)
+    if fast is not None:
+        found: Period | None = fast(t)
+        return found
+    hit = grid.periods(t, t + _EPSILON)
+    return hit[0] if hit and hit[0].start == t else None
+
+
 def last_complete(grid: TimeGrid, at: datetime, data_lag: timedelta) -> Period:
     """Latest period with ``end + data_lag <= at``.
 
     Raises:
-        ValueError: If ``at`` is naive or no period is found within ~10 years.
+        ValueError: If ``at`` is naive or no complete period is found.
     """
     at = to_utc(at)
-    cutoff, span = at - data_lag, timedelta(days=1)
-    while span <= _MAX_SPAN:
-        done = [p for p in grid.periods(cutoff - span, cutoff) if p.end <= cutoff]
-        if done:
-            return done[-1]
-        span *= 2
+    cutoff = at - data_lag
+    # Only the latest period starting before the cutoff can still be running.
+    for p in reversed(_before(grid, cutoff, 2)):
+        if p.end <= cutoff:
+            return p
     raise ValueError(f"no complete period found before {at.isoformat()}")
 
 
@@ -94,13 +186,10 @@ def next_periods(grid: TimeGrid, after: datetime, n: int) -> tuple[Period, ...]:
     after = to_utc(after)
     if n < 1:
         raise ValueError("n must be >= 1")
-    span = timedelta(days=1)
-    while span <= _MAX_SPAN:
-        found = [p for p in grid.periods(after, after + span) if p.start > after]
-        if len(found) >= n:
-            return tuple(found[:n])
-        span *= 2
-    raise ValueError(f"fewer than {n} periods after {after.isoformat()}")
+    found = _after(grid, after, n)
+    if len(found) < n:
+        raise ValueError(f"fewer than {n} periods after {after.isoformat()}")
+    return found
 
 
 def previous_periods(grid: TimeGrid, before: datetime, n: int) -> tuple[Period, ...] | None:
@@ -108,13 +197,8 @@ def previous_periods(grid: TimeGrid, before: datetime, n: int) -> tuple[Period, 
     before = to_utc(before)
     if n < 1:
         raise ValueError("n must be >= 1")
-    span = timedelta(days=1)
-    while span <= _MAX_SPAN:
-        found = [p for p in grid.periods(before - span, before) if p.start < before]
-        if len(found) >= n:
-            return tuple(found[-n:])
-        span *= 2
-    return None
+    found = _before(grid, before, n)
+    return found if len(found) >= n else None
 
 
 def target_periods(
@@ -137,15 +221,12 @@ def run_times(
 ) -> tuple[datetime, ...]:
     """Due instants ``period.end + data_lag`` falling in ``[start, end)``."""
     start, end = to_utc(start), to_utc(end)
-    # A period due in [start, end) ends in [start - lag, end - lag) but may begin long before,
-    # so widen the look-back until some period ends at or before the window (or give up).
+    # A period due in [start, end) ends in [start - lag, end - lag) but may begin earlier, so
+    # begin the query at the latest period starting before the window.
     lo, hi = start - data_lag, end - data_lag
-    span = timedelta(days=1)
-    periods = grid.periods(lo - span, hi)
-    while span < _MAX_SPAN and not any(p.end <= lo for p in periods):
-        span *= 2
-        periods = grid.periods(lo - span, hi)
-    due = [p.end + data_lag for p in periods]
+    prior = _before(grid, lo, 1)
+    first = prior[0].start if prior else lo
+    due = (p.end + data_lag for p in grid.periods(first, hi))
     return tuple(t for t in due if start <= t < end)
 
 

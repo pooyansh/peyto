@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from peyto.timegrid.durations import parse_duration
-from peyto.timegrid.period import GridError, Period, require_aware
+from peyto.timegrid.period import DAY, GridError, Period, local_midnight, to_utc
 
 __all__ = ["CalendarGrid", "CalendarSource", "InMemoryCalendarSource", "from_config"]
-
-_DAY = timedelta(days=1)
 
 
 class CalendarSource(Protocol):
@@ -70,13 +68,12 @@ class CalendarGrid:
         self.days = tuple(sorted(set(days)))
         self.every = every
         self.session = session
+        self._all: tuple[Period, ...] | None = None
+        self._starts: list[datetime] = []
 
-    def _midnight(self, d: date) -> datetime:
-        return datetime.combine(d, time(0), tzinfo=self.tz)
-
-    def _day_periods(self, d: date) -> tuple[Period, ...]:
+    def _day_periods(self, d: date) -> list[Period]:
         if self.session is None:
-            return (Period(self._midnight(d), self._midnight(d + _DAY)),)
+            return [Period(local_midnight(d, self.tz), local_midnight(d + DAY, self.tz))]
         open_t, close_t = self.session
         open_utc = datetime.combine(d, open_t, tzinfo=self.tz).astimezone(UTC)
         close_utc = datetime.combine(d, close_t, tzinfo=self.tz).astimezone(UTC)
@@ -84,21 +81,43 @@ class CalendarGrid:
         out: list[Period] = []
         s = open_utc
         while s + step <= close_utc:
-            out.append(Period(s.astimezone(self.tz), (s + step).astimezone(self.tz)))
+            out.append(Period(s, s + step))
             s += step
-        return tuple(out)
+        return out
+
+    def _table(self) -> tuple[tuple[Period, ...], list[datetime]]:
+        """All periods and their UTC starts, built once on first use."""
+        if self._all is None:
+            built = tuple(p for d in self.days for p in self._day_periods(d))
+            self._starts = [p.start for p in built]
+            self._all = built
+        return self._all, self._starts
 
     def periods(self, start: datetime, end: datetime) -> tuple[Period, ...]:
         """Periods whose start lies in ``[start, end)``."""
-        require_aware(start, end)
-        lo = start.astimezone(self.tz).date() - _DAY
-        hi = end.astimezone(self.tz).date()
-        i = bisect_left(self.days, lo)
-        out: list[Period] = []
-        while i < len(self.days) and self.days[i] <= hi:
-            out.extend(p for p in self._day_periods(self.days[i]) if start <= p.start < end)
-            i += 1
-        return tuple(out)
+        everything, starts = self._table()
+        lo = bisect_left(starts, to_utc(start))
+        hi = bisect_left(starts, to_utc(end))
+        return everything[lo:hi]
+
+    def after(self, t: datetime, n: int) -> tuple[Period, ...]:
+        """Up to ``n`` periods with start strictly after ``t``."""
+        everything, starts = self._table()
+        i = bisect_right(starts, to_utc(t))
+        return everything[i : i + n]
+
+    def before(self, t: datetime, n: int) -> tuple[Period, ...]:
+        """The latest (up to) ``n`` periods with start strictly before ``t``, ordered."""
+        everything, starts = self._table()
+        i = bisect_left(starts, to_utc(t))
+        return everything[max(0, i - n) : i]
+
+    def period_starting(self, t: datetime) -> Period | None:
+        """The period starting exactly at ``t``, if any."""
+        everything, starts = self._table()
+        t = to_utc(t)
+        i = bisect_left(starts, t)
+        return everything[i] if i < len(starts) and starts[i] == t else None
 
 
 def from_config(
