@@ -2,39 +2,59 @@
 
 from peyto.timegrid.calendar import CalendarGrid, CalendarSource, InMemoryCalendarSource
 from peyto.timegrid.config import RunRule, TimeConfig
-from peyto.timegrid.durations import parse_duration
+from peyto.timegrid.durations import Duration, format_duration, parse_duration
 from peyto.timegrid.fixed import FixedGrid
-from peyto.timegrid.lags import DurationLag, max_resolved_lag, resolve_lag
+from peyto.timegrid.lags import DurationLag, Lag, LagSpec, max_resolved_lag, resolve_lag
 from peyto.timegrid.period import (
+    DAY,
     GridError,
+    NavigableGrid,
     Period,
     TimeGrid,
     deadline_for,
     last_complete,
+    local_midnight,
     next_periods,
+    period_starting,
+    previous_periods,
+    require_aware,
     run_times,
     target_periods,
+    to_utc,
+    validate_tz,
 )
 from peyto.timegrid.registry import build_grid
 
 __all__ = [
+    "DAY",
     "CalendarGrid",
     "CalendarSource",
+    "Duration",
     "DurationLag",
     "FixedGrid",
     "GridError",
     "InMemoryCalendarSource",
+    "Lag",
+    "LagSpec",
+    "NavigableGrid",
     "Period",
     "RunRule",
     "TimeConfig",
     "TimeGrid",
     "build_grid",
     "deadline_for",
+    "format_duration",
     "last_complete",
+    "local_midnight",
     "max_resolved_lag",
     "next_periods",
     "parse_duration",
+    "period_starting",
+    "previous_periods",
+    "require_aware",
     "resolve_lag",
     "run_times",
     "target_periods",
+    "to_utc",
+    "validate_tz",
 ]
