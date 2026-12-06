@@ -245,3 +245,11 @@ def test_gate_config_rejects_negative_epsilon_and_extra_keys() -> None:
         GateConfig(min=0.05, epsilon=-0.1)
     with pytest.raises(ValidationError):
         GateConfig.model_validate({"min": 0.05, "bogus": 1})
+
+
+def test_result_is_bound_to_candidate_and_approver() -> None:
+    res = run(make_evidence(), approver="bob")
+    assert (res.candidate_version, res.approver) == (3, "bob")
+    d = res.to_dict()
+    assert d["candidate_version"] == 3 and d["approver"] == "bob"
+    assert run(make_evidence(), approver=None).approver is None

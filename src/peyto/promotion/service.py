@@ -22,6 +22,7 @@ history of this model as a champion.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -44,6 +45,7 @@ __all__ = [
     "rollback",
 ]
 
+_LOG = logging.getLogger(__name__)
 ALIAS_CHAMPION = "champion"
 ALIAS_PREVIOUS = "previous_champion"
 Kind = Literal["promote", "rollback"]
@@ -99,6 +101,18 @@ class _ModelLock:
         self._conn.commit()
 
     def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+    def try_acquire(self) -> bool:
+        """Take the lock without waiting; return whether it was acquired."""
+        row = self._conn.execute(
+            "SELECT pg_try_advisory_lock(hashtext(%s))", (self._key,)
+        ).fetchone()
+        self._conn.commit()
+        return bool(row and row[0])
+
+    def release(self) -> None:
+        """Release the lock."""
         self._conn.rollback()
         self._conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (self._key,))
         self._conn.commit()
@@ -147,6 +161,13 @@ def _champion_stack(rows: list[PromotionRecord]) -> list[int]:
     return stack
 
 
+def _below_last(stack: list[int], version: int) -> list[int]:
+    """Stack elements under the LAST occurrence of ``version`` (all of it if absent)."""
+    if version not in stack:
+        return stack
+    return stack[: len(stack) - 1 - stack[::-1].index(version)]
+
+
 def _insert_pending(
     conn: psycopg.Connection[Any],
     name: str,
@@ -184,13 +205,21 @@ def _finish(
             "UPDATE core.promotions SET state = %s, finished_at = now(), "
             "reason = CASE WHEN %s = '' THEN reason WHEN reason = '' THEN %s "
             "ELSE reason || ' | ' || %s END "
-            f"WHERE id = %s RETURNING {_COLUMNS}",
+            f"WHERE id = %s AND state = 'PENDING' RETURNING {_COLUMNS}",
             (state, note, note, note, row_id),
         )
         row = cur.fetchone()
     conn.commit()
-    assert row is not None
+    if row is None:
+        raise PromotionError(f"promotion {row_id} is not PENDING; state left untouched")
     return _record(row)
+
+
+def _restore_champion(registry: ModelRegistry, name: str, old: int | None) -> None:
+    if old is None:
+        registry.delete_alias(name, ALIAS_CHAMPION)
+    else:
+        registry.set_alias(name, ALIAS_CHAMPION, old)
 
 
 def _apply(
@@ -204,25 +233,49 @@ def _apply(
     actor: str,
     reason: str,
     gate: GateResult | None,
-    on_promoted: OnPromoted | None,
     delete_previous_if_none: bool,
 ) -> PromotionRecord:
-    """Audit PENDING, move the aliases, audit DONE; must run under the model lock."""
+    """Audit PENDING, move the aliases, audit DONE; must run under the model lock.
+
+    If ``@champion`` moved but a later alias write fails, ``@champion`` is restored and the row
+    is FAILED; if the restore fails too, the row is DONE (matching the registry) with a note.
+    """
     old = registry.resolve(name, ALIAS_CHAMPION)
     row_id = _insert_pending(conn, name, kind, old, to_version, actor, reason, gate)
+    champion_moved = False
     try:
         registry.set_alias(name, ALIAS_CHAMPION, to_version)
+        champion_moved = True
         if previous is not None:
             registry.set_alias(name, ALIAS_PREVIOUS, previous)
         elif delete_previous_if_none:
             registry.delete_alias(name, ALIAS_PREVIOUS)
     except Exception as exc:
-        _finish(conn, row_id, "FAILED", f"failed: {exc}")
+        if not champion_moved:
+            _finish(conn, row_id, "FAILED", f"failed: {exc}")
+            raise
+        try:
+            _restore_champion(registry, name, old)
+        except Exception as restore_exc:
+            note = (
+                f"champion moved; previous_champion update failed: {exc} "
+                f"(restoring @champion also failed: {restore_exc})"
+            )
+            _finish(conn, row_id, "DONE", note)
+        else:
+            _finish(conn, row_id, "FAILED", f"failed: {exc}")
         raise
-    record = _finish(conn, row_id, "DONE")
-    if on_promoted is not None:
-        on_promoted(name, old, to_version)
-    return record
+    return _finish(conn, row_id, "DONE")
+
+
+def _notify(on_promoted: OnPromoted | None, name: str, record: PromotionRecord) -> None:
+    """Call the best-effort hook; its failures are logged, never raised."""
+    if on_promoted is None:
+        return
+    try:
+        on_promoted(name, record.from_version, record.to_version)
+    except Exception:
+        _LOG.exception("on_promoted hook failed for %s v%s", name, record.to_version)
 
 
 def promote(
@@ -245,22 +298,30 @@ def promote(
         version: Version to promote.
         actor: Who promotes.
         reason: Free-text reason.
-        gate: Gate result; must have passed.
-        on_promoted: Hook called with ``(name, previous_champion, version)`` after DONE.
+        gate: Gate result; must have passed and be bound to ``version`` and ``actor``.
+        on_promoted: Best-effort hook called with ``(name, previous_champion, version)`` after
+            DONE and after the lock is released; its exceptions are logged, not raised.
 
     Returns:
         The DONE audit row.
 
     Raises:
-        GateFailed: If the gate did not pass (nothing is written).
+        GateFailed: If the gate did not pass or was evaluated for another version or approver
+            (nothing is written).
         VersionNotFound: If the version does not exist.
     """
     if not gate.passed:
         raise GateFailed(gate.reasons)
+    if gate.candidate_version != version:
+        raise GateFailed(
+            (f"gate was evaluated for candidate version {gate.candidate_version}, not {version}",)
+        )
+    if gate.approver is not None and gate.approver != actor:
+        raise GateFailed((f"gate was approved by {gate.approver!r}, but the actor is {actor!r}",))
     with _ModelLock(conn, name):
         registry.get_version(name, version)
         old = registry.resolve(name, ALIAS_CHAMPION)
-        return _apply(
+        record = _apply(
             conn,
             registry,
             name,
@@ -270,9 +331,10 @@ def promote(
             actor=actor,
             reason=reason,
             gate=gate,
-            on_promoted=on_promoted,
             delete_previous_if_none=False,
         )
+    _notify(on_promoted, name, record)
+    return record
 
 
 def rollback(
@@ -310,9 +372,9 @@ def rollback(
             if to_version == current:
                 raise PromotionError(f"version {to_version} is already the champion")
             target = to_version
-            below = stack[: stack.index(to_version)] if to_version in stack else stack
+            below = _below_last(stack, to_version)
         registry.get_version(name, target)
-        return _apply(
+        record = _apply(
             conn,
             registry,
             name,
@@ -322,9 +384,10 @@ def rollback(
             actor=actor,
             reason=reason,
             gate=None,
-            on_promoted=on_promoted,
             delete_previous_if_none=True,
         )
+    _notify(on_promoted, name, record)
+    return record
 
 
 def reconcile_pending(
@@ -338,8 +401,30 @@ def reconcile_pending(
     )
     updated: list[PromotionRecord] = []
     for row in pending:
-        if registry.resolve(row.model_name, ALIAS_CHAMPION) == row.to_version:
-            updated.append(_finish(conn, row.id, "DONE"))
-        else:
-            updated.append(_finish(conn, row.id, "FAILED", "reconciled: alias did not move"))
+        lock = _ModelLock(conn, row.model_name)
+        if not lock.try_acquire():
+            continue  # a live promotion in another process owns this model
+        try:
+            done = _reconcile_row(conn, registry, row.id)
+        finally:
+            lock.release()
+        if done is not None:
+            updated.append(done)
     return updated
+
+
+def _reconcile_row(
+    conn: psycopg.Connection[Any], registry: ModelRegistry, row_id: UUID
+) -> PromotionRecord | None:
+    """Re-read the row under the model lock and close it if it is still PENDING."""
+    current = _fetch(
+        conn,
+        f"SELECT {_COLUMNS} FROM core.promotions WHERE id = %s AND state = 'PENDING'",
+        (row_id,),
+    )
+    if not current:
+        return None
+    row = current[0]
+    if registry.resolve(row.model_name, ALIAS_CHAMPION) == row.to_version:
+        return _finish(conn, row.id, "DONE")
+    return _finish(conn, row.id, "FAILED", "reconciled: alias did not move")

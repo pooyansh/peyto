@@ -109,9 +109,17 @@ class Check:
 
 @dataclass(frozen=True)
 class GateResult:
-    """Outcome of all gate checks."""
+    """Outcome of all gate checks, bound to the candidate and approver it was evaluated for.
+
+    Attributes:
+        checks: One check per gate row.
+        candidate_version: The model version the evidence described.
+        approver: The approver the approval check was evaluated with, or None (dry run).
+    """
 
     checks: tuple[Check, ...]
+    candidate_version: int
+    approver: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -131,6 +139,8 @@ class GateResult:
     def to_dict(self) -> dict[str, Any]:
         """JSON-serialisable form for the audit column."""
         return {
+            "candidate_version": self.candidate_version,
+            "approver": self.approver,
             "passed": self.passed,
             "ready_for_approval": self.ready_for_approval,
             "reasons": list(self.reasons),
@@ -278,5 +288,7 @@ def evaluate(config: GateConfig, evidence: Evidence, *, approver: str | None) ->
             _calibrated(config, evidence, bt),
             _loadable(evidence),
             _approved(config, evidence, approver),
-        )
+        ),
+        candidate_version=evidence.candidate_version,
+        approver=approver,
     )
