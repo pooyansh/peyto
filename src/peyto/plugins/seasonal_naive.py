@@ -2,29 +2,33 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import ClassVar, Self
 from zoneinfo import ZoneInfo
 
 import numpy as np
-import numpy.typing as npt
-import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
 from peyto.contracts import (
-    TS_UTC,
     ArtifactManifest,
     Capabilities,
     ForecastInputs,
     ForecastOutput,
     InsufficientHistoryError,
-    output_schema,
+)
+from peyto.plugins._series import (
+    Floats,
+    Ints,
+    assemble_forecast,
+    residual_spread,
+    split_series,
+    to_us,
+    us,
 )
 from peyto.timegrid import DurationLag, LagSpec
 
@@ -36,8 +40,8 @@ _US = timedelta(microseconds=1)
 _FIRST_WALK = 8
 _WALK_GROWTH = 4
 
-_Ints = npt.NDArray[np.int64]
-_Floats = npt.NDArray[np.float64]
+_Ints = Ints
+_Floats = Floats
 
 
 class SeasonalNaiveParams(BaseModel):
@@ -89,8 +93,8 @@ class SeasonalNaive:
             InsufficientHistoryError: If an integer season exceeds a series' history length.
         """
         qs = tuple(quantiles)
-        ids, bounds, ds, y = _group_history(inputs.history)
-        targets = _to_us(inputs.targets)
+        ids, bounds, ds, y = split_series(inputs.history)
+        targets = to_us(inputs.targets)
         steps = np.asarray(inputs.steps_ahead, dtype=np.int64)
         season = self.params.season_length
         n_series, horizon = len(ids), len(targets)
@@ -107,13 +111,13 @@ class SeasonalNaive:
                     )
                 mean[i] = yi[len(yi) - season + (steps - 1) % season]
                 scale[i] = fixed_scale
-                spread[i] = _spread(yi[season:] - yi[:-season], qs)
+                spread[i] = residual_spread(yi[season:] - yi[:-season], qs)
         else:
             walker = _DurationSeason(inputs, season, ds, targets)
             for i, (lo, hi) in enumerate(bounds):
                 mean[i], scale[i], errors = walker.series(ds[lo:hi], y[lo:hi])
-                spread[i] = _spread(errors, qs)
-        return ForecastOutput(_assemble(inputs, ids, mean, scale, spread, qs, targets), qs)
+                spread[i] = residual_spread(errors, qs)
+        return ForecastOutput(assemble_forecast(inputs, ids, mean, scale, spread, qs, targets), qs)
 
     def save(self, directory: str) -> ArtifactManifest:
         """Write ``params.json`` into ``directory``, creating it if needed."""
@@ -135,64 +139,8 @@ class SeasonalNaive:
         return cls(SeasonalNaiveParams.model_validate(raw))
 
 
-def _us(value: datetime) -> int:
-    return (value - _EPOCH) // _US
-
-
-def _to_us(values: Sequence[datetime]) -> _Ints:
-    return np.fromiter((_us(v) for v in values), dtype=np.int64, count=len(values))
-
-
 def _from_us(value: int) -> datetime:
     return _EPOCH + value * _US
-
-
-def _group_history(history: pa.Table) -> tuple[list[str], list[tuple[int, int]], _Ints, _Floats]:
-    """Sort by (series, ds) and return ids, row bounds per series, int64 us ds and float y."""
-    table = history.select(["series_id", "ds", "y"]).sort_by(
-        [("series_id", "ascending"), ("ds", "ascending")]
-    )
-    encoded = table["series_id"].combine_chunks().dictionary_encode()
-    ids = [str(v) for v in encoded.dictionary.to_pylist()]
-    codes = encoded.indices.to_numpy(zero_copy_only=False)
-    cuts = np.flatnonzero(np.diff(codes)) + 1
-    edges = [0, *cuts.tolist(), len(codes)] if len(codes) else [0]
-    bounds = list(itertools.pairwise(edges))
-    ds = table["ds"].cast(pa.int64()).to_numpy()
-    y = table["y"].cast(pa.float64()).to_numpy()
-    return ids, bounds, ds, y
-
-
-def _spread(errors: _Floats, qs: Sequence[float]) -> _Floats:
-    return np.quantile(errors, qs) if len(errors) else np.zeros(len(qs))
-
-
-def _assemble(
-    inputs: ForecastInputs,
-    ids: list[str],
-    mean: _Floats,
-    scale: _Floats,
-    spread: _Floats,
-    qs: tuple[float, ...],
-    targets: _Ints,
-) -> pa.Table:
-    n_series, horizon = mean.shape
-    flat_mean = mean.ravel()
-    flat_scale = scale.ravel()
-    quantile_values = flat_mean[:, None] + np.repeat(spread, horizon, axis=0) * flat_scale[:, None]
-    schema = output_schema(qs)
-    n_rows = n_series * horizon
-    columns: list[pa.Array[Any]] = [
-        pa.array(np.repeat(np.asarray(ids, dtype=object), horizon), pa.string()),
-        pa.array(
-            np.full(n_rows, _us(inputs.origin), dtype=np.int64).view("datetime64[us]"), TS_UTC
-        ),
-        pa.array(np.tile(targets, n_series).view("datetime64[us]"), TS_UTC),
-        pa.array(np.tile(np.asarray(inputs.steps_ahead, dtype=np.int32), n_series)),
-        pa.array(flat_mean),
-    ]
-    columns.extend(pa.array(quantile_values[:, j]) for j in range(len(qs)))
-    return pa.table(columns, schema=schema)
 
 
 @dataclass
@@ -207,7 +155,7 @@ class _DurationSeason:
     def __post_init__(self) -> None:
         self._every_us = self.season.every // _US
         self._tz = ZoneInfo(self.inputs.tz)
-        self._origin = _us(self.inputs.origin)
+        self._origin = us(self.inputs.origin)
         self._candidates: list[list[int]] = [[] for _ in self.targets]
         unique = np.unique(self.ds)
         self._unique = unique
@@ -217,7 +165,7 @@ class _DurationSeason:
 
     def _lagged(self, instant: int, k: int) -> int:
         local = _from_us(instant).astimezone(self._tz)
-        return _us((local - k * self.season.every).astimezone(UTC))
+        return us((local - k * self.season.every).astimezone(UTC))
 
     def _upto(self, target_idx: int, k: int) -> _Ints:
         """Instants ``target - j * every`` (wall-clock) for ``j = 1..k``, cached per target."""
