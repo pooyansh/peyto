@@ -1,0 +1,216 @@
+"""Model plugin contract: capabilities, forecast inputs/outputs and the Forecaster protocol."""
+
+from __future__ import annotations
+
+import itertools
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pydantic
+
+from peyto.timegrid.period import to_utc
+
+__all__ = [
+    "ArtifactManifest",
+    "Capabilities",
+    "ForecastInputs",
+    "ForecastOutput",
+    "Forecaster",
+    "InsufficientHistoryError",
+    "LeakageError",
+    "output_schema",
+    "quantile_column",
+]
+
+_REQUIRED_HISTORY_COLUMNS = ("series_id", "ds", "y")
+_PERCENT = 100
+_TS_UTC = pa.timestamp("us", tz="UTC")
+
+
+class LeakageError(ValueError):
+    """History contains rows after the origin."""
+
+
+class InsufficientHistoryError(ValueError):
+    """A series is too short for this model."""
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """What a model can do; used to validate specs against plugins."""
+
+    requires_fit: bool
+    global_model: bool
+    past_covariates: bool
+    future_covariates: bool
+    static_covariates: bool
+    output: Literal["point", "quantile", "samples"]
+    strategy: Literal["recursive", "direct", "multi_output"] = "multi_output"
+    max_lag: int | None = None
+    max_horizon: int | None = None
+    min_history: int = 1
+    hardware: Literal["cpu", "gpu", "either"] = "cpu"
+    deterministic: bool = True
+
+
+@dataclass(frozen=True)
+class ForecastInputs:
+    """Validated inputs for one fit or predict call.
+
+    ``origin`` and ``targets`` are normalised to UTC on construction.
+
+    Raises:
+        ValueError: On naive datetimes, malformed history, bad targets/steps or unknown tz.
+        LeakageError: If any history row is after the origin.
+    """
+
+    history: pa.Table
+    origin: datetime
+    targets: tuple[datetime, ...]
+    steps_ahead: tuple[int, ...]
+    tz: str = "UTC"
+    future: pa.Table | None = None
+    static: pa.Table | None = None
+
+    def __post_init__(self) -> None:
+        origin = to_utc(self.origin)
+        targets = tuple(to_utc(t) for t in self.targets)
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "targets", targets)
+        self._check_history(origin)
+        self._check_targets(origin, targets)
+        self._check_steps(targets)
+        try:
+            ZoneInfo(self.tz)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ValueError(f"invalid tz name: {self.tz!r}") from exc
+
+    def _check_history(self, origin: datetime) -> None:
+        schema = self.history.schema
+        for col in _REQUIRED_HISTORY_COLUMNS:
+            if col not in schema.names:
+                raise ValueError(f"history is missing required column {col!r}")
+        ds_type = schema.field("ds").type
+        if not (pa.types.is_timestamp(ds_type) and ds_type.tz is not None):
+            raise ValueError(f"history column 'ds' must be a tz-aware timestamp, got {ds_type}")
+        if self.history.num_rows:
+            latest = pc.max(self.history["ds"]).as_py()
+            if latest > origin:
+                raise LeakageError(
+                    f"history contains rows after origin {origin.isoformat()} "
+                    f"(latest {latest.isoformat()})"
+                )
+
+    def _check_targets(self, origin: datetime, targets: tuple[datetime, ...]) -> None:
+        if not targets:
+            raise ValueError("targets must not be empty")
+        if any(b <= a for a, b in itertools.pairwise(targets)):
+            raise ValueError("targets must be strictly increasing")
+        if targets[0] <= origin:
+            raise ValueError("every target must be after the origin")
+
+    def _check_steps(self, targets: tuple[datetime, ...]) -> None:
+        steps = self.steps_ahead
+        if len(steps) != len(targets):
+            raise ValueError("steps_ahead must have the same length as targets")
+        if any(b <= a for a, b in itertools.pairwise(steps)):
+            raise ValueError("steps_ahead must be strictly increasing")
+        if steps[0] < 1:
+            raise ValueError("steps_ahead must start at 1 or more")
+
+    @property
+    def horizon(self) -> int:
+        """Number of target periods."""
+        return len(self.targets)
+
+
+def quantile_column(q: float) -> str:
+    """Column name for quantile ``q`` (0.1 -> ``q10``).
+
+    Raises:
+        ValueError: If ``q`` is outside (0, 1) or not a whole percent.
+    """
+    if not 0 < q < 1:
+        raise ValueError(f"quantile must be in (0, 1), got {q}")
+    pct = round(q * _PERCENT)
+    if pct < 1 or abs(q * _PERCENT - pct) > 1e-9:
+        raise ValueError(f"quantile must be a whole percent, got {q}")
+    return f"q{pct:02d}"
+
+
+def output_schema(quantiles: Sequence[float]) -> pa.Schema:
+    """Arrow schema of a forecast table with one column per quantile, in the given order.
+
+    Raises:
+        ValueError: On invalid or duplicate quantiles.
+    """
+    names = [quantile_column(q) for q in quantiles]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate quantiles: {list(quantiles)}")
+    fields = [
+        pa.field("series_id", pa.string()),
+        pa.field("origin", _TS_UTC),
+        pa.field("ds", _TS_UTC),
+        pa.field("h", pa.int32()),
+        pa.field("mean", pa.float64()),
+    ]
+    fields.extend(pa.field(n, pa.float64()) for n in names)
+    return pa.schema(fields)
+
+
+@dataclass(frozen=True)
+class ForecastOutput:
+    """Forecast table together with the quantiles it contains."""
+
+    table: pa.Table
+    quantiles: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        expected = output_schema(self.quantiles)
+        if not self.table.schema.equals(expected):
+            raise ValueError(f"table schema does not match expected:\n{expected}")
+
+
+@dataclass(frozen=True)
+class ArtifactManifest:
+    """Describes a saved model artifact."""
+
+    files: Mapping[str, str]
+    plugin: str
+    plugin_version: str
+    params: Mapping[str, Any]
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class Forecaster(Protocol):
+    """Model plugin contract."""
+
+    name: ClassVar[str]
+    version: ClassVar[str]
+    capabilities: ClassVar[Capabilities]
+    params_schema: ClassVar[type[pydantic.BaseModel]]
+
+    def fit(self, inputs: ForecastInputs, *, seed: int | None = None) -> Self:
+        """Fit on ``inputs.history`` and return the fitted model."""
+        ...
+
+    def predict(
+        self, inputs: ForecastInputs, *, quantiles: Sequence[float] = (0.5,)
+    ) -> ForecastOutput:
+        """Forecast ``inputs.targets`` for every series."""
+        ...
+
+    def save(self, directory: str) -> ArtifactManifest:
+        """Persist the model into ``directory``."""
+        ...
+
+    @classmethod
+    def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
+        """Restore a model saved by :meth:`save`."""
+        ...

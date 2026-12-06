@@ -1,0 +1,234 @@
+"""Tests for the forecaster contract."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any, ClassVar, Self
+from zoneinfo import ZoneInfo
+
+import pyarrow as pa
+import pydantic
+import pytest
+
+from peyto.contracts import (
+    ArtifactManifest,
+    Capabilities,
+    Forecaster,
+    ForecastInputs,
+    ForecastOutput,
+    InsufficientHistoryError,
+    LeakageError,
+    output_schema,
+    quantile_column,
+)
+
+ORIGIN = datetime(2026, 12, 8, tzinfo=UTC)
+TS = pa.timestamp("us", tz="UTC")
+
+
+def history(*days: int, ds_type: pa.DataType = TS) -> pa.Table:
+    ds = [datetime(2026, 12, d, tzinfo=UTC) for d in days]
+    return pa.table(
+        {
+            "series_id": pa.array(["a"] * len(days), pa.string()),
+            "ds": pa.array(ds, ds_type),
+            "y": pa.array([1.0] * len(days), pa.float64()),
+        }
+    )
+
+
+def make(**overrides: Any) -> ForecastInputs:
+    kwargs: dict[str, Any] = {
+        "history": history(6, 7, 8),
+        "origin": ORIGIN,
+        "targets": (ORIGIN + timedelta(days=1), ORIGIN + timedelta(days=2)),
+        "steps_ahead": (1, 2),
+    }
+    kwargs.update(overrides)
+    return ForecastInputs(**kwargs)
+
+
+def test_valid_construction_and_horizon() -> None:
+    inputs = make()
+    assert inputs.horizon == 2
+    assert inputs.tz == "UTC"
+
+
+def test_origin_and_targets_are_normalised_to_utc() -> None:
+    toronto = ZoneInfo("America/Toronto")
+    origin = datetime(2026, 12, 7, 19, 0, tzinfo=toronto)  # 2026-12-08 00:00 UTC
+    target = datetime(2026, 12, 8, 19, 0, tzinfo=toronto)
+    inputs = make(origin=origin, targets=(target,), steps_ahead=(1,), tz="America/Toronto")
+    assert inputs.origin == ORIGIN
+    assert inputs.origin.utcoffset() == timedelta(0)
+    assert inputs.targets[0].tzinfo is UTC or inputs.targets[0].utcoffset() == timedelta(0)
+
+
+def test_naive_origin_rejected() -> None:
+    with pytest.raises(ValueError, match="aware"):
+        make(origin=datetime(2026, 12, 8))
+
+
+def test_naive_target_rejected() -> None:
+    with pytest.raises(ValueError, match="aware"):
+        make(targets=(datetime(2026, 12, 9),), steps_ahead=(1,))
+
+
+def test_history_ds_must_be_tz_aware_timestamp() -> None:
+    with pytest.raises(ValueError, match="ds"):
+        make(history=history(6, 7, ds_type=pa.timestamp("us")))
+    with pytest.raises(ValueError, match="ds"):
+        make(history=history(6, 7, ds_type=pa.date32()))
+
+
+@pytest.mark.parametrize("missing", ["series_id", "ds", "y"])
+def test_history_missing_required_column_rejected(missing: str) -> None:
+    with pytest.raises(ValueError, match=missing):
+        make(history=history(6, 7).drop_columns([missing]))
+
+
+def test_history_after_origin_is_leakage() -> None:
+    with pytest.raises(LeakageError):
+        make(history=history(6, 9))
+
+
+def test_history_at_origin_is_allowed() -> None:
+    assert make(history=history(8)).horizon == 2
+
+
+def test_empty_history_is_allowed() -> None:
+    assert make(history=history()).horizon == 2
+
+
+def test_empty_targets_rejected() -> None:
+    with pytest.raises(ValueError, match="targets"):
+        make(targets=(), steps_ahead=())
+
+
+def test_non_increasing_targets_rejected() -> None:
+    t = ORIGIN + timedelta(days=1)
+    with pytest.raises(ValueError, match="increasing"):
+        make(targets=(t, t), steps_ahead=(1, 2))
+
+
+def test_target_not_after_origin_rejected() -> None:
+    with pytest.raises(ValueError, match="origin"):
+        make(targets=(ORIGIN,), steps_ahead=(1,))
+
+
+def test_steps_ahead_length_mismatch_rejected() -> None:
+    with pytest.raises(ValueError, match="steps_ahead"):
+        make(steps_ahead=(1,))
+
+
+def test_steps_ahead_not_increasing_rejected() -> None:
+    with pytest.raises(ValueError, match="steps_ahead"):
+        make(steps_ahead=(2, 2))
+
+
+def test_steps_ahead_must_start_at_one_or_more() -> None:
+    with pytest.raises(ValueError, match="steps_ahead"):
+        make(steps_ahead=(0, 1))
+
+
+def test_invalid_tz_rejected() -> None:
+    with pytest.raises(ValueError, match="tz"):
+        make(tz="Mars/Olympus")
+
+
+def test_error_types_are_value_errors() -> None:
+    assert issubclass(LeakageError, ValueError)
+    assert issubclass(InsufficientHistoryError, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("q", "expected"), [(0.1, "q10"), (0.5, "q50"), (0.05, "q05"), (0.99, "q99"), (0.29, "q29")]
+)
+def test_quantile_column(q: float, expected: str) -> None:
+    assert quantile_column(q) == expected
+
+
+@pytest.mark.parametrize("q", [0.0, 1.0, -0.1, 1.5, 0.125, 0.001])
+def test_quantile_column_invalid(q: float) -> None:
+    with pytest.raises(ValueError, match="quantile"):
+        quantile_column(q)
+
+
+def test_output_schema_fields() -> None:
+    schema = output_schema([0.9, 0.1])
+    assert schema.names == ["series_id", "origin", "ds", "h", "mean", "q90", "q10"]
+    assert schema.field("series_id").type == pa.string()
+    assert schema.field("origin").type == TS
+    assert schema.field("ds").type == TS
+    assert schema.field("h").type == pa.int32()
+    assert all(schema.field(n).type == pa.float64() for n in ("mean", "q90", "q10"))
+
+
+def test_output_schema_without_quantiles() -> None:
+    assert output_schema([]).names == ["series_id", "origin", "ds", "h", "mean"]
+
+
+def test_output_schema_duplicate_quantiles_rejected() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        output_schema([0.5, 0.5])
+
+
+def test_forecast_output_accepts_matching_schema() -> None:
+    table = output_schema([0.5]).empty_table()
+    assert ForecastOutput(table=table, quantiles=(0.5,)).table is table
+
+
+def test_forecast_output_rejects_mismatched_schema() -> None:
+    with pytest.raises(ValueError, match="schema"):
+        ForecastOutput(table=output_schema([0.5]).empty_table(), quantiles=(0.1,))
+
+
+def test_manifest_extra_defaults_to_empty() -> None:
+    m = ArtifactManifest(files={}, plugin="p", plugin_version="1", params={})
+    assert dict(m.extra) == {}
+
+
+class _Params(pydantic.BaseModel):
+    pass
+
+
+class _Dummy:
+    name: ClassVar[str] = "dummy"
+    version: ClassVar[str] = "1"
+    capabilities: ClassVar[Capabilities] = Capabilities(
+        requires_fit=False,
+        global_model=True,
+        past_covariates=False,
+        future_covariates=False,
+        static_covariates=False,
+        output="point",
+    )
+    params_schema: ClassVar[type[pydantic.BaseModel]] = _Params
+
+    def fit(self, inputs: ForecastInputs, *, seed: int | None = None) -> Self:
+        return self
+
+    def predict(self, inputs: ForecastInputs, *, quantiles: Any = (0.5,)) -> ForecastOutput:
+        return ForecastOutput(output_schema(tuple(quantiles)).empty_table(), tuple(quantiles))
+
+    def save(self, directory: str) -> ArtifactManifest:
+        return ArtifactManifest({}, self.name, self.version, {})
+
+    @classmethod
+    def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
+        return cls()
+
+
+def test_dummy_satisfies_forecaster_protocol() -> None:
+    assert isinstance(_Dummy(), Forecaster)
+    assert not isinstance(object(), Forecaster)
+
+
+def test_capabilities_defaults() -> None:
+    caps = _Dummy.capabilities
+    assert caps.strategy == "multi_output"
+    assert caps.min_history == 1
+    assert caps.hardware == "cpu"
+    assert caps.deterministic is True
+    assert caps.max_lag is None
+    assert caps.max_horizon is None
