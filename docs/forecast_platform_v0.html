@@ -1,0 +1,2264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forecast platform v0</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: engineering design doc, conclusion first, calm and exact.
+   IDEA: a transit system map for the platform, every service a station, every arrow a labelled line.
+   PICTURE: the v0 architecture drawn large on the deep-green first screen.
+   COLOUR and TYPE: deep green ground, lime-white lines, coral only for alerts; Inter Tight + Inter.
+   LAYOUT: finding across the top, wide diagram, ruled figure row, then sections under point-stating headings. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0c1412);--ink:light-dark(#12201c,#e6eee9);--mut:light-dark(#4d5d58,#a3b3ad);--rule:light-dark(#d9e2de,#24322e);--code:light-dark(#f2f6f3,#141e1b);--g:#00463c;--lime:#e6f5c8;--coral:#ff6f59;--acc:light-dark(#00463c,#bfe6a0)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Inter Tight",Inter,sans-serif;line-height:1.1;text-wrap:balance;margin:0 0 .5em}
+h2{font-size:clamp(24px,3vw,32px);margin-top:.2em}h3{font-size:19px;margin-top:1.4em}
+.band{padding:clamp(28px,4vw,64px) max(5vw,16px)}.wrap{max-width:1240px;margin:0 auto}
+p,li{max-width:72ch}code{font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+pre,.scroll{overflow-x:auto}html{scroll-padding-top:72px}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:12px 0 8px}th,td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-bottom:1px solid var(--rule)}th{font-weight:600;font-size:14px;color:var(--mut)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mut)}.stack td:empty{display:none}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<style>
+.top{position:sticky;top:0;z-index:10;background:var(--bg);border-bottom:1px solid var(--rule)}
+.top .name{padding:10px max(5vw,16px) 0;font:700 15px "Inter Tight",Inter,sans-serif;color:var(--acc)}
+.tabs{display:flex;gap:4px;padding:4px max(5vw,16px) 0;white-space:nowrap;scrollbar-width:thin}
+.tabs button{flex:none;min-height:44px;padding:0 14px;border:0;border-bottom:3px solid transparent;background:none;color:var(--mut);font:500 15px Inter,sans-serif;cursor:pointer}
+.tabs button:hover{color:var(--ink)}
+.tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--acc)}
+.tabs button:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+[role=tabpanel][hidden]{display:none}
+</style>
+<div class="top"><div class="name">Forecast platform v0 · design</div><nav class="tabs scroll" role="tablist" aria-label="Design sections"><button type="button" role="tab" id="t-overview" aria-controls="p-overview" aria-selected="true" tabindex="0" data-tab="overview">Overview</button><button type="button" role="tab" id="t-requirements" aria-controls="p-requirements" aria-selected="false" tabindex="-1" data-tab="requirements">Requirements</button><button type="button" role="tab" id="t-components" aria-controls="p-components" aria-selected="false" tabindex="-1" data-tab="components">Components</button><button type="button" role="tab" id="t-models" aria-controls="p-models" aria-selected="false" tabindex="-1" data-tab="models">Models &amp; jobs</button><button type="button" role="tab" id="t-promotion" aria-controls="p-promotion" aria-selected="false" tabindex="-1" data-tab="promotion">Promotion</button><button type="button" role="tab" id="t-versions" aria-controls="p-versions" aria-selected="false" tabindex="-1" data-tab="versions">Old versions</button><button type="button" role="tab" id="t-features" aria-controls="p-features" aria-selected="false" tabindex="-1" data-tab="features">Feature store</button><button type="button" role="tab" id="t-inference" aria-controls="p-inference" aria-selected="false" tabindex="-1" data-tab="inference">Inference flow</button><button type="button" role="tab" id="t-flows" aria-controls="p-flows" aria-selected="false" tabindex="-1" data-tab="flows">Data flows</button><button type="button" role="tab" id="t-scheduling" aria-controls="p-scheduling" aria-selected="false" tabindex="-1" data-tab="scheduling">Scheduling</button><button type="button" role="tab" id="t-monitoring" aria-controls="p-monitoring" aria-selected="false" tabindex="-1" data-tab="monitoring">Monitoring</button><button type="button" role="tab" id="t-health" aria-controls="p-health" aria-selected="false" tabindex="-1" data-tab="health">Health (open)</button><button type="button" role="tab" id="t-lineage" aria-controls="p-lineage" aria-selected="false" tabindex="-1" data-tab="lineage">Lineage</button><button type="button" role="tab" id="t-api" aria-controls="p-api" aria-selected="false" tabindex="-1" data-tab="api">API</button><button type="button" role="tab" id="t-roadmap" aria-controls="p-roadmap" aria-selected="false" tabindex="-1" data-tab="roadmap">Roadmap</button></nav></div>
+<style>
+.hero{background:var(--g);color:var(--lime)}
+.hero h1{color:#fff;font-size:clamp(32px,4.6vw,52px);max-width:22ch}
+.hero .lede{color:#e6f5c8;font-size:17px;max-width:78ch;opacity:.95}
+.map{margin:28px 0 8px;color:var(--lime)}.map .scroll>svg{display:block;width:100%;min-width:860px;height:auto}
+.map figcaption{font-size:14px;color:#cfe6c0;margin-top:10px;max-width:90ch}
+svg .bx{fill:rgba(255,255,255,.06);stroke:currentColor;stroke-width:1}
+svg .in{fill:rgba(255,255,255,.09);stroke:rgba(230,245,200,.35);stroke-width:1}
+svg .pg{fill:rgba(230,245,200,.1);stroke:#e6f5c8;stroke-width:2}
+svg .dash{fill:none;stroke:currentColor;stroke-width:1;stroke-dasharray:5 5}
+svg .t{font:700 15px "Inter Tight",Inter,sans-serif;fill:#fff}
+svg .s{font:12.5px Inter,sans-serif;fill:#e6f5c8}
+svg .m{font:12px ui-monospace,Menlo,monospace;fill:#cfe6c0}
+svg .ln{stroke:currentColor;stroke-width:1.4;fill:none}
+svg .al{stroke:#ff6f59;stroke-width:1.6;fill:none}
+svg .sec{fill:rgba(255,255,255,.03);stroke:rgba(230,245,200,.55);stroke-width:1;stroke-dasharray:6 5}
+svg .sl{font:600 12.5px Inter,sans-serif;fill:#e6f5c8;opacity:.85}
+svg .hl{fill:#e6f5c8;stroke:#e6f5c8;stroke-width:1}
+svg .db{fill:rgba(230,245,200,.16);stroke:#e6f5c8;stroke-width:1}
+svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
+.figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid rgba(230,245,200,.35);margin-top:28px}
+.figs div{padding:16px 16px 4px 0;border-right:1px solid rgba(230,245,200,.2)}.figs div:last-child{border-right:0}
+.figs b{display:block;font:700 clamp(28px,3.4vw,40px)/1 "Inter Tight",sans-serif;color:#fff}.figs span{font-size:14px;color:#cfe6c0}
+@media(max-width:700px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}.figs div:nth-child(2){border-right:0}}
+</style>
+
+
+<main>
+<div role="tabpanel" id="p-overview" aria-labelledby="t-overview" data-tab="overview">
+<header class="band hero"><div class="wrap">
+<h1>Forecast platform v0: one Postgres, three queues, no broker</h1>
+<p class="lede">FastAPI is the only entry point. Every piece of state lives in one Postgres instance: specs, jobs, forecasts, monitoring metrics, the MLflow backend and the Feast registry. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
+
+<figure class="map">
+<div class="scroll">
+<svg viewBox="0 0 1240 830" role="img" aria-label="v0 architecture grouped by part. FastAPI writes specs and jobs to Postgres and promotes models in the MLflow registry. In the compute service, worker-exp trains and registers, worker-inf runs batch predictions, and serve answers online forecast requests; both inference processes load the pinned champion read-only. Feast serves historical point-in-time features offline and latest features online from a Postgres online store filled by materialization. The monitor writes metrics and sends alerts; every run emits OpenLineage events.">
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#e6f5c8"/></marker>
+<marker id="ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#ff6f59"/></marker>
+</defs>
+<rect class="sec" x="190" y="150" width="190" height="200" rx="14"/><text class="sl" x="204" y="338">Application + web server</text>
+<rect class="sec" x="440" y="20" width="456" height="590" rx="14"/><text class="sl" x="454" y="42">Compute service</text>
+<rect class="sec" x="944" y="20" width="276" height="150" rx="14"/><text class="sl" x="958" y="42">Lineage</text>
+<rect class="sec" x="944" y="210" width="276" height="400" rx="14"/><text class="sl" x="958" y="232">Feature store</text>
+<rect class="sec" x="20" y="360" width="150" height="250" rx="14"/><text class="sl" x="34" y="382">Monitoring</text>
+<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — Postgres (local Docker now, VM later)</text>
+<rect class="sec" x="20" y="20" width="400" height="110" rx="14"/><text class="sl" x="34" y="42">Scheduler — optional profile (Prefect), or cron</text>
+<rect class="bx" x="35" y="52" width="140" height="66" rx="10" style="stroke-dasharray:5 4"/>
+<text class="t" x="105" y="79" text-anchor="middle">prefect-server</text>
+<text class="s" x="105" y="101" text-anchor="middle">UI · schedules</text>
+<rect class="bx" x="205" y="52" width="160" height="66" rx="10" style="stroke-dasharray:5 4"/>
+<text class="t" x="285" y="79" text-anchor="middle">scheduler</text>
+<text class="s" x="285" y="101" text-anchor="middle">fires chains</text>
+<line class="ln" x1="205" y1="85" x2="177" y2="85" marker-end="url(#ah)"/>
+<line class="ln" x1="285" y1="118" x2="285" y2="188" marker-end="url(#ah)"/>
+<text class="s" x="293" y="142">POST /v1/chains</text>
+<rect class="bx" x="30" y="205" width="130" height="70" rx="10"/>
+<text class="t" x="95" y="234" text-anchor="middle">Clients</text>
+<text class="s" x="95" y="256" text-anchor="middle">users · CI</text>
+<rect class="bx" x="205" y="190" width="160" height="100" rx="10"/>
+<text class="t" x="285" y="218" text-anchor="middle">api</text>
+<text class="s" x="285" y="242" text-anchor="middle">FastAPI + Uvicorn</text>
+<text class="m" x="285" y="264" text-anchor="middle">specs · runs · jobs</text>
+<rect class="hl" x="460" y="190" width="170" height="100" rx="10"/>
+<text class="t" x="545" y="218" text-anchor="middle" style="fill:#00463c">Model registry</text>
+<text class="s" x="545" y="242" text-anchor="middle" style="fill:#00463c">MLflow server</text>
+<text class="m" x="545" y="264" text-anchor="middle" style="fill:#00463c">@challenger → @champion</text>
+<rect class="bx" x="720" y="60" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="88" text-anchor="middle">worker-exp</text>
+<text class="s" x="800" y="112" text-anchor="middle">backtest · train</text>
+<text class="m" x="800" y="134" text-anchor="middle">queue: experiment</text>
+<rect class="bx" x="720" y="320" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="348" text-anchor="middle">serve</text>
+<text class="s" x="800" y="372" text-anchor="middle">online forecasts</text>
+<text class="m" x="800" y="394" text-anchor="middle">:8001 · read-only</text>
+<rect class="bx" x="720" y="480" width="160" height="100" rx="10"/>
+<text class="t" x="800" y="508" text-anchor="middle">worker-inf</text>
+<text class="s" x="800" y="532" text-anchor="middle">batch · materialize</text>
+<text class="m" x="800" y="554" text-anchor="middle">queue: inference</text>
+<rect class="bx" x="960" y="65" width="240" height="90" rx="10"/>
+<text class="t" x="1080" y="92" text-anchor="middle">OpenLineage client</text>
+<text class="s" x="1080" y="114" text-anchor="middle">→ Marquez (optional UI)</text>
+<text class="m" x="1080" y="136" text-anchor="middle">jobs · runs · datasets</text>
+<rect class="bx" x="1000" y="250" width="204" height="100" rx="10"/>
+<text class="t" x="1102" y="278" text-anchor="middle">Feast · offline</text>
+<text class="s" x="1102" y="302" text-anchor="middle">point-in-time joins</text>
+<text class="m" x="1102" y="324" text-anchor="middle">historical features</text>
+<rect class="bx" x="1000" y="460" width="204" height="100" rx="10"/>
+<text class="t" x="1102" y="488" text-anchor="middle">Feast · online</text>
+<text class="s" x="1102" y="512" text-anchor="middle">latest values by key</text>
+<text class="m" x="1102" y="534" text-anchor="middle">Postgres online store</text>
+<rect class="bx" x="35" y="395" width="120" height="65" rx="10" style="stroke:#ff6f59"/>
+<text class="t" x="95" y="422" text-anchor="middle">Alerts</text>
+<text class="s" x="95" y="444" text-anchor="middle">Slack / email</text>
+<rect class="bx" x="35" y="500" width="120" height="85" rx="10"/>
+<text class="t" x="95" y="527" text-anchor="middle">monitor</text>
+<text class="s" x="95" y="549" text-anchor="middle">checks · evaluate</text>
+<text class="m" x="95" y="569" text-anchor="middle">queue: monitoring</text>
+<rect class="db" x="30" y="690" width="130" height="90" rx="10"/>
+<text class="t" x="95" y="716" text-anchor="middle">forecast_app</text>
+<text class="t" x="95" y="736" text-anchor="middle">.monitoring</text>
+<text class="s" x="95" y="760" text-anchor="middle">checks · accuracy</text>
+<rect class="db" x="205" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="285" y="722" text-anchor="middle">forecast_app.core</text>
+<text class="s" x="285" y="746" text-anchor="middle">specs · jobs · runs</text>
+<rect class="db" x="465" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="545" y="722" text-anchor="middle">mlflow DB</text>
+<text class="s" x="545" y="746" text-anchor="middle">runs · versions</text>
+<text class="s" x="545" y="766" text-anchor="middle">+ artifact volume</text>
+<rect class="db" x="720" y="690" width="160" height="90" rx="10"/>
+<text class="t" x="800" y="722" text-anchor="middle">forecast schema</text>
+<text class="s" x="800" y="746" text-anchor="middle">forecasts · staging</text>
+<rect class="dbo" x="900" y="690" width="104" height="90" rx="10"/>
+<text class="t" x="952" y="722" text-anchor="middle">marquez</text>
+<text class="s" x="952" y="746" text-anchor="middle">optional</text>
+<rect class="db" x="1024" y="690" width="156" height="90" rx="10"/>
+<text class="t" x="1102" y="722" text-anchor="middle">feast DB</text>
+<text class="s" x="1102" y="746" text-anchor="middle">registry · offline</text>
+<text class="s" x="1102" y="766" text-anchor="middle">+ online tables</text>
+<line class="ln" x1="160" y1="240" x2="203" y2="240" marker-end="url(#ah)"/>
+<text class="s" x="181" y="231" text-anchor="middle">REST</text>
+<line class="ln" x1="285" y1="290" x2="285" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="293" y="540">insert spec / job</text>
+<line class="ln" x1="365" y1="240" x2="458" y2="240" marker-end="url(#ah)"/>
+<text class="s" x="410" y="231" text-anchor="middle">promote</text>
+<path class="ln" d="M720 110 L545 110 L545 188" marker-end="url(#ah)"/>
+<text class="s" x="632" y="100" text-anchor="middle">register @challenger</text>
+<path class="ln" d="M720 370 L650 370 L650 228 L632 228" marker-end="url(#ah)"/>
+<path class="ln" d="M720 530 L670 530 L670 262 L632 262" marker-end="url(#ah)"/>
+<text class="s" x="678" y="455">both load @champion</text>
+<line class="ln" x1="545" y1="290" x2="545" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="553" y="632">backend + artifacts</text>
+<line class="ln" x1="800" y1="580" x2="800" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="808" y="632">write forecasts</text>
+<line class="ln" x1="880" y1="110" x2="958" y2="110" marker-end="url(#ah)"/>
+<text class="s" x="920" y="101" text-anchor="middle">events</text>
+<line class="ln" x1="896" y1="300" x2="998" y2="300" marker-end="url(#ah)"/>
+<text class="s" x="972" y="291" text-anchor="middle">offline</text>
+<path class="ln" d="M880 370 L920 370 L920 510 L998 510" marker-end="url(#ah)"/>
+<text class="s" x="950" y="501">online</text>
+<line class="ln" x1="1102" y1="350" x2="1102" y2="458" marker-end="url(#ah)"/>
+<text class="s" x="1110" y="409">materialize</text>
+<line class="ln" x1="1102" y1="560" x2="1102" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="1094" y="632" text-anchor="end">all feast tables</text>
+<line class="al" x1="95" y1="500" x2="95" y2="462" marker-end="url(#ahc)"/>
+<line class="ln" x1="95" y1="585" x2="95" y2="688" marker-end="url(#ah)"/>
+<text class="s" x="103" y="632">accuracy + checks</text>
+</svg>
+</div>
+<figcaption>The scheduler only fires chains through the API; ordering is enforced by the job queue, so the scheduler can be replaced (or be plain cron) without touching the rest. Dashed frames are the seven parts. Arrows point from the caller to what it calls or writes. Storage blocks sit under the part that writes them. The model registry is highlighted because moving its <code>@champion</code> alias, through the API, is the only path from experimentation into inference. Batch jobs read Feast offline (point-in-time). <code>serve</code> reads Feast online, which a scheduled materialize job keeps current. Dashed boxes are optional: the Prefect scheduler (cron can replace it) and Marquez. On narrow screens the drawing scrolls sideways.</figcaption>
+</figure>
+
+<div class="figs">
+<div><b>7</b><span>core containers; Prefect (2) and Marquez (2) are optional profiles</span></div>
+<div><b>1</b><span>stateful service: Postgres with 3 core databases; prefect and marquez come with optional profiles</span></div>
+<div><b>3</b><span>job queues: experiment, inference, monitoring</span></div>
+<div><b>0</b><span>message brokers or cloud dependencies</span></div>
+</div>
+</div></header>
+</div>
+<div role="tabpanel" id="p-requirements" aria-labelledby="t-requirements" data-tab="requirements" hidden>
+<section class="band" id="s-reqs"><div class="wrap">
+<h2>v0 is done when every functional requirement passes its check and the non-functional targets hold</h2>
+<h3>Functional requirements, by part</h3>
+<table class="stack"><thead><tr><th>ID</th><th>Part</th><th>Requirement</th><th>Acceptance check</th></tr></thead><tbody>
+<tr><td>APP-1</td><td>Application</td><td>Register, validate (all four layers) and version ForecastSpecs</td><td>An edit creates version n+1. Old versions are unchanged. The content hash appears in run manifests.</td></tr>
+<tr><td>APP-2</td><td>Application</td><td>Submit backtest, train, predict and evaluate runs asynchronously</td><td>Returns <code>202 {job_id}</code>. A repeated <code>idempotency_key</code> returns the same job.</td></tr>
+<tr><td>APP-3</td><td>Application</td><td>Job status, listing and cancel</td><td>States: <code>PENDING → RUNNING → SUCCEEDED | FAILED</code>; <code>PENDING → CANCELLED</code>; <code>PENDING → UPSTREAM_FAILED</code> when a dependency fails or is cancelled; <code>RUNNING → PENDING</code> when a lease expires with attempts left; <code>FAILED | CANCELLED | UPSTREAM_FAILED → PENDING</code> (attempts reset) when a chain is resent. Nothing else.</td></tr>
+<tr><td>APP-4</td><td>Application</td><td>Promote a registered <code>@challenger</code> version to <code>@champion</code> through the gate</td><td>Refused (409, with reasons) if any gate check fails or no approver. Every move writes an audit row and a lineage event.</td></tr>
+<tr><td>APP-5</td><td>Application</td><td>Read forecasts by spec and origin, and monitoring results</td><td>Paged responses. No endpoint returns an unbounded row set.</td></tr>
+<tr><td>APP-6</td><td>Application</td><td>Roll back to the previous champion in one call</td><td><code>@champion</code> returns to <code>@previous_champion</code>. Audited. The next predict uses it.</td></tr>
+<tr><td>APP-7</td><td>Application</td><td>API keys map to a principal and roles; <code>submitted_by</code> recorded on chains, jobs, promotions</td><td>A modeler key can't promote. An approver can't promote a version they trained.</td></tr>
+<tr><td>CMP-1</td><td>Compute</td><td>Discover model plugins via entry points; only conformance-passing plugins usable</td><td><code>GET /v1/plugins</code> lists capabilities and params schema. A failing plugin is rejected at spec validation.</td></tr>
+<tr><td>CMP-2</td><td>Compute</td><td>Backtest with expanding or sliding origins</td><td>Metrics stored by series × h × origin, plus aggregates in MLflow.</td></tr>
+<tr><td>CMP-3</td><td>Compute</td><td>Train and register as <code>@challenger</code></td><td>A new model version exists with manifest tags. Zero-shot plugins register without a fit.</td></tr>
+<tr><td>CMP-4</td><td>Compute</td><td>Batch predict for one origin with the champion pinned</td><td>The run record holds a version number, not an alias. The forecast partition appears atomically.</td></tr>
+<tr><td>CMP-5</td><td>Compute</td><td>Experimentation and inference separated</td><td>Separate queues. <code>inf_role</code> cannot register models. <code>exp_role</code> cannot publish. <code>inf_role</code> can publish only through the definer functions, and has no DDL rights. Tested.</td></tr>
+<tr><td>CMP-6</td><td>Compute</td><td>Online and what-if forecasts from <code>serve</code> with the pinned champion</td><td>For the same origin and as_of, the same output as a batch run of that version. Both use origin = last complete trading day. Overrides change only the overridden covariates.</td></tr>
+<tr><td>CMP-7</td><td>Compute</td><td>Run any registered version explicitly, for backtest, predict or backfill</td><td>Output goes to <code>adhoc_forecasts</code> or <code>backtest_metrics</code> under that version. Official forecasts are unchanged.</td></tr>
+<tr><td>CMP-8</td><td>Compute</td><td>Reproduce a past run from its manifest</td><td><code>:rerun</code> uses the same model version, spec version, origin and image, and the as_of recorded in <code>core.runs</code> by the attempt that succeeded. Its diff against the original is empty for deterministic plugins. Tested.</td></tr>
+<tr><td>CMP-9</td><td>Compute</td><td>Recursive, direct and multi-output models use the same frames, with one Feast fetch per forecast</td><td>Two Feast calls per origin regardless of H. ŷ never written to Feast. Same output from batch and online for the same inputs.</td></tr>
+<tr><td>CMP-10</td><td>Compute</td><td>Fenced completion and publishing: only the current lease holder can heartbeat, finish or publish, and only through <code>core.publish_forecast</code></td><td>A reaped worker can't stage, finish or attach. Staging is per attempt. The heartbeat stops before publishing. An attached partition is never dropped. <code>inf_role</code> has no DDL rights. Tested.</td></tr>
+<tr><td>CMP-11</td><td>Compute</td><td>Defer with backoff instead of failing when inputs are late</td><td>A deferred attempt isn't claimable before its backoff, which is clamped to the deadline, and doesn't count toward max attempts. Deferral is refused once the deadline has passed, and always when as_of is pinned (rerun, default backfill); the job then fails. A resend sets <code>attempt_base = attempts</code> and <code>deferrals = 0</code>, so the new budget is exactly max attempts. Attempt numbers stay unique. Tested.</td></tr>
+<tr><td>FS-1</td><td>Feature store</td><td>Point-in-time-correct retrieval for stacked backtest origins</td><td>Two Feast calls per backtest (history and static, then known-future rows), with all origins stacked. A leakage test on shifted data passes.</td></tr>
+<tr><td>FS-2</td><td>Feature store</td><td>Known-future covariates served as known at the origin</td><td>A known-future value revised after the origin doesn't appear in that origin's frame.</td></tr>
+<tr><td>FS-3</td><td>Feature store</td><td>Online retrieval of the latest features for a spec's feature service</td><td><code>serve</code> gets every feature the champion needs for 100 series in one online call.</td></tr>
+<tr><td>FS-4</td><td>Feature store</td><td>Scheduled incremental materialization with freshness tracking</td><td>Online values are no older than the spec's limit. A skew sample matches offline reads.</td></tr>
+<tr><td>FS-5</td><td>Feature store</td><td>Known-future events served point-in-time offline and materialized ahead online</td><td>A backtest from before an announcement doesn't see the event. An announced event is online for all its future target dates within one materialize run.</td></tr>
+<tr><td>FS-6</td><td>Feature store</td><td>scheduled_at gives origin; each attempt reads at its own as_of (claim time); history must end exactly at origin</td><td>At 06:15 Tuesday, origin is Monday and h = 1 is Tuesday. A build landing at 06:30 heals on a deferred retry with a fresh as_of. Past the deadline the job fails and alerts. Tested.</td></tr>
+<tr><td>FS-7</td><td>Feature store</td><td>Event moves and cancellations leave no ghost; late-loaded revisions aren't skipped</td><td>Old date shows no event after the revision. A revision loaded late is expanded. Tested.</td></tr>
+<tr><td>STO-1</td><td>Storage</td><td>All state in one Postgres: <code>forecast_app</code>, <code>mlflow</code>, <code>feast</code>, plus <code>prefect</code> and <code>marquez</code> when those profiles are on</td><td>Stopping every container except Postgres and the artifact volume loses nothing.</td></tr>
+<tr><td>STO-2</td><td>Storage</td><td>Published forecasts are immutable, with exactly one official partition per spec and origin</td><td>A second official publish for the same spec and origin is refused by Postgres (overlapping partition value) and its job ends <code>FAILED</code>. Re-runs write to <code>adhoc_forecasts</code>. Replacing an official forecast is a separate, approver-only operation (detach the old partition and attach the new one in one transaction). Tested.</td></tr>
+<tr><td>SCH-1</td><td>Scheduler</td><td>Create runs on each spec's schedules and on events, sending the scheduled instant as <code>scheduled_at</code></td><td>A late or retried trigger sends the same scheduled_at, gets the same origin and resolves to the same jobs. as_of is never set by the scheduler.</td></tr>
+<tr><td>SCH-2</td><td>Scheduler</td><td>Run steps in order and stop on failure</td><td>Enforced by the job queue: <code>predict</code> isn't claimable until <code>materialize</code> SUCCEEDED, and a failure marks downstream jobs <code>UPSTREAM_FAILED</code>. Holds for any scheduler.</td></tr>
+<tr><td>SCH-3</td><td>Scheduler</td><td>Backfill and catch-up</td><td>A date range creates one chain per business day. Missed runs either run late (Prefect) or are flagged by the deadline check and backfilled (cron).</td></tr>
+<tr><td>SCH-4</td><td>Scheduler</td><td>Replaceable</td><td>It only uses <code>GET /v1/schedules</code>, <code>POST /v1/chains</code> and <code>GET /v1/chains/{id}</code>. The platform image has no scheduler dependency.</td></tr>
+<tr><td>MON-1</td><td>Monitoring</td><td>Job health: failures, stale heartbeats, missed schedules</td><td>A killed consumer's job, including <code>monitor</code>'s own <code>evaluate</code>, is requeued by any other consumer within one claim cycle after its 120 s lease expires.</td></tr>
+<tr><td>MON-2</td><td>Monitoring</td><td>Input checks block predict</td><td>A stale or empty source table stops the run and raises an alert.</td></tr>
+<tr><td>MON-3</td><td>Monitoring</td><td>Accuracy on matured actuals: WAPE, bias, MASE, skill vs seasonal naive by h and origin, using the same labels as training (<code>labels_daily_v1</code> at the evaluate run's as_of)</td><td>Matches a hand-computed fixture to 1e-9. The Feast suite checks that the service returns the same labels as the training view.</td></tr>
+<tr><td>MON-4</td><td>Monitoring</td><td>Threshold rules post to a webhook</td><td>Each rule in <code>monitoring.yaml</code> fires once per breach, not once per check.</td></tr>
+<tr><td>MON-5</td><td>Monitoring</td><td>Accuracy by event window as well as by step</td><td>Event-day and ±k-day metrics stored separately and usable by the promotion gate.</td></tr>
+<tr><td>HLT-1</td><td>Health</td><td>Health signals per component, as listed on the Health tab (tooling open)</td><td>Each listed signal is collected and alertable once a tool is chosen.</td></tr>
+<tr><td>LIN-1</td><td>Lineage</td><td>Every run emits <code>START</code> and <code>COMPLETE</code> or <code>FAIL</code> with its inputs and outputs</td><td>Marquez (or the file transport) shows a run per job, with Feast views, model version and output table linked.</td></tr>
+<tr><td>LIN-2</td><td>Lineage</td><td>One run id across systems</td><td>Per attempt: <code>core.runs.id</code> = OpenLineage <code>runId</code> = MLflow tag. Forecast rows carry <code>job_id</code> and <code>attempt</code> of the attempt that published, which identify that run.</td></tr>
+<tr><td>LIN-3</td><td>Lineage</td><td>Promotions appear in lineage</td><td>Each alias move emits a <code>{spec}.promote</code> event naming the version promoted.</td></tr>
+</tbody></table>
+
+<h3>Non-functional requirements</h3>
+<table class="stack"><thead><tr><th>Area</th><th>Requirement</th><th>Target or measure</th></tr></thead><tbody>
+<tr><td>Portability</td><td>Runs from one compose file. Local Docker → VM by env vars only. No vendor SDK outside adapters.</td><td>CI runs the end-to-end test on <code>docker compose up</code>.</td></tr>
+<tr><td>Reproducibility</td><td>The same manifest on the same data reproduces the forecast</td><td>Bit-identical for deterministic plugins; within declared tolerance otherwise</td></tr>
+<tr><td>Lineage completeness</td><td>Every run traceable from forecast row back to source tables and model version</td><td>100% of runs have a terminal OpenLineage event. Emission adds under 1 s per job and never fails a job.</td></tr>
+<tr><td>Isolation</td><td>Experimentation and inference cannot write each other's outputs</td><td>Enforced by DB grants and registry adapter mode. Covered by tests.</td></tr>
+<tr><td>Reliability</td><td>No lost or half-published work</td><td>An API restart loses no jobs. Stale jobs requeue within about 2 min (120 s lease plus one claim cycle). A worker that lost its lease can't heartbeat, finish or publish (fencing). A failed batch is never visible.</td></tr>
+<tr><td>Performance</td><td>Control plane stays responsive. Jobs start promptly.</td><td>Control endpoints p95 under 200 ms. Job pickup within 10 s (5 s poll). Online forecast for up to 100 series with CPU models p95 under 500 ms. Proposed targets, to confirm with load.</td></tr>
+<tr><td>Schedule reliability</td><td>Scheduled work runs on time</td><td>Each deadline is met or alerted. Late runs are visible in the scheduler UI.</td></tr>
+<tr><td>Feature freshness</td><td>Online features are current enough to forecast from</td><td>Online store at most 26 h behind the offline store for daily sources (set per spec). Online/offline skew sample: zero mismatches.</td></tr>
+<tr><td>Scalability</td><td>Scale by adding processes, not redesigning</td><td>API stateless. Workers added per queue. <code>SKIP LOCKED</code> prevents double claims.</td></tr>
+<tr><td>Observability</td><td>Every log line and metric ties to a run</td><td>Structured JSON logs carry <code>run_id</code> and <code>job_id</code>. <code>/healthz</code> and <code>/readyz</code> exist.</td></tr>
+<tr><td>Security</td><td>Least privilege and no secrets in specs</td><td>Secrets from env only. API keys map to a principal and roles (viewer, modeler, approver, admin, service), and promotion requires approver ≠ author. Per-service DB roles (<code>exp_role</code>, <code>inf_role</code>, <code>serve_role</code>; publishing only through definer functions). Pinned images. No runtime <code>pip install</code>.</td></tr>
+<tr><td>Maintainability</td><td>Dependencies swappable and upgrades safe</td><td>Feast, MLflow and OpenLineage client pinned, each behind a port, each with an upgrade test.</td></tr>
+<tr><td>Testability</td><td>Behaviour proven before release</td><td>Plugin conformance suite, adapter tests against real containers, golden end-to-end backtest.</td></tr>
+<tr><td>Backup and recovery</td><td>Recoverable from host loss</td><td>Nightly <code>pg_dump</code> of all databases plus an artifact-volume snapshot. RPO 24 h. Restore rehearsed once before go-live.</td></tr>
+</tbody></table>
+</div></section>
+</div>
+<div role="tabpanel" id="p-components" aria-labelledby="t-components" data-tab="components" hidden>
+<section class="band" id="s-deploy"><div class="wrap">
+<h2>Seven core containers, two optional profiles, one image for all the platform services</h2>
+<p>The <code>api</code>, both workers, <code>serve</code> and <code>monitor</code> are the same Python package with different entrypoints. That keeps the model plugins, the Feast SDK and the metric library identical everywhere a forecast is produced or scored.</p>
+<table class="stack"><thead><tr><th>Container</th><th>Runs</th><th>Talks to</th><th>State</th></tr></thead><tbody>
+<tr><td><code>postgres</code></td><td>Postgres 16 with databases <code>forecast_app</code>, <code>mlflow</code>, <code>feast</code></td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>mlflow</code></td><td><code>mlflow server</code>, tracking + model registry</td><td>Postgres (<code>mlflow</code> DB), artifact volume</td><td>Artifacts on a volume (MinIO/S3 later)</td></tr>
+<tr><td><code>api</code></td><td>FastAPI on Uvicorn. Validates, records, dispatches. Never trains or predicts in-request.</td><td>Postgres, MLflow (read and alias moves)</td><td>None</td></tr>
+<tr><td><code>worker-exp</code></td><td>Backtest, train, register</td><td>Postgres, Feast, MLflow (read/write)</td><td>None</td></tr>
+<tr><td><code>worker-inf</code></td><td>Batch predict for a given origin; materialize online features</td><td>Postgres, Feast, MLflow (read-only)</td><td>None</td></tr>
+<tr><td><code>serve</code></td><td>FastAPI on port 8001: online forecasts and what-if requests, using the pinned champion and Feast's online store</td><td>Feast online store, MLflow (read-only), Postgres as <code>serve_role</code> (inserts <code>forecast.online_requests</code> only)</td><td>None (model cached in memory)</td></tr>
+<tr><td><code>monitor</code></td><td>One process, two loops: the checks loop (job health, input checks, freshness, deadlines, alert rules) and a claim loop on the <code>monitoring</code> queue for <code>evaluate</code> jobs. The claim loop uses the shared worker code (heartbeat, lease reaping).</td><td>Postgres, alert webhook</td><td>None</td></tr>
+<tr><td><code>prefect-server</code> (profile <code>scheduler</code>)</td><td>Prefect API and UI (port 4200), one replica, no Redis. Omit it if you schedule with cron.</td><td>Postgres (<code>prefect</code> DB)</td><td>In Postgres</td></tr>
+<tr><td><code>scheduler</code> (profile <code>scheduler</code>)</td><td>Small image (prefect + httpx). <code>serve()</code> fires chains on each spec's schedules. Replaceable by cron.</td><td><code>api</code>, <code>prefect-server</code></td><td>None</td></tr>
+<tr><td><code>marquez</code>, <code>marquez-web</code> (optional)</td><td>Lineage API and UI that receive OpenLineage events</td><td>Postgres (<code>marquez</code> DB)</td><td>In Postgres</td></tr>
+</tbody></table>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_PASSWORD: ${PG_PASSWORD} }
+    volumes: [pgdata:/var/lib/postgresql/data, ./db/init:/docker-entrypoint-initdb.d]  # creates 3 DBs + roles
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 5s }
+  mlflow:
+    image: forecast/mlflow:local            # mlflow + psycopg2, pinned
+    command: >
+      mlflow server --host 0.0.0.0 --port 5000
+      --backend-store-uri postgresql://mlflow:${MLFLOW_PW}@postgres/mlflow
+      --artifacts-destination /mlartifacts --serve-artifacts
+    volumes: [mlartifacts:/mlartifacts]
+    depends_on: { postgres: { condition: service_healthy } }
+  api:
+    image: forecast/platform:${VERSION}
+    command: uvicorn forecast.api.main:app --host 0.0.0.0 --port 8000
+    env_file: [.env, .env.api]              # api_role
+    ports: ["8000:8000"]
+  worker-exp:
+    image: forecast/platform:${VERSION}
+    command: forecast-worker --queue experiment
+    env_file: [.env, .env.exp]              # DB role exp_role, registry mode read_write
+  worker-inf:
+    image: forecast/platform:${VERSION}
+    command: forecast-worker --queue inference
+    env_file: [.env, .env.inf]              # DB role inf_role, registry mode read_only
+  serve:
+    image: forecast/platform:${VERSION}
+    command: uvicorn forecast.serve.main:app --host 0.0.0.0 --port 8001
+    env_file: [.env, .env.serve]            # serve_role: read forecasts, insert online_requests; read-only registry
+    ports: ["8001:8001"]
+  monitor:
+    image: forecast/platform:${VERSION}
+    command: forecast-monitor --config /etc/forecast/monitoring.yaml --queue monitoring
+    env_file: [.env, .env.monitor]          # monitor_role; one process, two loops: checks + claim loop for evaluate jobs
+    restart: unless-stopped
+  prefect-server:                           # optional: docker compose --profile scheduler up (or use cron)
+    image: prefecthq/prefect:${PREFECT_VERSION}   # pinned, e.g. 3.x
+    profiles: [scheduler]
+    command: prefect server start --host 0.0.0.0
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:${PREFECT_PW}@postgres:5432/prefect
+    ports: ["4200:4200"]
+  scheduler:
+    image: forecast/scheduler:${VERSION}    # prefect + httpx only; the platform image has no Prefect
+    profiles: [scheduler]
+    command: python serve.py
+    environment:
+      PREFECT_API_URL: http://prefect-server:4200/api
+      FORECAST_API_URL: http://api:8000
+      FORECAST_API_KEY: ${SCHEDULER_API_KEY}
+    depends_on: [prefect-server, api]
+  marquez:                                  # optional: docker compose --profile lineage up
+    image: marquezproject/marquez:${MARQUEZ_VERSION}
+    profiles: [lineage]
+    environment: { MARQUEZ_PORT: 5000, POSTGRES_HOST: postgres, POSTGRES_DB: marquez,
+                   POSTGRES_USER: marquez, POSTGRES_PASSWORD: ${MARQUEZ_PW} }
+    ports: ["5002:5000"]                    # host 5002, since MLflow already uses 5000
+  marquez-web:
+    image: marquezproject/marquez-web:${MARQUEZ_VERSION}
+    profiles: [lineage]
+    environment: { MARQUEZ_HOST: marquez, MARQUEZ_PORT: 5000 }
+    ports: ["3000:3000"]
+volumes: { pgdata: {}, mlartifacts: {} }
+
+# .env (shared): OPENLINEAGE_NAMESPACE=forecast-platform
+#   with Marquez:    OPENLINEAGE_URL=http://marquez:5000
+#   without Marquez: file transport, events land in ./lineage/</code></pre></div>
+<p class="note">The Marquez env names follow its published compose setup. Check them against the release you pin.</p>
+<p class="note">Moving to a VM means running the same file with <code>.env</code> pointing at the VM's Postgres. Moving artifacts to MinIO or S3 means changing <code>--artifacts-destination</code>. No code changes.</p>
+</div></section>
+<section class="band" id="s-registry"><div class="wrap">
+<h2>MLflow is the registry; a NoSQL registry would mean rebuilding MLflow</h2>
+<p>Model versioning, aliases, links from versions back to the runs that produced them, and an artifact layout are what a registry is. A document store gives you none of these out of the box and adds a second datastore next to Postgres. MLflow on Postgres gives you all of them, and the same API targets Unity Catalog if this ever runs on Databricks.</p>
+<table class="stack"><thead><tr><th>Concern</th><th>MLflow on Postgres</th><th>NoSQL registry (Mongo, Dynamo…)</th></tr></thead><tbody>
+<tr><td>Versions + aliases</td><td>Built in: <code>models:/name@champion</code></td><td>Write it yourself</td></tr>
+<tr><td>Lineage to runs, params, metrics</td><td>Built in</td><td>Write it yourself</td></tr>
+<tr><td>Artifact storage</td><td>Managed (volume → S3/MinIO)</td><td>Separate blob store anyway</td></tr>
+<tr><td>Extra infrastructure</td><td>Reuses the Postgres you already run</td><td>A second database to back up and secure</td></tr>
+<tr><td>Arbitrary metadata</td><td>Tags on runs and versions (manifest, spec hash)</td><td>Flexible documents (its one real advantage)</td></tr>
+</tbody></table>
+<p>To keep it swappable, workers never import <code>mlflow</code> directly. They call a <code>ModelRegistry</code> port with <code>register</code>, <code>set_alias</code>, <code>resolve(alias) → version</code> and <code>load</code>. There is one generic <code>pyfunc</code> wrapper that loads any plugin by entry-point name plus its manifest, so MLflow never needs a flavour per library. A <code>FilesystemRegistry</code> adapter backs tests.</p>
+</div></section>
+<section class="band" id="s-split"><div class="wrap">
+<h2>Experimentation and inference never share a write path</h2>
+<table class="stack"><thead><tr><th></th><th>Experimentation (<code>worker-exp</code>)</th><th>Inference (<code>worker-inf</code>)</th></tr></thead><tbody>
+<tr><td>Job kinds</td><td><code>backtest</code>, <code>train</code></td><td><code>predict</code>, <code>materialize</code>; online requests handled by <code>serve</code></td></tr>
+<tr><td>Feature reads</td><td>Feast offline: historical retrieval across many origins</td><td>Feast offline as of one origin (batch); Feast online (<code>serve</code>)</td></tr>
+<tr><td>Model access</td><td>Logs runs, registers versions as <code>@challenger</code></td><td>Resolves <code>@champion</code> to a version number, then loads it. Read-only.</td></tr>
+<tr><td>Writes</td><td><code>core.runs</code>, backtest metrics, MLflow</td><td><code>forecast.forecasts</code>, <code>core.runs</code></td></tr>
+<tr><td>Queue</td><td><code>experiment</code></td><td><code>inference</code></td></tr>
+<tr><td>Postgres role</td><td><code>exp_role</code>: nothing on <code>forecast.forecasts</code> and no <code>EXECUTE</code> on the publishing functions</td><td><code>inf_role</code>: <code>EXECUTE</code> on the three publishing functions; no table rights on <code>forecast.forecasts</code></td></tr>
+<tr><td>Scaling / compute</td><td>Bursty, heavy, can use GPU later</td><td>Scheduled, predictable, latency matters</td></tr>
+</tbody></table>
+<h3>The promotion gate is the only bridge</h3>
+<ol>
+<li><code>train</code> registers a new version and sets <code>@challenger</code>.</li>
+<li><code>PUT /v1/models/{name}/aliases/champion {version}</code> checks the spec's gate. The default gate is backtest skill against seasonal naive of at least the configured minimum, plus an approver.</li>
+<li>The API moves the alias and writes an audit row. The next <code>predict</code> picks it up and pins the version number in its run record, so an alias move mid-run cannot mix versions.</li>
+</ol>
+<p class="note">MLflow OSS has no per-role write permissions unless you enable its auth app. In v0 the read-only rule is enforced by the adapter: the inference build of <code>ModelRegistry</code> exposes only <code>resolve</code> and <code>load</code>.</p>
+</div></section>
+<section class="band" id="s-postgres"><div class="wrap">
+<h2>Three core databases, plus two for optional profiles, so any one can move off this instance later</h2>
+<h3>Database roles (<code>forecast_app</code>)</h3>
+<table class="stack"><thead><tr><th>Role</th><th>Used by</th><th>Can</th></tr></thead><tbody>
+<tr><td><code>queue_owner</code> (no login)</td><td>—</td><td>Owns <code>core.*</code>, <code>monitoring.*</code> and the queue functions</td></tr>
+<tr><td><code>forecast_publisher</code> (no login)</td><td>—</td><td>Owns <code>forecast.*</code>, <code>forecast_stage.*</code> and the publishing functions</td></tr>
+<tr><td><code>api_role</code></td><td><code>api</code></td><td>Insert and reset jobs and chains, cancel, register specs (creates the spec's forecast table), read forecasts and monitoring</td></tr>
+<tr><td><code>exp_role</code></td><td><code>worker-exp</code></td><td>Read jobs; claim, heartbeat and finish through functions</td></tr>
+<tr><td><code>inf_role</code></td><td><code>worker-inf</code></td><td>As <code>exp_role</code>, plus create staging, publish and discard through functions</td></tr>
+<tr><td><code>monitor_role</code></td><td><code>monitor</code></td><td>As <code>exp_role</code> on the monitoring queue; insert into <code>monitoring.*</code>; read forecasts</td></tr>
+<tr><td><code>serve_role</code></td><td><code>serve</code></td><td>Read forecasts; insert <code>forecast.online_requests</code></td></tr>
+</tbody></table>
+<table class="stack"><thead><tr><th>Database.schema</th><th>Tables</th><th>Written by</th></tr></thead><tbody>
+<tr><td><code>forecast_app.core</code></td><td><code>specs</code>, <code>spec_versions</code> (immutable, hashed), <code>jobs</code>, <code>runs</code> (manifest JSON), <code>audit</code></td><td>api, workers</td></tr>
+<tr><td><code>forecast_app.forecast</code></td><td><code>forecasts</code> (spec, origin, job_id, attempt, model_version, series_id, ds, h, yhat, q10, q50, q90): <code>LIST (spec)</code> then <code>LIST (origin)</code>, one leaf per spec and origin, official runs only, owned by <code>forecast_publisher</code>. <code>online_requests</code>, written by <code>serve</code>. Schema <code>forecast_stage</code> holds per-attempt staging tables. <code>adhoc_forecasts</code> (same columns plus purpose), for explicit-version runs and reruns; <code>backtest_metrics</code> (actuals live only in Feast's <code>target_daily</code>)</td><td>worker-inf, worker-exp, loaders</td></tr>
+<tr><td><code>forecast_app.monitoring</code></td><td><code>data_checks</code>, <code>accuracy</code>, <code>alerts</code></td><td>monitor, worker-inf (pre-predict checks)</td></tr>
+<tr><td><code>mlflow</code></td><td>MLflow backend store</td><td>mlflow server</td></tr>
+<tr><td><code>feast</code></td><td>Feast SQL registry, <code>features.*</code> source tables (offline store), <code>online.*</code> tables (online store)</td><td><code>feast apply</code>, feature loaders, <code>materialize</code> jobs</td></tr>
+<tr><td><code>prefect</code> (with the scheduler profile)</td><td>Prefect's own state: deployments, schedules, flow runs, logs</td><td><code>prefect-server</code></td></tr>
+<tr><td><code>marquez</code> (optional)</td><td>Lineage graph: jobs, runs, datasets, versions</td><td>Marquez, from OpenLineage events</td></tr>
+</tbody></table>
+<p>Forecasts are published atomically. The worker writes into a staging table named for its own attempt (<code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>), whose partition value is <code>&lt;spec&gt;:&lt;origin&gt;</code>. Postgres won't attach two partitions with the same value, so the database itself guarantees one official forecast per spec and origin. It runs sanity checks (non-negative values, monotone quantiles, expected series count, a jump test against the previous origin), then calls <code>core.publish_forecast</code>, which attaches the partition and finishes the job in one fenced transaction. The job row is locked only if this worker still holds the lease. Replacing an official forecast (approver only) detaches the old leaf and attaches the new one in one transaction. <code>DETACH</code> briefly takes an <code>ACCESS EXCLUSIVE</code> lock on that spec's table, so schedule replacements outside the batch window. A failed batch never leaves a half-written origin, and a worker that lost its lease never publishes.</p>
+</div></section>
+</div>
+<div role="tabpanel" id="p-models" aria-labelledby="t-models" data-tab="models" hidden>
+<section class="band" id="s-protocol"><div class="wrap">
+<h2>Any model that satisfies the protocol can be registered</h2>
+<p>Plugins receive three frames and never touch Feast, MLflow or Postgres. Capabilities are declared up front, so the API rejects an impossible spec before any compute runs. Plugins are discovered through the <code>forecast.models</code> entry-point group.</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable, ClassVar, Literal, Sequence, Mapping, Any
+import pyarrow as pa
+
+@dataclass(frozen=True)
+class Capabilities:
+    requires_fit: bool            # False for zero-shot models (e.g. Chronos-2)
+    global_model: bool            # one model across series vs per series
+    past_covariates: bool
+    future_covariates: bool
+    static_covariates: bool
+    output: Literal["point", "quantile", "samples"]
+    strategy: Literal["recursive", "direct", "multi_output"] = "multi_output"
+    max_lag: int | None = None    # recursive/lag models: history window must cover it
+    max_horizon: int | None = None
+    min_history: int = 1
+    hardware: Literal["cpu", "gpu", "either"] = "cpu"
+    deterministic: bool = True
+
+@dataclass(frozen=True)
+class ForecastInputs:
+    history: pa.Table             # series_id, ds, y, past covariates      (ds &lt;= origin)
+    future: pa.Table | None       # series_id, origin, ds, h, future covs  (ds &gt; origin)
+    static: pa.Table | None       # series_id, static covariates
+    origin: Any
+    freq: str
+
+@dataclass(frozen=True)
+class ForecastOutput:
+    table: pa.Table               # series_id, origin, ds, h, mean, q0.1, q0.5, q0.9, ...
+    quantiles: Sequence[float]
+
+@dataclass(frozen=True)
+class ArtifactManifest:
+    files: Mapping[str, str]
+    plugin: str
+    plugin_version: str
+    params: Mapping[str, Any]
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+@runtime_checkable
+class Forecaster(Protocol):
+    name: ClassVar[str]                  # entry-point name, e.g. "mlforecast_lgbm"
+    version: ClassVar[str]
+    capabilities: ClassVar[Capabilities]
+    params_schema: ClassVar[type]        # Pydantic model for hyperparameters
+
+    def fit(self, inputs: ForecastInputs, *, horizon: int, seed: int | None = None) -&gt; "Forecaster": ...
+    def predict(self, inputs: ForecastInputs, *, horizon: int,
+                quantiles: Sequence[float] = (0.5,)) -&gt; ForecastOutput: ...
+    def save(self, directory: str) -&gt; ArtifactManifest: ...
+    @classmethod
+    def load(cls, directory: str, manifest: ArtifactManifest) -&gt; "Forecaster": ...</code></pre></div>
+<div class="two">
+<div><h3>Conformance suite (gate for registration)</h3>
+<ul>
+<li>No leakage: rows after the origin in <code>history</code> raise an error, and perturbing undeclared covariates doesn't change output.</li>
+<li>Output covers exactly the requested series × horizon rows, and quantiles don't cross.</li>
+<li><code>save → load → predict</code> round-trips (within tolerance if non-deterministic).</li>
+<li>Same seed, same output when <code>deterministic=True</code>.</li>
+<li>Recursive models: changing y after the origin doesn't change output; a past-only covariate isn't used at steps where it isn't known yet.</li>
+<li>Edge cases: history shorter than <code>min_history</code>, all-zero series, cold start, missing future covariates.</li>
+</ul></div>
+<div><h3>Reference plugins for v0</h3>
+<ul>
+<li><code>seasonal_naive</code>: the mandatory benchmark that every skill score is computed against.</li>
+<li><code>statsforecast_ets</code>: a per-series statistical model.</li>
+<li><code>mlforecast_lgbm</code>: a global tree model with lags computed inside the plugin.</li>
+<li>Foundation models (Chronos-2 and similar) fit the same slot with <code>requires_fit=False</code>. They are added once the GPU path exists.</li>
+</ul></div>
+</div>
+</div></section>
+<section class="band" id="s-spec"><div class="wrap">
+<h2>A ForecastSpec is what a user registers and calls</h2>
+<p>A spec bundles source data, feature references, model plugin and parameters, horizon and backtest settings. It is YAML or JSON validated by Pydantic, and immutable once registered: an edit creates version n+1, and the content hash goes into every run manifest.</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>apiVersion: forecast.platform/v0
+kind: ForecastSpec
+metadata: { name: entity_daily, owner: ds-team }
+data:
+  series_keys: [entity_id]
+  freq: B                                      # trading days
+  target: { feature_view: target_daily, column: y }
+  features:
+    feast_project: forecasting
+    feature_service: forecast_daily_v1         # forecast_daily_v1_lags when lags.source = store
+    history: { feature_view: target_recent, column: y_window }
+    static: [sector, size_bucket]
+    events: { feature_view: event_calendar, use: model_input }   # or: adjustment (AR baseline + event effect)
+  lags: { source: plugin }                     # store: read target_lags (parity-tested)
+  history_window: 400
+  calendar: { trading_days: features.trading_days, timezone: America/Toronto }   # origin rule
+model:
+  plugin: mlforecast_lgbm
+  plugin_version: "&gt;=0.1,&lt;1"
+  params: { lags: [1, 2, 5, 21], lag_transforms: { 1: [rolling_mean_5, rolling_mean_21] }, num_leaves: 127 }
+  quantiles: [0.1, 0.5, 0.9]
+  seed: 42
+horizon: { steps: 10 }
+backtest: { strategy: expanding, n_origins: 6, step: 5, metrics: [wape, mase, bias, skill_vs_snaive], breakdowns: [h, event_window] }
+promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
+schedules:
+  - { name: daily, cron: "15 6 * * 1-5", timezone: America/Toronto, steps: [materialize, predict] }
+  - { name: evaluate, cron: "0 20 * * 1-5", timezone: America/Toronto, steps: [evaluate] }
+deadlines: { predict: "07:00" }
+monitoring:
+  actuals: { feature_service: labels_daily_v1 }   # same labels as training, read at evaluate's as_of
+  maturity_lag: 1        # days after ds until its actual is loaded; ds matures when ds + lag <= evaluate as_of's local date
+  checks: [freshness, row_count, null_rate, schema]</code></pre></div>
+<p>Validation runs in four layers. Pydantic checks structure. The plugin's <code>params_schema</code> checks hyperparameters. Capability cross-checks catch impossible combinations, such as future covariates on a plugin that can't use them, or a horizon above <code>max_horizon</code>. Feast reference checks confirm the feature service exists and its columns match. <code>POST /v1/specs:validate</code> runs all four without registering anything.</p>
+</div></section>
+<section class="band" id="s-jobs"><div class="wrap">
+<h2>Postgres is the job queue</h2>
+<p>v0 has no Celery, Redis or RabbitMQ. The API inserts rows and returns <code>202</code>. Each consumer claims from its own queue with <code>FOR UPDATE SKIP LOCKED</code>, so two workers never take the same job. Restarting the API loses nothing. There are three queues: <code>experiment</code> (<code>worker-exp</code>), <code>inference</code> (<code>worker-inf</code>) and <code>monitoring</code> (<code>monitor</code>, which runs <code>evaluate</code> jobs alongside its own checks loop).</p>
+<p><b>Every state change goes through the database.</b> Claim (which also reaps expired leases), heartbeat, finish and cancel are <code>SECURITY DEFINER</code> functions owned by <code>queue_owner</code>. Consumers have <code>SELECT</code> on <code>core.jobs</code> and <code>EXECUTE</code> on these functions, but no <code>UPDATE</code>. A bug in worker code can't bypass the fence by writing <code>state</code> or <code>worker_id</code> directly, and no consumer can skip reaping. Only the API (<code>api_role</code>) inserts jobs and resets failed ones when a chain is resent.</p>
+<p><b>Order is part of the queue.</b> <code>POST /v1/chains {spec, steps, scheduled_at | origin}</code> creates one job per step, each with <code>depends_on</code> pointing at the previous one. A job is only claimable once every dependency has <code>SUCCEEDED</code>, even across queues: in a backfill of past origins, where actuals already exist, <code>evaluate</code> on <code>monitoring</code> waits for <code>predict</code> on <code>inference</code>. A failed or cancelled job marks every job downstream of it <code>UPSTREAM_FAILED</code> in the same statement. Re-sending a chain is idempotent and resumes it: steps that succeeded or are still running are reused. Failed, cancelled and upstream-failed steps are reset to <code>PENDING</code> with a fresh retry budget: <code>attempt_base = attempts</code> and <code>deferrals = 0</code>. Both are needed, because <code>attempts</code> already includes the earlier deferrals, and the reaper allows a retry while <code>attempts − attempt_base − deferrals &lt; max</code>. Keeping the old deferrals would count them twice (5 attempts with 2 deferred would give 5 more instead of 3). A reset job isn't treated as already out of attempts. Attempt numbers keep increasing, so a fencing token is never reused. Each attempt is a row in <code>core.runs</code> with the as_of it read at. That row is the run behind the OpenLineage runId and the MLflow tag. A chain's status is <code>SUCCEEDED</code>, <code>FAILED</code> or <code>CANCELLED</code> once terminal, otherwise <code>PENDING</code> or <code>RUNNING</code>.</p>
+<p><b>Idempotency keys</b> collapse identical requests into one job and keep different intents apart:</p>
+<table class="stack"><thead><tr><th>Job</th><th>Key</th><th>Effect</th></tr></thead><tbody>
+<tr><td>Official run</td><td><code>official:&lt;spec&gt;:&lt;kind&gt;:&lt;origin&gt;:champion</code></td><td>One official predict or evaluate per spec and origin</td></tr>
+<tr><td>Ad hoc or shadow run</td><td><code>&lt;purpose&gt;:&lt;spec&gt;:&lt;kind&gt;:&lt;origin&gt;:v&lt;N&gt;</code></td><td>Never collides with the official job. One per version.</td></tr>
+<tr><td>Materialize</td><td><code>materialize:&lt;scope&gt;:&lt;trigger&gt;</code>, trigger = source load watermark or event revision batch</td><td>Cross-spec (<code>spec_name</code> is NULL). A new load or an announced event is a new trigger, so it runs. The same trigger is reused.</td></tr>
+<tr><td>Rerun, dry run</td><td><code>rerun:&lt;request id&gt;</code>, <code>dry_run:&lt;request id&gt;</code></td><td>One job per request</td></tr>
+</tbody></table>
+<p>The SQL below and the key and chain logic in <code>jobqueue.py</code> are tested.</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Cluster roles. Owners can&#x27;t log in; services log in as exactly one of the *_role roles.
+--   queue_owner        owns core.* and the queue functions
+--   forecast_publisher owns forecast.* / forecast_stage.* and the publishing functions
+--   api_role           control plane: creates chains/jobs, registers specs, cancels
+--   exp_role, inf_role, monitor_role   consumers of the experiment / inference / monitoring queues
+--   serve_role         online serving: reads forecasts, logs online requests
+DO $$ DECLARE r text; BEGIN
+  FOREACH r IN ARRAY ARRAY[&#x27;queue_owner&#x27;, &#x27;forecast_publisher&#x27;] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format(&#x27;CREATE ROLE %I NOLOGIN&#x27;, r); END IF;
+  END LOOP;
+  FOREACH r IN ARRAY ARRAY[&#x27;api_role&#x27;, &#x27;exp_role&#x27;, &#x27;inf_role&#x27;, &#x27;monitor_role&#x27;, &#x27;serve_role&#x27;] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format(&#x27;CREATE ROLE %I LOGIN&#x27;, r); END IF;
+  END LOOP;
+END $$;
+
+-- Job queue tables (database: forecast_app, schema: core), owned by queue_owner.
+-- scheduled_at = when the scheduler fired; it only determines origin.
+-- origin       = last complete trading day before scheduled_at (history ends there; h=1 is the
+--                next trading day). Keys and partitions use it.
+-- as_of        = point-in-time of every Feast read, fixed when an ATTEMPT is claimed and recorded
+--                in core.runs. A retry after a late load therefore reads the new data. Reruns pin
+--                the as_of recorded by the attempt they reproduce (pin_as_of = true).
+CREATE SCHEMA IF NOT EXISTS core AUTHORIZATION queue_owner;
+
+CREATE TABLE IF NOT EXISTS core.chains (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  spec_name       text NOT NULL,
+  origin          date NOT NULL,
+  scheduled_at    timestamptz,                   -- NULL for backfills submitted by origin
+  steps           text[] NOT NULL,
+  job_ids         uuid[] NOT NULL DEFAULT &#x27;{}&#x27;,  -- in step order; a step may reuse an existing job
+  purpose         text NOT NULL DEFAULT &#x27;official&#x27;,
+  idempotency_key text UNIQUE,
+  submitted_by    text,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS core.jobs (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  queue           text NOT NULL CHECK (queue IN (&#x27;experiment&#x27;,&#x27;inference&#x27;,&#x27;monitoring&#x27;)),
+  kind            text NOT NULL CHECK (kind IN (&#x27;backtest&#x27;,&#x27;train&#x27;,&#x27;predict&#x27;,&#x27;evaluate&#x27;,&#x27;materialize&#x27;)),
+  spec_name       text,                          -- NULL only for cross-spec materialize jobs
+  spec_version    int,
+  origin          date,                          -- keys and partitions use origin
+  scheduled_at    timestamptz,
+  as_of           timestamptz,                   -- set at each claim unless pinned
+  pin_as_of       boolean NOT NULL DEFAULT false,-- reruns: replay the recorded as_of
+  not_before      timestamptz,                   -- deferred (e.g. stale history): not claimable before
+  deferrals       int  NOT NULL DEFAULT 0,       -- deferred attempts don&#x27;t count toward max attempts
+  attempt_base    int  NOT NULL DEFAULT 0,       -- attempts at the last resend: attempt numbers stay
+                                                 -- unique (fencing tokens, core.runs) but count from here
+  payload         jsonb NOT NULL DEFAULT &#x27;{}&#x27;,
+  model_version   int,
+  purpose         text NOT NULL DEFAULT &#x27;official&#x27;
+                  CHECK (purpose IN (&#x27;official&#x27;,&#x27;adhoc&#x27;,&#x27;rerun&#x27;,&#x27;shadow&#x27;,&#x27;dry_run&#x27;)),
+  image_tag       text,
+  chain_id        uuid REFERENCES core.chains(id),
+  depends_on      uuid[] NOT NULL DEFAULT &#x27;{}&#x27;,
+  priority        int  NOT NULL DEFAULT 100,
+  state           text NOT NULL DEFAULT &#x27;PENDING&#x27;
+                  CHECK (state IN (&#x27;PENDING&#x27;,&#x27;RUNNING&#x27;,&#x27;SUCCEEDED&#x27;,&#x27;FAILED&#x27;,&#x27;CANCELLED&#x27;,&#x27;UPSTREAM_FAILED&#x27;)),
+  idempotency_key text UNIQUE,
+  attempts        int  NOT NULL DEFAULT 0,
+  worker_id       text,
+  heartbeat_at    timestamptz,
+  error           text,
+  submitted_by    text,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  started_at      timestamptz,
+  finished_at     timestamptz,
+  CHECK (spec_name IS NOT NULL OR kind = &#x27;materialize&#x27;)
+);
+ALTER TABLE core.chains OWNER TO queue_owner;
+ALTER TABLE core.jobs   OWNER TO queue_owner;
+CREATE INDEX IF NOT EXISTS jobs_claim_ix   ON core.jobs (queue, state, priority, created_at);
+CREATE INDEX IF NOT EXISTS jobs_deps_ix    ON core.jobs USING gin (depends_on);
+CREATE INDEX IF NOT EXISTS jobs_running_ix ON core.jobs (heartbeat_at) WHERE state = &#x27;RUNNING&#x27;;
+
+-- One row per attempt: the &quot;run&quot; (OpenLineage runId, MLflow tag). Records the as_of it read at.
+CREATE TABLE IF NOT EXISTS core.runs (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  job_id      uuid NOT NULL REFERENCES core.jobs(id),
+  attempt     int  NOT NULL,
+  worker_id   text NOT NULL,
+  as_of       timestamptz NOT NULL,
+  started_at  timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz,
+  outcome     text CHECK (outcome IN (&#x27;SUCCEEDED&#x27;,&#x27;FAILED&#x27;,&#x27;CANCELLED&#x27;,&#x27;deferred&#x27;,&#x27;lease_expired&#x27;)),
+  manifest    jsonb NOT NULL DEFAULT &#x27;{}&#x27;,
+  UNIQUE (job_id, attempt)
+);
+ALTER TABLE core.runs OWNER TO queue_owner;
+
+-- Every state change a worker can make goes through these SECURITY DEFINER functions (owner
+-- queue_owner). Workers have SELECT on core.jobs and EXECUTE here, but no UPDATE: a bug can&#x27;t bypass
+-- the fence by writing state or worker_id directly.
+
+-- Fenced finish. Only the current lease holder (same worker_id AND attempts) can finish.
+-- On FAILED/CANCELLED every transitive PENDING dependent becomes UPSTREAM_FAILED. false = lease lost.
+CREATE OR REPLACE FUNCTION core.finish_job(p_id uuid, p_state text, p_error text,
+                                           p_worker text, p_attempt int) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE done AS (
+    UPDATE core.jobs SET state = p_state, error = p_error, finished_at = now()
+     WHERE id = p_id AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
+       AND p_state IN (&#x27;SUCCEEDED&#x27;, &#x27;FAILED&#x27;, &#x27;CANCELLED&#x27;)
+    RETURNING id, state
+  ), downstream(id) AS (
+    SELECT j.id FROM core.jobs j, done
+     WHERE done.state IN (&#x27;FAILED&#x27;,&#x27;CANCELLED&#x27;) AND done.id = ANY (j.depends_on)
+    UNION
+    SELECT j.id FROM core.jobs j JOIN downstream d ON d.id = ANY (j.depends_on)
+  ), propagated AS (
+    UPDATE core.jobs SET state = &#x27;UPSTREAM_FAILED&#x27;, finished_at = now(),
+           error = &#x27;upstream job failed: &#x27; || p_id::text
+     WHERE id IN (SELECT id FROM downstream) AND state = &#x27;PENDING&#x27;
+    RETURNING id
+  ), run AS (
+    UPDATE core.runs r SET outcome = done.state, finished_at = now()
+      FROM done WHERE r.job_id = done.id AND r.attempt = p_attempt
+    RETURNING r.id
+  )
+  SELECT EXISTS (SELECT 1 FROM done);
+$$;
+
+-- Defer (fenced): give the job back with a backoff, e.g. history not yet built for origin. The
+-- attempt doesn&#x27;t count toward max attempts. Refused after p_deadline: the caller then finishes the
+-- job FAILED. The next claim gets a fresh as_of, so it reads whatever has been loaded since.
+CREATE OR REPLACE FUNCTION core.defer_job(p_id uuid, p_worker text, p_attempt int,
+                                          p_delay_seconds int, p_reason text, p_deadline timestamptz)
+RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  -- The backoff is clamped to the deadline (a 06:57 defer with 300 s and a 07:00 deadline retries
+  -- at 07:00). Refused when the deadline has passed, or when as_of is pinned (a rerun or a default
+  -- backfill re-reads the same data, so waiting cannot heal it): the caller then fails the job.
+  WITH d AS (
+    UPDATE core.jobs SET state = &#x27;PENDING&#x27;, worker_id = NULL, started_at = NULL, heartbeat_at = NULL,
+           not_before = least(now() + make_interval(secs =&gt; p_delay_seconds), p_deadline),
+           deferrals = deferrals + 1, error = p_reason
+     WHERE id = p_id AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
+       AND NOT pin_as_of AND now() &lt; p_deadline
+    RETURNING id
+  ), run AS (
+    UPDATE core.runs r SET outcome = &#x27;deferred&#x27;, finished_at = now()
+      FROM d WHERE r.job_id = d.id AND r.attempt = p_attempt
+    RETURNING r.id
+  )
+  SELECT EXISTS (SELECT 1 FROM d);
+$$;
+
+-- Cancel a PENDING job (API). Its dependents become UPSTREAM_FAILED.
+CREATE OR REPLACE FUNCTION core.cancel_job(p_id uuid) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE done AS (
+    UPDATE core.jobs SET state = &#x27;CANCELLED&#x27;, error = &#x27;cancelled&#x27;, finished_at = now()
+     WHERE id = p_id AND state = &#x27;PENDING&#x27;
+    RETURNING id
+  ), downstream(id) AS (
+    SELECT j.id FROM core.jobs j, done WHERE done.id = ANY (j.depends_on)
+    UNION
+    SELECT j.id FROM core.jobs j JOIN downstream d ON d.id = ANY (j.depends_on)
+  ), propagated AS (
+    UPDATE core.jobs SET state = &#x27;UPSTREAM_FAILED&#x27;, finished_at = now(),
+           error = &#x27;upstream job cancelled: &#x27; || p_id::text
+     WHERE id IN (SELECT id FROM downstream) AND state = &#x27;PENDING&#x27;
+    RETURNING id
+  )
+  SELECT EXISTS (SELECT 1 FROM done);
+$$;
+
+-- Fenced heartbeat. false = lease lost: the worker must stop and must not publish.
+CREATE OR REPLACE FUNCTION core.heartbeat_job(p_id uuid, p_worker text, p_attempt int) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH hb AS (
+    UPDATE core.jobs SET heartbeat_at = now()
+     WHERE id = p_id AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
+    RETURNING id)
+  SELECT EXISTS (SELECT 1 FROM hb);
+$$;
+
+-- Lease expiry across all queues: requeue jobs with attempts left, fail (and propagate) the rest.
+CREATE OR REPLACE FUNCTION core.reap_jobs(p_lease_seconds int DEFAULT 120, p_max_attempts int DEFAULT 3)
+RETURNS TABLE (job_id uuid, action text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT j.id, j.worker_id, j.attempts, j.deferrals, j.attempt_base FROM core.jobs j
+            WHERE j.state = &#x27;RUNNING&#x27; AND j.heartbeat_at &lt; now() - make_interval(secs =&gt; p_lease_seconds)
+            FOR UPDATE SKIP LOCKED
+  LOOP
+    IF r.attempts - r.attempt_base - r.deferrals &lt; p_max_attempts THEN
+      UPDATE core.jobs j SET state = &#x27;PENDING&#x27;, worker_id = NULL, started_at = NULL,
+             heartbeat_at = NULL, error = &#x27;lease expired&#x27; WHERE j.id = r.id;
+      UPDATE core.runs x SET outcome = &#x27;lease_expired&#x27;, finished_at = now()
+       WHERE x.job_id = r.id AND x.attempt = r.attempts;
+      job_id := r.id; action := &#x27;requeued&#x27;;
+    ELSE
+      PERFORM core.finish_job(r.id, &#x27;FAILED&#x27;, &#x27;lease expired; out of attempts&#x27;, r.worker_id, r.attempts);
+      job_id := r.id; action := &#x27;exhausted&#x27;;
+    END IF;
+    RETURN NEXT;
+  END LOOP;
+END $$;
+
+-- Claim: reap first (no consumer can skip it), then take the next runnable job on this queue:
+-- PENDING, not deferred, image matches, every dependency SUCCEEDED. Fixes this attempt&#x27;s as_of
+-- (now(), unless pinned for a rerun) and records the attempt in core.runs.
+CREATE OR REPLACE FUNCTION core.claim_job(p_worker text, p_queue text, p_image text DEFAULT NULL,
+                                          p_lease_seconds int DEFAULT 120, p_max_attempts int DEFAULT 3)
+RETURNS SETOF core.jobs
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE j core.jobs;
+BEGIN
+  PERFORM core.reap_jobs(p_lease_seconds, p_max_attempts);
+  UPDATE core.jobs x
+     SET state = &#x27;RUNNING&#x27;, worker_id = p_worker, attempts = x.attempts + 1,
+         started_at = now(), heartbeat_at = now(), not_before = NULL,
+         as_of = CASE WHEN x.pin_as_of THEN x.as_of ELSE now() END
+   WHERE x.id = (
+     SELECT c.id FROM core.jobs c
+      WHERE c.queue = p_queue AND c.state = &#x27;PENDING&#x27;
+        AND (c.not_before IS NULL OR c.not_before &lt;= now())
+        AND (c.image_tag IS NULL OR c.image_tag = p_image)
+        AND NOT EXISTS (SELECT 1 FROM core.jobs d
+                         WHERE d.id = ANY (c.depends_on) AND d.state &lt;&gt; &#x27;SUCCEEDED&#x27;)
+      ORDER BY c.priority, c.created_at
+      FOR UPDATE SKIP LOCKED
+      LIMIT 1)
+  RETURNING x.* INTO j;
+  IF j.id IS NULL THEN RETURN; END IF;
+  INSERT INTO core.runs (job_id, attempt, worker_id, as_of) VALUES (j.id, j.attempts, p_worker, j.as_of);
+  RETURN NEXT j;
+END $$;
+
+ALTER FUNCTION core.finish_job(uuid, text, text, text, int)   OWNER TO queue_owner;
+ALTER FUNCTION core.cancel_job(uuid)                          OWNER TO queue_owner;
+ALTER FUNCTION core.defer_job(uuid, text, int, int, text, timestamptz) OWNER TO queue_owner;
+ALTER FUNCTION core.heartbeat_job(uuid, text, int)            OWNER TO queue_owner;
+ALTER FUNCTION core.reap_jobs(int, int)                       OWNER TO queue_owner;
+ALTER FUNCTION core.claim_job(text, text, text, int, int)     OWNER TO queue_owner;
+REVOKE ALL ON FUNCTION core.finish_job(uuid, text, text, text, int), core.cancel_job(uuid),
+  core.heartbeat_job(uuid, text, int), core.reap_jobs(int, int),
+  core.claim_job(text, text, text, int, int), core.defer_job(uuid, text, int, int, text, timestamptz)
+  FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA core TO api_role, exp_role, inf_role, monitor_role, forecast_publisher;
+-- control plane: creates chains and jobs (incl. resetting failed steps on resend)
+GRANT SELECT, INSERT, UPDATE ON core.chains, core.jobs TO api_role;
+GRANT EXECUTE ON FUNCTION core.cancel_job(uuid) TO api_role;
+-- consumers: read-only on the table, all changes through the fenced functions
+GRANT SELECT ON core.jobs, core.chains, core.runs TO exp_role, inf_role, monitor_role;
+GRANT SELECT ON core.runs TO api_role;
+GRANT EXECUTE ON FUNCTION core.claim_job(text, text, text, int, int), core.heartbeat_job(uuid, text, int),
+  core.reap_jobs(int, int), core.finish_job(uuid, text, text, text, int),
+  core.defer_job(uuid, text, int, int, text, timestamptz)
+  TO exp_role, inf_role, monitor_role;
+-- the publish function finishes jobs and row-locks them (FOR UPDATE needs UPDATE on a column)
+GRANT SELECT, UPDATE (heartbeat_at) ON core.jobs TO forecast_publisher;
+GRANT EXECUTE ON FUNCTION core.finish_job(uuid, text, text, text, int) TO forecast_publisher;</code></pre></div>
+<p>Every consumer updates <code>heartbeat_at</code> every 30 seconds. <b>Recovery doesn't depend on any single process.</b> Every consumer (<code>worker-exp</code>, <code>worker-inf</code>, <code>monitor</code>) first reaps expired leases across <em>all</em> queues (heartbeat older than 120 s), then claims from its own queue. A job whose worker died goes back to <code>PENDING</code>. After three attempts it is <code>FAILED</code>, and its dependents become <code>UPSTREAM_FAILED</code>. If <code>monitor</code> dies mid-<code>evaluate</code>, the next claim cycle of <code>worker-inf</code> or <code>worker-exp</code> requeues the job. Docker restarts <code>monitor</code>, and it picks the job up again.</p>
+<p><b>Publishing without DDL rights.</b> <code>forecast.forecasts</code> is owned by <code>forecast_publisher</code>, a role that can't log in. It is partitioned <code>LIST (spec)</code>, and each spec's table is partitioned <code>LIST (origin)</code>, so there is one leaf per spec and origin. Workers (<code>inf_role</code>) only get <code>EXECUTE</code> on three <code>SECURITY DEFINER</code> functions:</p>
+<ul>
+<li><code>core.create_staging</code> creates this attempt's staging table, owned by the publisher, with a <code>CHECK</code> matching the leaf's partition constraint so <code>ATTACH</code> skips its validation scan. It grants <code>inf_role</code> <code>INSERT</code> on it.</li>
+<li><code>core.publish_forecast</code> checks that the spec is registered, runs the fence check, attaches the partition, revokes <code>inf_role</code>'s access, and finishes the job.</li>
+<li><code>core.discard_staging(job, worker, attempt)</code> drops a staging table. It is fenced: refused while that attempt is live and held by another worker, and refused for an attached partition.</li>
+</ul>
+<p>A worker can't <code>ATTACH</code>, <code>DETACH</code>, <code>DROP</code> or insert into published data. The spec-level table is created when the spec is registered (<code>core.register_spec_partition</code>, called by the API), not at first publish, so two first publishes can't race on <code>CREATE TABLE</code>.</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Publishing official forecasts without giving workers DDL rights.
+-- forecast.forecasts is owned by forecast_publisher (NOLOGIN):
+--   forecast.forecasts            PARTITION BY LIST (spec)
+--     forecast.forecasts_&lt;spec&gt;   PARTITION BY LIST (origin)   -- one leaf per (spec, origin)
+-- The spec-level table is created when the spec is REGISTERED (api_role), not at first publish, so
+-- two concurrent first publishes can&#x27;t race on CREATE TABLE. Postgres refuses a second leaf for the
+-- same origin (&quot;would overlap&quot;), which guarantees one official forecast per spec and origin.
+-- Staging tables are per ATTEMPT and carry a CHECK matching the leaf&#x27;s partition constraint, so
+-- ATTACH skips the validation scan.
+CREATE SCHEMA IF NOT EXISTS forecast       AUTHORIZATION forecast_publisher;
+CREATE SCHEMA IF NOT EXISTS forecast_stage AUTHORIZATION forecast_publisher;
+
+CREATE TABLE IF NOT EXISTS forecast.forecasts (
+  spec          text NOT NULL,
+  origin        date NOT NULL,                 -- last observed trading day; h=1 is the next one
+  job_id        uuid NOT NULL,
+  attempt       int  NOT NULL,
+  model_version int  NOT NULL,
+  series_id     text NOT NULL,
+  ds            date NOT NULL,
+  h             int  NOT NULL,
+  yhat real, q10 real, q50 real, q90 real
+) PARTITION BY LIST (spec);
+ALTER TABLE forecast.forecasts OWNER TO forecast_publisher;
+
+CREATE TABLE IF NOT EXISTS forecast.online_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), at timestamptz NOT NULL DEFAULT now(),
+  spec text NOT NULL, origin date NOT NULL, model_version int NOT NULL,
+  series_ids text[] NOT NULL, overrides jsonb, response jsonb
+);
+ALTER TABLE forecast.online_requests OWNER TO forecast_publisher;
+
+CREATE OR REPLACE FUNCTION core.stage_name(p_job uuid, p_attempt int) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$ SELECT &#x27;stage_&#x27; || replace(p_job::text, &#x27;-&#x27;, &#x27;&#x27;) || &#x27;_a&#x27; || p_attempt $$;
+
+-- Called by the API when a spec is registered.
+CREATE OR REPLACE FUNCTION core.register_spec_partition(p_spec text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF p_spec !~ &#x27;^[a-z][a-z0-9_]{0,40}$&#x27; THEN RAISE EXCEPTION &#x27;invalid spec name %&#x27;, p_spec; END IF;
+  EXECUTE format(&#x27;CREATE TABLE IF NOT EXISTS forecast.%I PARTITION OF forecast.forecasts
+                  FOR VALUES IN (%L) PARTITION BY LIST (origin)&#x27;, &#x27;forecasts_&#x27; || p_spec, p_spec);
+  RETURN &#x27;forecasts_&#x27; || p_spec;
+END $$;
+
+-- This attempt&#x27;s staging table (fenced). Returns its qualified name, or NULL = lease lost.
+CREATE OR REPLACE FUNCTION core.create_staging(p_job uuid, p_worker text, p_attempt int) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE j record; t text := core.stage_name(p_job, p_attempt);
+BEGIN
+  SELECT spec_name, origin INTO j FROM core.jobs
+   WHERE id = p_job AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
+     AND kind = &#x27;predict&#x27; AND purpose = &#x27;official&#x27;;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  EXECUTE format(&#x27;CREATE TABLE IF NOT EXISTS forecast_stage.%I (LIKE forecast.forecasts,
+                  CHECK (spec = %L AND origin = %L AND job_id = %L AND attempt = %s))&#x27;,
+                 t, j.spec_name, j.origin, p_job, p_attempt);
+  EXECUTE format(&#x27;GRANT SELECT, INSERT ON forecast_stage.%I TO inf_role&#x27;, t);
+  RETURN &#x27;forecast_stage.&#x27; || t;
+END $$;
+
+-- Fenced publish + finish in the caller&#x27;s transaction.
+-- Returns &#x27;published&#x27; | &#x27;lease_lost&#x27; | &#x27;already_published&#x27; | &#x27;spec_not_registered&#x27;
+-- (the last two finish the job FAILED).
+CREATE OR REPLACE FUNCTION core.publish_forecast(p_job uuid, p_worker text, p_attempt int) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE j record; t text := core.stage_name(p_job, p_attempt); parent text;
+BEGIN
+  SELECT spec_name, origin INTO j FROM core.jobs
+   WHERE id = p_job AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
+   FOR UPDATE;                                   -- the reaper SKIPs locked rows
+  IF NOT FOUND THEN RETURN &#x27;lease_lost&#x27;; END IF;
+  parent := &#x27;forecasts_&#x27; || j.spec_name;
+  IF to_regclass(format(&#x27;forecast.%I&#x27;, parent)) IS NULL THEN
+    PERFORM core.finish_job(p_job, &#x27;FAILED&#x27;, &#x27;spec not registered&#x27;, p_worker, p_attempt);
+    RETURN &#x27;spec_not_registered&#x27;;
+  END IF;
+  BEGIN
+    EXECUTE format(&#x27;ALTER TABLE forecast.%I ATTACH PARTITION forecast_stage.%I FOR VALUES IN (%L)&#x27;,
+                   parent, t, j.origin);
+  EXCEPTION WHEN invalid_object_definition THEN   -- &quot;would overlap partition&quot;
+    PERFORM core.finish_job(p_job, &#x27;FAILED&#x27;, &#x27;already published for this spec and origin&#x27;,
+                            p_worker, p_attempt);
+    RETURN &#x27;already_published&#x27;;
+  END;
+  EXECUTE format(&#x27;REVOKE ALL ON forecast_stage.%I FROM inf_role&#x27;, t);   -- immutable once published
+  EXECUTE format(&#x27;ALTER TABLE forecast_stage.%I SET SCHEMA forecast&#x27;, t);
+  PERFORM core.finish_job(p_job, &#x27;SUCCEEDED&#x27;, NULL, p_worker, p_attempt);
+  RETURN &#x27;published&#x27;;
+END $$;
+
+-- Drop an attempt&#x27;s staging table. Fenced: refused while that attempt is live and held by another
+-- worker, and refused for an attached partition. The holder may drop its own; anyone may drop a
+-- dead attempt&#x27;s table.
+CREATE OR REPLACE FUNCTION core.discard_staging(p_job uuid, p_worker text, p_attempt int) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE t text := core.stage_name(p_job, p_attempt);
+BEGIN
+  IF EXISTS (SELECT 1 FROM core.jobs WHERE id = p_job AND state = &#x27;RUNNING&#x27;
+                AND attempts = p_attempt AND worker_id IS DISTINCT FROM p_worker) THEN
+    RETURN false;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relname = t) THEN
+    RETURN false;
+  END IF;
+  EXECUTE format(&#x27;DROP TABLE IF EXISTS forecast_stage.%I&#x27;, t);
+  RETURN true;
+END $$;
+
+ALTER FUNCTION core.register_spec_partition(text)       OWNER TO forecast_publisher;
+ALTER FUNCTION core.create_staging(uuid, text, int)     OWNER TO forecast_publisher;
+ALTER FUNCTION core.publish_forecast(uuid, text, int)   OWNER TO forecast_publisher;
+ALTER FUNCTION core.discard_staging(uuid, text, int)    OWNER TO forecast_publisher;
+REVOKE ALL ON FUNCTION core.register_spec_partition(text), core.create_staging(uuid, text, int),
+  core.publish_forecast(uuid, text, int), core.discard_staging(uuid, text, int) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION core.register_spec_partition(text) TO api_role;
+GRANT USAGE ON SCHEMA forecast, forecast_stage TO inf_role, serve_role, monitor_role, api_role;
+GRANT EXECUTE ON FUNCTION core.create_staging(uuid, text, int), core.publish_forecast(uuid, text, int),
+  core.discard_staging(uuid, text, int) TO inf_role;
+GRANT SELECT ON forecast.forecasts TO serve_role, monitor_role, api_role;
+GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
+<p><b>Fencing.</b> A claim returns a lease token: <code>(worker_id, attempts)</code>. Heartbeat, finish and publish succeed only while the token still matches. If a live worker stalls past its lease (a long CPU-bound fit, a database blip) and another worker re-claims the job, the attempt number changes. The first worker's next heartbeat updates 0 rows, so it raises <code>LeaseLost</code>, stops, and discards its own attempt's staging table. Staging is per attempt, so it can't touch the new holder's data. Its finish matches nothing. <code>core.publish_forecast</code> locks the job row under the token, attaches the staged partition and finishes the job in one transaction. The reaper skips locked rows, so it can't requeue a job while its publish is in progress.</p>
+<p><b>Worker protocol around publishing:</b></p>
+<ol>
+<li>Claim, and start the heartbeat thread (<code>LeaseKeeper</code>, on its own connection).</li>
+<li>Write to <code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>.</li>
+<li><b>Stop the heartbeat thread</b>, then open the fenced publish transaction. A heartbeat running after the commit would see <code>SUCCEEDED</code>, report a lost lease and trigger a discard. Once the publish transaction is open, the row lock protects the lease instead.</li>
+<li>If the attach fails with "would overlap partition", another job already published this spec and origin. The transaction rolls back, the job is finished <code>FAILED</code> with "already published" (so its chain's later steps don't run on someone else's forecast), and its unattached staging table is discarded.</li>
+<li>Never discard after publishing has started. <code>discard_staging</code> also refuses any table listed in <code>pg_inherits</code>: Postgres would otherwise let <code>DROP TABLE</code> delete an attached partition, which means published forecasts.</li>
+</ol>
+<p> The scheduler (see the Scheduling tab) only calls <code>POST /v1/chains</code>. It never touches the queue directly. All of this sits behind an <code>Executor</code> port, so Databricks Jobs, Kubernetes Jobs or Ray can replace the polling worker later.</p>
+<p class="note">Tested against PostgreSQL 16 with real roles, in 35 tests:</p>
+<ul class="note">
+<li>order is enforced, also across queues in a backfill chain;</li>
+<li>failure propagates through the whole chain, and a cancelled chain is terminal;</li>
+<li>a resent chain resumes with a fresh retry budget, while attempt numbers stay unique (no reused fencing token);</li>
+<li>a succeeded step is reused;</li>
+<li>a second materialize on the same day runs with a new trigger and is reused with the same one;</li>
+<li>materialize jobs carry no spec;</li>
+<li>official, ad hoc, shadow and rerun keys never collide;</li>
+<li>four concurrent workers never claim the same job;</li>
+<li>a dead monitor's job is requeued by another worker;</li>
+<li>a live heartbeat isn't reaped;</li>
+<li>reclaiming gives a new token;</li>
+<li>a lease lost before a reclaim can't finish;</li>
+<li>publishing runs through the definer function, after which <code>inf_role</code> can't drop, detach or insert;</li>
+<li><code>exp_role</code> can't publish;</li>
+<li>a reaped worker can't stage, publish or finish;</li>
+<li>discard refuses an attached partition;</li>
+<li>the heartbeat is stopped before publishing;</li>
+<li>a heartbeat that detects a lost lease makes publish refuse;</li>
+<li>a second official publish for the same spec and origin is refused;</li>
+<li>workers can't <code>UPDATE</code> <code>core.jobs</code> or register specs;</li>
+<li><code>api_role</code> creates chains and registers specs, and <code>monitor_role</code> claims <code>evaluate</code> and writes <code>monitoring.*</code> but can't publish;</li>
+<li>discard is fenced;</li>
+<li>a late load heals: the stale attempt defers, isn't claimable during the backoff, and the retry reads at a later as_of;</li>
+<li>the backoff is clamped to the deadline, and deferral is refused once it has passed;</li>
+<li>an attempt with a pinned as_of never defers;</li>
+<li>after a resend, the budget is exactly max attempts, even when earlier attempts were deferred;</li>
+<li>deferrals don't use up attempts;</li>
+<li>a rerun replays the recorded as_of;</li>
+<li>a backfill can pin as_of.</li>
+<li>publishing to an unregistered spec fails cleanly;</li>
+<li>origin is the last complete trading day (Tuesday 06:15 gives Monday; 20:00 Toronto, which is the next day in UTC, still gives Monday; after a long weekend, the Thursday before), and h = 1 is the next trading day.</li>
+</ul>
+</div></section>
+</div>
+<div role="tabpanel" id="p-promotion" aria-labelledby="t-promotion" data-tab="promotion" hidden>
+<style>
+.seq svg{display:block;width:100%;min-width:780px;height:auto;color:var(--ink)}
+.seq .lane{fill:var(--code);stroke:currentColor;stroke-width:1}
+.seq .life{stroke:var(--mut);stroke-width:1;stroke-dasharray:4 5}
+.seq text{font:13px Inter,sans-serif;fill:currentColor}
+.seq .lt{font-weight:600}
+.seq .ar{stroke:currentColor;stroke-width:1.3;fill:none}
+.seq .nt{fill:var(--bg);stroke:currentColor;stroke-width:1}
+.seq .gt{fill:#e6f5c8;stroke:#00463c;stroke-width:1.2}
+.seq .gtx{fill:#00463c;font-weight:600}
+.states{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+.states span{padding:6px 12px;border:1px solid var(--rule);border-radius:999px;font:500 14px Inter,sans-serif;background:var(--code)}
+.states i{font-style:normal;color:var(--mut)}
+</style>
+<section class="band" id="s-promotion"><div class="wrap">
+<h2>A model reaches inference only by being promoted to @champion in the registry</h2>
+<p>Experimentation and inference never pass files to each other. <code>worker-exp</code> registers a new <b>version</b> in MLflow and tags it <code>@challenger</code>. The API checks the gate, an approver moves <code>@champion</code> to that version, and from the next predict job <code>worker-inf</code> loads that exact version number through its read-only registry adapter. Both workers run the same image, so the plugin code that saved the model is the code that loads it.</p>
+<figure class="seq">
+<div class="scroll">
+<svg viewBox="0 0 1100 630" role="img" aria-label="Promotion sequence: worker-exp registers version N and sets @challenger; the API checks the gate; an approver moves @champion to N; the API records audit and lineage; the next predict job pins N and worker-inf loads it read-only.">
+<defs><marker id="sq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="currentColor"/></marker></defs>
+<line class="life" x1="110" y1="56" x2="110" y2="610"/><line class="life" x1="335" y1="56" x2="335" y2="610"/><line class="life" x1="560" y1="56" x2="560" y2="610"/><line class="life" x1="785" y1="56" x2="785" y2="610"/><line class="life" x1="990" y1="56" x2="990" y2="610"/>
+<rect class="lane" x="35" y="16" width="150" height="40" rx="8"/><text class="lt" x="110" y="41" text-anchor="middle">worker-exp</text>
+<rect class="lane" x="260" y="16" width="150" height="40" rx="8"/><text class="lt" x="335" y="41" text-anchor="middle">MLflow registry</text>
+<rect class="lane" x="485" y="16" width="150" height="40" rx="8"/><text class="lt" x="560" y="41" text-anchor="middle">api</text>
+<rect class="lane" x="710" y="16" width="150" height="40" rx="8"/><text class="lt" x="785" y="41" text-anchor="middle">Approver</text>
+<rect class="lane" x="915" y="16" width="150" height="40" rx="8"/><text class="lt" x="990" y="41" text-anchor="middle">worker-inf</text>
+<line class="ar" x1="110" y1="100" x2="333" y2="100" marker-end="url(#sq)"/><text x="222" y="91" text-anchor="middle">1. log model, register version N</text>
+<line class="ar" x1="110" y1="145" x2="333" y2="145" marker-end="url(#sq)"/><text x="222" y="136" text-anchor="middle">2. @challenger → N, tags</text>
+<line class="ar" x1="110" y1="190" x2="558" y2="190" marker-end="url(#sq)"/><text x="447" y="181" text-anchor="middle">3. train job SUCCEEDED</text>
+<line class="ar" x1="560" y1="235" x2="337" y2="235" marker-end="url(#sq)"/><text x="447" y="226" text-anchor="middle">4. read N and @champion</text>
+<rect class="gt" x="450" y="255" width="220" height="44" rx="8"/><text class="gtx" x="560" y="282" text-anchor="middle">5. gate passed → awaiting approval</text>
+<line class="ar" x1="785" y1="340" x2="562" y2="340" marker-end="url(#sq)"/><text x="672" y="331" text-anchor="middle">6. PUT aliases/champion {N}</text>
+<line class="ar" x1="560" y1="385" x2="337" y2="385" marker-end="url(#sq)"/><text x="447" y="376" text-anchor="middle">7. @champion = N, keep P</text>
+<rect class="nt" x="450" y="405" width="220" height="44" rx="8"/><text x="560" y="432" text-anchor="middle">8. audit row + lineage event</text>
+<line class="ar" x1="560" y1="490" x2="988" y2="490" marker-end="url(#sq)"/><text x="774" y="481" text-anchor="middle">9. predict job pins model_version N</text>
+<line class="ar" x1="990" y1="535" x2="337" y2="535" marker-end="url(#sq)"/><text x="662" y="526" text-anchor="middle">10. load models:/name/N (read-only)</text>
+<rect class="nt" x="905" y="560" width="170" height="44" rx="8"/><text x="990" y="587" text-anchor="middle">11. rows carry N</text>
+</svg>
+</div>
+<figcaption class="note">P is the previous champion and keeps the <code>@previous_champion</code> alias, so a rollback is one alias move. The promotion history in <code>core.promotions</code> (from, to, who, when, gate result) decides the target of each further rollback.</figcaption>
+</figure>
+
+<h3>The life of a model version</h3>
+<div class="states"><span>registered</span><i>→</i><span>@challenger</span><i>→</i><span>gate passed</span><i>→</i><span>approved</span><i>→</i><span>@champion</span><i>→</i><span>@previous_champion</span><i>→</i><span>archived</span></div>
+<p>A version that fails the gate keeps its <code>gate=failed</code> tag and its reasons, and never moves further. Versions are never deleted in v0. Old ones are only archived with a tag, so every forecast's <code>model_version</code> stays loadable.</p>
+
+<div class="two">
+<div><h3>Step 1: worker-exp registers (train job)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code># forecast/registry/mlflow_adapter.py  (read_write mode, experimentation only)
+def register(self, name, model_dir, manifest, metrics, backtest_run_id) -&gt; int:
+    with mlflow.start_run(run_name=f"{name}.train") as run:
+        mlflow.set_tag("platform_run_id", manifest.run_id)   # same id as core.runs / OpenLineage
+        mlflow.log_params(manifest.params)
+        mlflow.log_metrics(metrics)                          # backtest skill, WAPE, coverage
+        mlflow.log_dict(manifest.to_dict(), "manifest.json")
+        mlflow.pyfunc.log_model(
+            name="model",
+            python_model=ForecasterPyFunc(),                 # generic wrapper, loads any plugin
+            artifacts={"model_dir": model_dir},              # output of plugin.save()
+            pip_requirements=manifest.locked_requirements,
+        )
+    mv = mlflow.register_model(f"runs:/{run.info.run_id}/model", name)
+    for k, v in {"spec_hash": manifest.spec_hash, "plugin": manifest.plugin,
+                 "plugin_version": manifest.plugin_version, "feast_repo_sha": manifest.feast_sha,
+                 "backtest_run_id": backtest_run_id, "gate": "pending",
+                 "spec_version": manifest.spec_version, "image_tag": manifest.image_tag}.items():
+        self.client.set_model_version_tag(name, mv.version, k, v)
+    self.client.set_registered_model_alias(name, "challenger", mv.version)
+    return int(mv.version)</code></pre></div></div>
+<div><h3>Steps 6–8: the API promotes (approver)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>@router.put("/v1/models/{name}/aliases/champion")
+def promote(name: str, body: PromoteRequest, user=Depends(require_role("approver"))):
+    with db.advisory_lock(f"promote:{name}"):            # one promotion per model at a time
+        spec = specs.current(name)
+        cand = registry.get_version(name, body.version)
+        champ = registry.resolve(name, "champion")       # None on first promotion
+        gate = gates.evaluate(spec, cand, champ)
+        if not gate.passed:
+            raise HTTPException(409, detail=gate.reasons)
+        audit_id = audit.start(name, champ, body.version, user, body.reason, gate)
+        registry.set_alias(name, "champion", body.version)
+        if champ is not None:
+            registry.set_alias(name, "previous_champion", champ)
+        audit.finish(audit_id)                           # PENDING → DONE
+    lineage.emit_promote(name, previous=champ, version=body.version)
+    return {"champion": body.version, "previous": champ}</code></pre></div>
+<p class="note">MLflow alias writes are not part of the Postgres transaction. The audit row is written first as <code>PENDING</code> and closed after the alias moves. On startup the API reconciles any <code>PENDING</code> row against the registry's actual alias.</p></div>
+</div>
+
+<h3>Steps 9–10: worker-inf loads a pinned version</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code># api, when a predict run is submitted
+version = registry.resolve(spec.name, "champion")       # alias → number, once
+job.payload["model_version"] = version                   # pinned: a later alias move can't change this run
+
+# worker-inf  (registry adapter in read_only mode: resolve, get_version, load; no register, no set_alias)
+model = registry.load(spec.name, job.payload["model_version"])   # models:/{name}/{version}, cached by version
+check_compatible(model.manifest, spec)   # same feature service + horizon; plugin version installed in this image
+forecasts = model.predict(frames, horizon=spec.horizon.steps, quantiles=spec.model.quantiles)</code></pre></div>
+<p class="note"><code>serve</code> follows the same rule for online requests. It resolves <code>@champion</code> at startup and re-checks every 60 s. It loads a new version in the background and swaps it in atomically, so no request mixes versions. Each response carries <code>model_version</code>, and <code>/readyz</code> stays false until a champion is loaded.</p>
+
+<h3>The gate</h3>
+<table class="stack"><thead><tr><th>Check</th><th>Rule</th><th>Why</th></tr></thead><tbody>
+<tr><td>Backtest exists</td><td>The linked backtest run SUCCEEDED for the same spec version and backtest config</td><td>No promotion without evidence</td></tr>
+<tr><td>Beats the benchmark</td><td>Skill vs seasonal naive ≥ <code>promotion.gate.min</code></td><td>The model adds value over the trivial forecast</td></tr>
+<tr><td>Not worse than champion</td><td>WAPE ≤ champion WAPE × (1 + ε) on the <b>same</b> origins (ε default 0.01). The challenger's backtest also re-scores the current champion, read-only.</td><td>Comparable numbers. Old champion metrics come from different origins.</td></tr>
+<tr><td>Event windows</td><td>Error on event-window steps no worse than the champion's by more than ε, when the spec declares events</td><td>An aggregate score can hide a model that misses every event</td></tr>
+<tr><td>Calibrated</td><td>If quantiles: 80% interval coverage within the spec's band, e.g. 0.72–0.88</td><td>Inventory decisions use the quantiles</td></tr>
+<tr><td>Loadable here</td><td>Plugin conformance passed. Plugin version installed in the inference image. Manifest complete (spec hash, Feast SHA, image).</td><td>What passed in experimentation will load in inference</td></tr>
+<tr><td>Approved</td><td>An <code>approver</code> calls the promote endpoint. Optionally the approver must differ from the run's author.</td><td>Human sign-off on production changes</td></tr>
+</tbody></table>
+
+<h3>Endpoints for this flow</h3>
+<table class="stack"><thead><tr><th>Method and path</th><th>Does</th></tr></thead><tbody>
+<tr><td><code>POST /v1/runs {kind: backtest}</code> then <code>{kind: train}</code></td><td>Produce evidence, then register version N as <code>@challenger</code></td></tr>
+<tr><td><code>GET /v1/models/{name}/versions/{v}/gate</code></td><td>Evaluate the gate without promoting, so you see reasons before asking for approval</td></tr>
+<tr><td><code>PUT /v1/models/{name}/aliases/champion {version, reason}</code></td><td>Promote (approver role). 409 with reasons if the gate fails.</td></tr>
+<tr><td><code>POST /v1/models/{name}:rollback {reason}</code></td><td>Move <code>@champion</code> to the <code>from_version</code> of the latest promotion in <code>core.promotions</code>, then point <code>@previous_champion</code> at the version before that in the same history. Repeated rollbacks walk back one promotion at a time and are never ambiguous. An optional <code>{to_version}</code> rolls back to a specific earlier champion. Audited, emits lineage.</td></tr>
+<tr><td><code>GET /v1/models/{name}/promotions</code></td><td>Audit history: who, when, from, to, gate result</td></tr>
+</tbody></table>
+<p class="note">Options for later, not needed in v0: a shadow predict (<code>{kind: predict, model_version: N, shadow: true}</code> writing to a separate table) to compare challenger and champion on live origins before promoting, and auto-promotion for specs whose gate sets <code>approval: none</code>.</p>
+</div></section>
+</div>
+
+<div role="tabpanel" id="p-versions" aria-labelledby="t-versions" data-tab="versions" hidden>
+<style>
+.vflow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:18px 0 8px;border:1px solid var(--rule);border-radius:12px;overflow:hidden}
+.vflow div{padding:14px 16px;border-right:1px solid var(--rule);background:var(--code)}
+.vflow div:last-child{border-right:0}
+.vflow b{display:block;font:700 16px "Inter Tight",Inter,sans-serif;margin-bottom:4px}
+.vflow p{margin:0;font-size:14px;color:var(--mut)}
+@media(max-width:760px){.vflow{grid-template-columns:minmax(0,1fr)}.vflow div{border-right:0;border-bottom:1px solid var(--rule)}.vflow div:last-child{border-bottom:0}}
+</style>
+<section class="band" id="s-versions"><div class="wrap">
+<h2>Any registered version can run, but only @champion writes the official forecast</h2>
+<p>Model versions are never deleted, so every version that ever existed can be loaded again. A run picks its model in one of three ways: the default <code>@champion</code>, an explicit <code>model_version</code>, or the exact manifest of an earlier run. The same separation still holds. Backtests of old versions run on the experimentation queue. Predictions with old versions run on the inference queue, but they write to a separate ad hoc table, never to the official forecasts. Making an old version official again is a rollback or promotion through the gate, not a run option.</p>
+
+<div class="vflow" role="list">
+<div role="listitem"><b>1. Choose the version</b><p><code>@champion</code> (default), <code>model_version: N</code>, or <code>:rerun</code> of an earlier run</p></div>
+<div role="listitem"><b>2. Check it can run</b><p>Plugin version installed in this image? Feature service still in Feast? Spec version known?</p></div>
+<div role="listitem"><b>3. Pin and queue</b><p>The version number goes into the job. Backtest → experiment queue, predict → inference queue.</p></div>
+<div role="listitem"><b>4. Write by purpose</b><p>Champion → <code>forecast.forecasts</code>. Anything else → <code>forecast.adhoc_forecasts</code>.</p></div>
+</div>
+
+<h3>What you can do with an old version</h3>
+<table class="stack"><thead><tr><th>Goal</th><th>Call</th><th>Runs on</th><th>Output</th></tr></thead><tbody>
+<tr><td>Forecast a new origin with version N, to compare with the champion</td><td><code>POST /v1/runs {kind: predict, spec, origin, model_version: N}</code></td><td><code>worker-inf</code></td><td><code>forecast.adhoc_forecasts</code>, tagged with N and the run id</td></tr>
+<tr><td>Re-score version N on recent origins, without refitting</td><td><code>POST /v1/runs {kind: backtest, spec, model_version: N}</code></td><td><code>worker-exp</code></td><td><code>backtest_metrics</code> under version N. Nothing is registered.</td></tr>
+<tr><td>Reproduce a past forecast exactly</td><td><code>POST /v1/runs/{run_id}:rerun</code></td><td>Same queue as the original</td><td>Ad hoc table, then an automatic diff against the original rows</td></tr>
+<tr><td>Backfill historical origins with version N</td><td><code>POST /v1/runs {kind: predict, model_version: N, origins: [...]}</code></td><td><code>worker-inf</code>, one job per origin</td><td>Ad hoc table</td></tr>
+<tr><td>Try version N online (what-if)</td><td><code>POST /v1/online/forecast {…, model_version: N}</code></td><td><code>serve</code></td><td>The response only. Allowed for <code>@champion</code>, <code>@previous_champion</code> and versions in <code>serve.preload</code>.</td></tr>
+<tr><td>Put version N back into production</td><td>Rollback (if N is <code>@previous_champion</code>), or backtest N on recent origins and promote it through the gate</td><td>api</td><td>Official forecasts from the next predict run</td></tr>
+</tbody></table>
+
+<div class="two">
+<div>
+<h3>The runnable check</h3>
+<p><code>GET /v1/models/{name}/versions/{v}/runnable</code> runs the same check that <code>POST /v1/runs</code> runs before queueing:</p>
+<ul>
+<li><b>Plugin installed.</b> The version's manifest names its plugin and plugin version. If this image doesn't have it, the answer names the image tag recorded in the manifest.</li>
+<li><b>Features still exist.</b> The model runs against the spec version it was trained with, not the current one. Its feature service must still be in the Feast registry, so feature services are versioned (<code>forecast_daily_v1</code>, <code>_v2</code>) and never deleted while a version uses them.</li>
+<li><b>Horizon fits.</b> A run can't ask for more steps than the model's <code>max_horizon</code> or the horizon it was trained for.</li>
+</ul>
+<h3>Running on an older image</h3>
+<p>When the plugin isn't in the current image, the job records the image tag it needs. Workers claim only jobs whose <code>image_tag</code> is empty or matches their own. Start a one-off worker with the old tag, and it claims those jobs and exits when the queue is empty:</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>VERSION=0.1.3 docker compose run --rm worker-inf \
+  forecast-worker --queue inference --image-tag 0.1.3 --exit-when-idle</code></pre></div>
+</div>
+<div>
+<h3>How a run resolves its model</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>def resolve_model(spec_name: str, req: RunRequest) -&gt; ModelChoice:
+    if req.rerun_of:                                  # exact reproduction
+        m = runs.manifest(req.rerun_of)
+        return ModelChoice(m.model_version, m.spec_version, m.image_tag,
+                           as_of=m.as_of, purpose="rerun")
+    if req.model_version is not None:                 # explicit old (or any) version
+        v = registry.get_version(spec_name, req.model_version)
+        return ModelChoice(v.number, v.tags["spec_version"], v.tags["image_tag"],
+                           as_of=req.as_of, purpose="adhoc")
+    v = registry.resolve(spec_name, "champion")       # default
+    return ModelChoice(v.number, v.tags["spec_version"], None,
+                       as_of=req.as_of, purpose="official")
+
+choice = resolve_model(spec.name, req)
+problems = runnable(choice, image=settings.image_tag, feast=feast_registry)
+if problems:
+    raise HTTPException(409, detail=problems)         # e.g. "needs image 0.1.3"
+job.payload |= choice.as_payload()                    # pinned; the worker never re-resolves</code></pre></div>
+<h3>Reproducibility comes from the knowledge-time rule</h3>
+<p>Feast has no cut-off on <code>created_timestamp</code>. <code>get_historical_features</code> filters only on <code>event_timestamp</code>, and <code>created_timestamp</code> only breaks ties, with the latest winning. So reruns rely on one loading rule, applied to every source:</p>
+<ul>
+<li><b><code>event_timestamp</code> = knowledge time</b>: when the value was loaded, built or announced. The date a value is about is a key column (<code>target_date</code>, <code>window_end</code>), never the timestamp. <code>target_recent</code> is a daily rebuild stamped with its build time, and <code>event_calendar</code> uses the announcement time.</li>
+<li><b>A correction is a new row with a later <code>event_timestamp</code></b> (when the correction became known), never an update in place.</li>
+<li>Each attempt's as_of is fixed at claim time and recorded in <code>core.runs</code>. <code>:rerun</code> pins the as_of recorded by the attempt that succeeded, so every point-in-time read returns what was known then, and later corrections stay invisible. Reruns never depend on the schedule. Tested in the queue suite (the recorded as_of is replayed) and the Feast suite (a corrected label is invisible at the original as_of).</li>
+</ul>
+</div>
+</div>
+
+<h3>Guardrails</h3>
+<ul>
+<li>Ad hoc forecasts are excluded from official accuracy and alerts. They can still be scored on demand: <code>GET /v1/monitoring/{spec}/accuracy?by=model_version&amp;include=adhoc</code> compares versions on the same origins.</li>
+<li>Explicit-version runs need the <code>modeler</code> role. Writing official forecasts still needs a promotion or rollback, which needs <code>approver</code>.</li>
+<li>Lineage events carry a <code>modelSelection</code> run facet (<code>champion</code>, <code>explicit</code> or <code>rerun</code>), so the graph shows why a version ran.</li>
+<li><code>serve</code> keeps at most three versions in memory: champion, previous champion and one preloaded version. It won't load arbitrary versions on request, which keeps online latency predictable.</li>
+</ul>
+</div></section>
+</div>
+
+<div role="tabpanel" id="p-features" aria-labelledby="t-features" data-tab="features" hidden>
+<section class="band" id="s-feast"><div class="wrap">
+<h2>Feast serves the same feature definitions two ways: point-in-time offline, latest values online</h2>
+<p>Training, backtests and batch predictions read the <b>offline store</b>: historical, point-in-time-correct joins, as of any origin. Online forecast requests read the <b>online store</b>: the latest value of each feature for a key, in milliseconds. A scheduled <b>materialize</b> job copies the newest offline values into the online store. Both read the same feature views and the same feature service, so a model sees identically defined inputs in batch and online.</p>
+
+<div class="two">
+<div>
+<h3>v0 configuration</h3>
+<ul>
+<li>SQL registry in the <code>feast</code> database.</li>
+<li>Offline store: Postgres, reading source tables in <code>feast.features</code>.</li>
+<li>Online store: Postgres, in its own schema in the <code>feast</code> database. Nothing new to run. Redis is a config change later, if latency or load needs it.</li>
+<li>Materialization: a <code>materialize</code> job on the inference queue, started by the scheduler after each source load and before the online cut-off. Incremental, from the last materialized timestamp to now.</li>
+<li>The feature repo lives in git. Its commit SHA and the <code>feature_service</code> name are recorded in every run manifest.</li>
+<li>Pin the Feast version. Its Postgres offline and online stores are community-maintained, so each upgrade gets an adapter test against both.</li>
+</ul>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code># feature_repo/feature_store.yaml
+# Feast reads this file through os.path.expandvars, so ${VAR} comes from the environment.
+project: forecasting
+provider: local
+registry:
+  registry_type: sql
+  path: postgresql+psycopg://feast:${FEAST_PW}@${PG_HOST}:5432/feast
+  cache_ttl_seconds: 60
+offline_store:
+  type: postgres
+  host: ${PG_HOST}
+  port: 5432
+  database: feast
+  db_schema: features
+  user: feast
+  password: ${FEAST_PW}
+  sslmode: prefer          # local Docker; set require / verify-full on the VM
+online_store:
+  type: postgres
+  host: ${PG_HOST}
+  port: 5432
+  database: feast
+  db_schema: online
+  user: feast
+  password: ${FEAST_PW}
+  sslmode: prefer
+entity_key_serialization_version: 3</code></pre></div>
+<p class="note">Applied and tested with Feast 0.68.0 on PostgreSQL 16 (see the feature repo below).</p>
+</div>
+<div>
+<h3>Where each kind of feature lives</h3>
+<table class="stack"><thead><tr><th>Feature</th><th>Offline (batch)</th><th>Online (serve)</th></tr></thead><tbody>
+<tr><td>Target history for lags</td><td>Raw history window, as of the origin</td><td>Array feature view <code>target_recent</code>: the last L values per series, rebuilt daily and materialized</td></tr>
+<tr><td>Target lags, rolling stats</td><td colspan="2">Computed inside the model plugin from the history window, the same code in both paths</td></tr>
+<tr><td>Known-future plans (scheduled values)</td><td>Keyed by <code>(series, target_date)</code>, as known at the origin</td><td>The current plan for the next H dates. A what-if request can override it.</td></tr>
+<tr><td>Past-observed covariates</td><td>Joined as of the origin</td><td>Latest value</td></tr>
+<tr><td>Static attributes</td><td>Long TTL, joined as of the origin</td><td>Latest value</td></tr>
+<tr><td>Known-future events</td><td><code>event_calendar</code> keyed by <code>(entity, target_date)</code>, as announced by the origin</td><td>Materialized as soon as an event is announced, for every upcoming target date</td></tr>
+<tr><td>Calendar</td><td colspan="2">Shared library, no store</td></tr>
+<tr><td>Aggregates (e.g. sector mean)</td><td colspan="2">Precomputed by SQL into source tables, then served like any other view</td></tr>
+</tbody></table>
+<h3>Keeping online and offline the same</h3>
+<ul>
+<li><b>One definition.</b> Both paths go through <code>build_frames(spec, …)</code>. Offline it calls <code>get_historical_features</code> with stacked origins. Online it calls <code>get_online_features</code> with the request's series keys. The output frames have the same schema either way.</li>
+<li><b>TTLs</b> on every feature view, so a stale online value returns null instead of an old number. The plugin's missing-value handling is covered by the conformance suite.</li>
+<li><b>Freshness.</b> Each materialize run records its end timestamp. The monitor alerts if the online store falls behind by more than the spec's limit.</li>
+<li><b>Skew check.</b> After each materialize, the monitor samples keys and compares online values with an offline point-in-time read at the same timestamp. Any mismatch is an alert.</li>
+</ul>
+</div>
+</div>
+<h3>Online read, inside <code>serve</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>fs = feast.FeatureStore(repo_path="feature_repo")            # loaded once at startup
+svc = fs.get_feature_service(spec.data.features.feature_service)
+
+def online_frames(spec, series_ids, overrides=None):
+    rows = [{"entity_id": e} for e in series_ids]
+    feats = fs.get_online_features(features=svc, entity_rows=rows).to_df()
+    future = future_plan_rows(spec, series_ids)              # (series, target_date) for the H dates after origin
+    plan = fs.get_online_features(features=svc_future(spec), entity_rows=future).to_df()
+    if overrides:                                            # what-if: request-supplied promo / price
+        plan = apply_overrides(plan, overrides)
+    origin = origin_for(now(), spec.timezone, calendar)          # last complete trading day
+    if (feats.window_end != origin.isoformat()).any():
+        raise StaleHistory(origin)                               # see Inference flow tab
+    return to_forecast_inputs(history=unpack_recent(feats, end=origin), future=plan, static=feats, origin=origin)</code></pre></div>
+<p>A backtest is still two Feast point-in-time calls (history and static, then known-future rows), not one per origin. <code>build_frames(spec, origins)</code> stacks every origin into the entity DataFrames and returns the <code>history</code>, <code>future</code> and <code>static</code> frames that the protocol expects.</p>
+</div></section>
+<section class="band" id="s-repo"><div class="wrap">
+<h2>The feature repo declares what Feast serves; deriving features happens upstream</h2>
+<p>Feast has a <b>registry</b>: the catalogue of entities, data sources, feature views and feature services, stored here in the <code>feast</code> database and written by <code>feast apply</code>. Feast does only light <b>feature derivation</b>: row-level on-demand transformations, plus batch and stream transformations on some compute engines. In this design, features are derived upstream by SQL jobs that write append-only tables in <code>features.*</code>. Target lags for recursive models are computed in the plugin. Feast stores, versions and serves the results.</p>
+<table class="stack"><thead><tr><th>Capability</th><th>In Feast?</th><th>In this design</th></tr></thead><tbody>
+<tr><td>Registry (entities, sources, views, services)</td><td>Yes</td><td>SQL registry in the <code>feast</code> DB, from the repo below via <code>feast apply</code> in CI</td></tr>
+<tr><td>Point-in-time offline retrieval</td><td>Yes</td><td><code>get_historical_features</code> for training, backtests, batch</td></tr>
+<tr><td>Online store + materialization</td><td>Yes</td><td>Postgres online store, filled by <code>materialize</code> jobs</td></tr>
+<tr><td>Feature derivation</td><td>Limited: on-demand row-level transforms; batch/stream transforms on some engines</td><td>SQL jobs in <code>feature_repo/sql/</code> write <code>features.*</code>. Lags are computed in the plugin. Feast doesn't compute anything.</td></tr>
+</tbody></table>
+<div class="two">
+<div><h3>Repo layout</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>feature_repo/
+  feature_store.yaml            registry, offline and online store (env: PG_HOST, FEAST_PW)
+  entities.py                   entity (entity_id), target_date ('YYYY-MM-DD')
+  sources.py                    one PostgreSQLSource per table in schema features
+  views.py                      target_daily, target_recent, target_lags, entity_static, event_calendar
+  on_demand.py                  target_rolling: rolling means computed at read time, never stored
+  services.py                   forecast_daily_v1, _lags, _odfv, labels_daily_v1
+  sql/001_feature_tables.sql    append-only source tables + online schema
+  sql/010_event_calendar_rows.sql   announced events → per-target-date rows
+tests/test_feature_repo.py      end-to-end test against Postgres</code></pre></div>
+<h3>Views and the frame each feeds</h3>
+<table class="stack"><thead><tr><th>View</th><th>Key</th><th>Frame</th><th>Online</th><th>TTL</th></tr></thead><tbody>
+<tr><td><code>target_daily</code></td><td>entity, target_date</td><td>label</td><td>No</td><td>400 days</td></tr>
+<tr><td><code>target_recent</code></td><td>entity</td><td>history</td><td>Yes</td><td>7 days</td></tr>
+<tr><td><code>target_lags</code> (optional)</td><td>entity</td><td>history</td><td>Yes</td><td>7 days</td></tr>
+<tr><td><code>entity_static</code></td><td>entity</td><td>static</td><td>Yes</td><td>400 days</td></tr>
+<tr><td><code>event_calendar</code></td><td>entity, target_date</td><td>future</td><td>Yes</td><td>400 days</td></tr>
+<tr><td><code>target_rolling</code> (on demand)</td><td>entity</td><td>history</td><td>Computed per read</td><td>from <code>target_recent</code></td></tr>
+</tbody></table>
+<p>Each view's <code>frame</code> tag tells <code>build_frames</code> which <code>ForecastInputs</code> frame it feeds. A spec names a feature service, never individual views.</p>
+<h3>Tested</h3>
+<p>The repo is applied and tested end to end with Feast 0.68.0 on PostgreSQL 16:</p>
+<ul>
+<li><code>feast apply</code> succeeds.</li>
+<li>History and static features come back as of the origin.</li>
+<li>An event announced after the origin is invisible to that origin and visible to a later one.</li>
+<li>An after-close event maps to the next session.</li>
+<li><code>materialize</code> fills the online store, and online reads by <code>(entity, target_date)</code> return the event rows.</li>
+<li>Dates outside any event window return null, which the plugin fills with defaults.</li>
+<li>A moved event leaves no ghost on its old date, and the old knowledge stays visible to earlier origins.</li>
+<li>A cancelled event disappears from later origins.</li>
+<li>A revision loaded late is still expanded, and overlapping events are both kept.</li>
+<li>The online store reflects the latest revisions.</li>
+<li>After a long weekend, the 7-day TTL still returns history, with <code>window_end</code> equal to that run's origin.</li>
+<li>At 06:15 Tuesday the window ends Monday, while a read before the morning build sees Friday, which is stale.</li>
+<li>A corrected label is invisible to a rerun at the original <code>as_of</code>.</li>
+<li>Recomputed event rows win the tie on <code>created_ts</code>.</li>
+<li><code>labels_daily_v1</code>, the single source of actuals, returns the same values as the training label view.</li>
+<li>The on-demand rolling means match the window online and offline, and nothing is stored for them.</li>
+</ul></div>
+<div><h3><code>views.py</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Feature views.
+
+Tag `frame` tells build_frames which ForecastInputs frame a view feeds:
+  label   -&gt; training targets / actuals (never sent to predict)
+  history -&gt; history frame (values observed up to the origin)
+  static  -&gt; static frame (one row per series)
+  future  -&gt; future frame (one row per series per target date, known as of the origin)
+Derivation happens upstream (SQL in the transformation layer); Feast only serves the results.
+&quot;&quot;&quot;
+from datetime import timedelta
+
+from feast import FeatureView, Field
+from feast.types import Array, Float32, Int32, String
+
+from entities import entity, target_date
+from sources import (
+    entity_static_src,
+    event_calendar_src,
+    target_daily_src,
+    target_lags_src,
+    target_recent_src,
+)
+
+HISTORY_LEN = 400  # L: must cover max_lag + longest rolling window of any registered model
+
+# Labels and actuals: offline only, never materialized. Keyed by the date y is about; the
+# event_timestamp is when it was loaded, so late postings and corrections are new, later rows and a
+# label read at as_of returns what was known then.
+target_daily = FeatureView(
+    name=&quot;target_daily&quot;,
+    entities=[entity, target_date],
+    ttl=timedelta(days=400),
+    schema=[Field(name=&quot;y&quot;, dtype=Float32)],
+    source=target_daily_src,
+    online=False,
+    tags={&quot;frame&quot;: &quot;label&quot;},
+)
+
+# Raw history window: the input lags are derived from (default path, lags computed in the plugin).
+target_recent = FeatureView(
+    name=&quot;target_recent&quot;,
+    entities=[entity],
+    # TTL only bounds how far back Feast looks; it is NOT the staleness guard. 7 days covers long
+    # weekends and holidays (a Tuesday origin after a Fri-Mon holiday sees a ~4-day-old row).
+    # Staleness is checked on window_end by the input checks (window_end must equal the expected
+    # last trading day for the origin).
+    ttl=timedelta(days=7),
+    schema=[
+        Field(name=&quot;y_window&quot;, dtype=Array(Float32)),   # oldest -&gt; newest, length HISTORY_LEN
+        Field(name=&quot;window_end&quot;, dtype=String),         # &#x27;YYYY-MM-DD&#x27; of the newest value
+    ],
+    source=target_recent_src,
+    online=True,
+    tags={&quot;frame&quot;: &quot;history&quot;, &quot;history_len&quot;: str(HISTORY_LEN)},
+)
+
+# Optional precomputed lags (spec: lags.source = store). Used for training, backtests and step 1;
+# the plugin updates them from y-hat for later steps. Gated by the parity test.
+target_lags = FeatureView(
+    name=&quot;target_lags&quot;,
+    entities=[entity],
+    ttl=timedelta(days=7),
+    schema=[
+        Field(name=&quot;window_end&quot;, dtype=String),
+        Field(name=&quot;lag_1&quot;, dtype=Float32),
+        Field(name=&quot;lag_7&quot;, dtype=Float32),
+        Field(name=&quot;lag_28&quot;, dtype=Float32),
+        Field(name=&quot;roll_mean_7&quot;, dtype=Float32),
+        Field(name=&quot;roll_mean_28&quot;, dtype=Float32),
+        Field(name=&quot;roll_std_28&quot;, dtype=Float32),
+    ],
+    source=target_lags_src,
+    online=True,
+    tags={&quot;frame&quot;: &quot;history&quot;, &quot;anchored_at&quot;: &quot;origin&quot;},
+)
+
+entity_static = FeatureView(
+    name=&quot;entity_static&quot;,
+    entities=[entity],
+    ttl=timedelta(days=400),
+    schema=[
+        Field(name=&quot;sector&quot;, dtype=String),
+        Field(name=&quot;size_bucket&quot;, dtype=String),
+    ],
+    source=entity_static_src,
+    online=True,
+    tags={&quot;frame&quot;: &quot;static&quot;},
+)
+
+# Known-future events. Keyed by (entity, target_date); event_timestamp = announcement time, so a
+# point-in-time read at origin t0 returns only events announced by t0. Sparse: rows exist only for
+# dates near an event; a missing row means &quot;no known event&quot; and the plugin fills defaults.
+event_calendar = FeatureView(
+    name=&quot;event_calendar&quot;,
+    entities=[entity, target_date],
+    ttl=timedelta(days=400),  # an announcement stays valid until its target date has passed
+    schema=[
+        Field(name=&quot;event_today&quot;, dtype=Int32),
+        Field(name=&quot;days_to_event&quot;, dtype=Int32),
+        Field(name=&quot;days_since_event&quot;, dtype=Int32),
+    ],
+    source=event_calendar_src,
+    online=True,
+    tags={&quot;frame&quot;: &quot;future&quot;, &quot;fill&quot;: &quot;event_today=0,days_to_event=cap,days_since_event=cap&quot;},
+)</code></pre></div></div>
+</div>
+<div class="two">
+<div><h3><code>sources.py</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Offline sources: tables in the `feast` database, schema `features`.
+
+event_timestamp = knowledge time (when the value was loaded, built or announced) on every source.
+A correction is a new row with a later event_timestamp, never an UPDATE, so a point-in-time read at
+a run&#x27;s as_of reproduces what was known then.
+
+created_timestamp_column=&quot;created_ts&quot; is set on EVERY source, including event_calendar: Feast uses
+it only to break ties between rows with the same key and event_timestamp, and the latest wins. The
+event_calendar expansion relies on this when it recomputes rows for an existing knowledge time.
+&quot;&quot;&quot;
+from feast.infra.offline_stores.contrib.postgres_offline_store.postgres_source import (
+    PostgreSQLSource,
+)
+
+
+def _src(table: str, description: str) -&gt; PostgreSQLSource:
+    return PostgreSQLSource(
+        name=table,
+        table=f&quot;features.{table}&quot;,
+        timestamp_field=&quot;event_timestamp&quot;,
+        created_timestamp_column=&quot;created_ts&quot;,
+        description=description,
+    )
+
+
+target_daily_src = _src(&quot;target_daily&quot;, &quot;Observed target y per series and date (labels, actuals).&quot;)
+target_recent_src = _src(&quot;target_recent&quot;, &quot;Last L observed values of y per series, as of each date.&quot;)
+target_lags_src = _src(&quot;target_lags&quot;, &quot;Precomputed lags and rolling stats as of each date (optional).&quot;)
+entity_static_src = _src(&quot;entity_static&quot;, &quot;Slowly changing attributes per series.&quot;)
+event_calendar_src = _src(
+    &quot;event_calendar&quot;,
+    &quot;Known-future events per (series, target_date); event_timestamp = announcement time.&quot;,
+)</code></pre></div>
+<h3><code>services.py</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Feature services: the versioned bundles a ForecastSpec references by name.
+Never edit a service a registered model uses; add _v2 instead (old versions must stay runnable).&quot;&quot;&quot;
+from feast import FeatureService
+
+from on_demand import target_rolling
+from views import entity_static, event_calendar, target_daily, target_lags, target_recent
+
+# Default: lags computed in the plugin from the raw window.
+forecast_daily_v1 = FeatureService(
+    name=&quot;forecast_daily_v1&quot;,
+    features=[target_recent, entity_static, event_calendar],
+    tags={&quot;lags_source&quot;: &quot;plugin&quot;},
+)
+
+# Variant for specs with lags.source = store.
+forecast_daily_v1_lags = FeatureService(
+    name=&quot;forecast_daily_v1_lags&quot;,
+    features=[target_recent, target_lags, entity_static, event_calendar],
+    tags={&quot;lags_source&quot;: &quot;store&quot;},
+)
+
+# Variant with on-demand rolling features (computed at read time, nothing stored).
+forecast_daily_v1_odfv = FeatureService(
+    name=&quot;forecast_daily_v1_odfv&quot;,
+    features=[target_recent, target_rolling, entity_static, event_calendar],
+    tags={&quot;lags_source&quot;: &quot;on_demand&quot;},
+)
+
+# Labels / actuals for training, backtests and evaluation.
+labels_daily_v1 = FeatureService(
+    name=&quot;labels_daily_v1&quot;,
+    features=[target_daily],
+    tags={&quot;purpose&quot;: &quot;labels&quot;},
+)</code></pre></div></div>
+<div><h3>Deriving <code>event_calendar</code> rows (SQL, upstream)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Expand event revisions into event_calendar rows (one row per entity, target date and knowledge
+-- time). Run in ONE transaction after each events load, then materialize event_calendar with
+-- start = min(announced_at) of the batch, so late-loaded revisions reach the online store too.
+--
+-- Correctness rules:
+--  * New revisions are found by ANTI-JOIN against event_revisions_applied, not by a timestamp
+--    watermark: a revision loaded late (announced before rows already written) is never skipped.
+--  * A move or cancellation recomputes every date in the OLD window as well as the new one, from
+--    all events active at that knowledge time. Old dates get explicit &quot;no event&quot; rows (event_today=0,
+--    capped distances) instead of keeping a ghost event_today=1; overlapping events stay correct.
+--  * Every knowledge time of a touched entity at or after the earliest new revision is recomputed,
+--    so a late revision is also reflected in rows written for later revisions.
+--  * Distances are in trading days; an after-close event maps to the next trading day.
+WITH newrev AS (
+  SELECT e.* FROM features.events e
+   WHERE NOT EXISTS (SELECT 1 FROM features.event_revisions_applied a
+                      WHERE a.event_id = e.event_id AND a.announced_at = e.announced_at)
+), tmin AS (
+  SELECT entity_id, min(announced_at) AS t FROM newrev GROUP BY entity_id
+), rev AS (            -- all revisions of touched entities, mapped to a trading-day sequence
+  SELECT e.*, (SELECT td.seq FROM features.trading_days td
+                WHERE td.d &gt;= e.event_date + CASE WHEN e.after_close THEN 1 ELSE 0 END
+                ORDER BY td.d LIMIT 1) AS seq
+    FROM features.events e WHERE e.entity_id IN (SELECT entity_id FROM tmin)
+), changes AS (        -- revisions at or after the entity&#x27;s earliest new revision, with the previous one
+  SELECT r.entity_id, r.announced_at AS t, r.seq, r.cancelled,
+         p.seq AS prev_seq, p.cancelled AS prev_cancelled
+    FROM rev r JOIN tmin ON tmin.entity_id = r.entity_id AND r.announced_at &gt;= tmin.t
+    LEFT JOIN LATERAL (SELECT p.seq, p.cancelled FROM rev p
+                        WHERE p.event_id = r.event_id AND p.announced_at &lt; r.announced_at
+                        ORDER BY p.announced_at DESC LIMIT 1) p ON true
+), affected AS (       -- (entity, knowledge time, date) whose value can change at that time
+  SELECT DISTINCT c.entity_id, c.t, w.seq FROM changes c
+   CROSS JOIN LATERAL (
+     SELECT generate_series(c.seq - 10, c.seq + 10) AS seq WHERE NOT c.cancelled
+     UNION
+     SELECT generate_series(c.prev_seq - 10, c.prev_seq + 10)
+      WHERE c.prev_seq IS NOT NULL AND NOT c.prev_cancelled) w
+), active AS (         -- events active at each knowledge time: latest revision, not cancelled
+  SELECT k.entity_id, k.t, x.seq AS ev_seq
+    FROM (SELECT DISTINCT entity_id, t FROM affected) k
+    JOIN LATERAL (SELECT DISTINCT ON (r.event_id) r.seq, r.cancelled FROM rev r
+                   WHERE r.entity_id = k.entity_id AND r.announced_at &lt;= k.t
+                   ORDER BY r.event_id, r.announced_at DESC) x ON NOT x.cancelled
+), rows AS (
+  SELECT af.entity_id, td.d, af.t,
+         coalesce(bool_or(ac.ev_seq = af.seq), false)::int AS event_today,
+         LEAST(coalesce(min(ac.ev_seq - af.seq) FILTER (WHERE ac.ev_seq &gt;= af.seq), 10), 10) AS days_to,
+         LEAST(coalesce(min(af.seq - ac.ev_seq) FILTER (WHERE ac.ev_seq &lt;= af.seq), 10), 10) AS days_since
+    FROM affected af
+    JOIN features.trading_days td ON td.seq = af.seq
+    LEFT JOIN active ac ON ac.entity_id = af.entity_id AND ac.t = af.t
+   GROUP BY af.entity_id, td.d, af.t
+), ins AS (
+  INSERT INTO features.event_calendar
+    (entity_id, target_date, event_timestamp, event_today, days_to_event, days_since_event)
+  SELECT entity_id, to_char(d, &#x27;YYYY-MM-DD&#x27;), t, event_today, days_to, days_since FROM rows
+  RETURNING 1
+)
+INSERT INTO features.event_revisions_applied (event_id, announced_at)
+SELECT event_id, announced_at FROM newrev;</code></pre></div></div>
+</div>
+<h3>Registered but computed only when read: on-demand features</h3>
+<p>A rolling average can be a registered feature that is never stored. <code>target_rolling</code> is an on-demand feature view. It is in the registry and in the <code>forecast_daily_v1_odfv</code> service, and it runs inside <code>get_online_features</code> and <code>get_historical_features</code>, so training and serving share one definition. Nothing is materialized; the test confirms there is no online table for it. Feast on-demand views work row by row. A rolling mean over the last k values still works here, because <code>target_recent</code> holds the whole window in one row.</p>
+<div class="two">
+<div><div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;On-demand features: registered in Feast, computed at read time, never stored.
+
+They run in both get_online_features (serving) and get_historical_features (training,
+backtests), so one definition covers both paths. Feast on-demand views are row-level: a rolling
+mean over the last k values works because target_recent stores the whole window in one row.
+They are anchored at the origin; for recursive steps &gt;= 2 the plugin updates them from y-hat
+(same parity test as stored lags).
+&quot;&quot;&quot;
+from feast import Field
+from feast.on_demand_feature_view import on_demand_feature_view
+from feast.types import Float64
+
+from views import target_recent
+
+
+NAN = float(&quot;nan&quot;)  # not None: Feast infers output types by calling the function at apply time
+
+
+def _mean_last(window, k):
+    if window is None or len(window) &lt; k:
+        return NAN
+    tail = window[-k:]
+    return float(sum(tail) / k)
+
+
+@on_demand_feature_view(
+    sources=[target_recent],
+    schema=[
+        Field(name=&quot;roll_mean_5&quot;, dtype=Float64),
+        Field(name=&quot;roll_mean_21&quot;, dtype=Float64),
+        Field(name=&quot;last_value&quot;, dtype=Float64),
+    ],
+    mode=&quot;python&quot;,
+    tags={&quot;frame&quot;: &quot;history&quot;, &quot;anchored_at&quot;: &quot;origin&quot;},
+)
+def target_rolling(inputs: dict) -&gt; dict:
+    windows = inputs[&quot;y_window&quot;]
+    return {
+        &quot;roll_mean_5&quot;: [_mean_last(w, 5) for w in windows],
+        &quot;roll_mean_21&quot;: [_mean_last(w, 21) for w in windows],
+        &quot;last_value&quot;: [NAN if w is None or len(w) == 0 else float(w[-1]) for w in windows],
+    }</code></pre></div></div>
+<div><ul>
+<li><b>When to use:</b> cheap transforms of values already served (rolling means, last value, ratios), or of request-time inputs. Use stored views (<code>target_lags</code>) for anything expensive or cross-entity.</li>
+<li><b>Anchored at the origin.</b> The values describe history up to t₀. For recursive steps 2 and later the plugin updates them from ŷ, under the same parity test as stored lags.</li>
+<li><b>Importable everywhere.</b> The registry stores the function as a reference to <code>on_demand.py</code>. Workers and <code>serve</code> must have <code>feature_repo/</code> on their import path and the same Feast version that ran <code>feast apply</code>. The shared image guarantees both.</li>
+<li><b>Types:</b> Feast infers output types by calling the function at apply time. Return <code>NaN</code>, not <code>None</code>, for short windows, and declare <code>Float64</code> for Python floats.</li>
+<li><b>Cost:</b> Feast flags on-demand views as not scaling well for large offline retrievals. Fine for online and moderate backtests; move a feature to a stored view if a backtest gets slow.</li>
+</ul></div>
+</div>
+<h3>Rules</h3>
+<ul>
+<li><b>Knowledge time.</b> On every source, <code>event_timestamp</code> is when the value became known (loaded, built, announced), never the date it's about. That date is a key (<code>target_date</code>) or a column (<code>window_end</code>). A correction is a new row with a later <code>event_timestamp</code>, never an update. Point-in-time reads at a run's <code>as_of</code> then return exactly what was known, and reruns reproduce.</li>
+<li><b>Ties.</b> <code>created_timestamp_column="created_ts"</code> is set on every source, including <code>event_calendar</code>. Feast uses it only to break ties between rows with the same key and <code>event_timestamp</code>, and the latest wins. The event expansion relies on this when it recomputes rows for an existing knowledge time.</li>
+<li>A feature service used by a registered model version is never edited or deleted. Changes ship as <code>_v2</code>, so old versions stay runnable.</li>
+<li><code>feast apply</code> runs in CI on merge to the repo. Its git SHA goes into every run manifest.</li>
+<li>The <code>event_calendar</code> expansion job runs after each events load, and is followed by a <code>materialize</code> of that view starting at the batch's earliest <code>announced_at</code>. Moves and cancellations are revisions, and the job writes no-event rows for dates the event left.</li>
+<li>TTLs bound how far back Feast looks; they aren't the staleness guard. <code>target_recent</code> and <code>target_lags</code> use 7 days, which covers long weekends. Staleness is checked on <code>window_end</code>.</li>
+</ul>
+</div></section>
+</div>
+<div role="tabpanel" id="p-inference" aria-labelledby="t-inference" data-tab="inference" hidden>
+<style>
+.dflow svg{display:block;width:100%;min-width:760px;height:auto;color:var(--ink)}
+.dflow .b{fill:var(--code);stroke:currentColor;stroke-width:1}
+.dflow .k{fill:#e6f5c8;stroke:#00463c;stroke-width:1.2}
+.dflow .fr{fill:none;stroke:var(--mut);stroke-width:1;stroke-dasharray:5 5}
+.dflow text{font:13px Inter,sans-serif;fill:currentColor}
+.dflow .bt{font-weight:600}
+.dflow .kt{fill:#00463c}
+.dflow .mo{font:12px ui-monospace,Menlo,monospace}
+.dflow .a{stroke:currentColor;stroke-width:1.3;fill:none}
+</style>
+<section class="band" id="s-inference"><div class="wrap">
+<h2>Feast is called once per forecast; a recursive model loops over its horizon in memory</h2>
+<p>A one-step model can forecast 10 days by running 10 times, feeding each prediction back as the next lag. The data path doesn't change for that. <code>build_frames</code> fetches everything the whole horizon needs in two Feast calls: the history window, the statics, and the known-future rows for every target date t₀+1…t₀+H. It hands them to <code>predict()</code> once. The loop reads row h of the future frame at step h and appends ŷ<sub>h</sub> to the history in memory. Predicted values never go back to Feast. Training, backtests, batch and online all build these frames the same way. Only the store differs: offline as of t₀, or online latest.</p>
+
+<figure class="dflow">
+<div class="scroll">
+<svg viewBox="0 0 1010 350" role="img" aria-label="Data flow: three Feast feature views (target_recent, entity_static, event_calendar) are read in two calls by build_frames, which produces history, future and static frames; predict runs the 10-step loop in memory, feeding each prediction back into history, and writes forecasts to the table or the response.">
+<defs><marker id="df" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="currentColor"/></marker></defs>
+<rect class="fr" x="10" y="10" width="230" height="270" rx="12"/>
+<text x="24" y="32" class="bt">Feast</text>
+<text x="24" y="52">offline as of t₀ · online latest</text>
+<rect class="b" x="24" y="68" width="202" height="56" rx="8"/><text class="mo" x="125" y="92" text-anchor="middle">target_recent</text><text x="125" y="112" text-anchor="middle">last L values of y</text>
+<rect class="b" x="24" y="136" width="202" height="56" rx="8"/><text class="mo" x="125" y="160" text-anchor="middle">entity_static</text><text x="125" y="180" text-anchor="middle">attributes</text>
+<rect class="b" x="24" y="204" width="202" height="62" rx="8"/><text class="mo" x="125" y="228" text-anchor="middle">event_calendar</text><text x="125" y="248" text-anchor="middle">key: entity, target_date</text>
+<rect class="b" x="290" y="115" width="170" height="80" rx="8"/><text class="bt" x="375" y="145" text-anchor="middle">build_frames</text><text x="375" y="167" text-anchor="middle">2 Feast calls</text>
+<line class="a" x1="226" y1="96" x2="288" y2="135" marker-end="url(#df)"/>
+<line class="a" x1="226" y1="164" x2="288" y2="160" marker-end="url(#df)"/>
+<line class="a" x1="226" y1="235" x2="288" y2="182" marker-end="url(#df)"/>
+<rect class="b" x="520" y="80" width="180" height="150" rx="8"/>
+<text class="bt" x="610" y="106" text-anchor="middle">ForecastInputs</text>
+<text x="536" y="134">history: y ≤ t₀</text>
+<text x="536" y="160">future: H rows / entity</text>
+<text x="536" y="186">static: 1 row / entity</text>
+<text x="536" y="212">origin t₀, freq</text>
+<line class="a" x1="460" y1="155" x2="518" y2="155" marker-end="url(#df)"/>
+<rect class="k" x="760" y="70" width="220" height="170" rx="8"/>
+<text class="bt kt" x="870" y="96" text-anchor="middle">predict(horizon=H)</text>
+<text class="mo kt" x="776" y="126">for h in 1..H:</text>
+<text class="mo kt" x="776" y="150">  X = f(hist, future[h])</text>
+<text class="mo kt" x="776" y="174">  ŷ = model(X)</text>
+<text class="mo kt" x="776" y="198">  hist += ŷ</text>
+<text class="kt" x="776" y="226">in memory, not Feast</text>
+<line class="a" x1="700" y1="155" x2="758" y2="155" marker-end="url(#df)"/>
+<path class="a" d="M980 130 C1004 130 1004 190 982 190" marker-end="url(#df)"/>
+<rect class="b" x="760" y="280" width="220" height="56" rx="8"/><text class="bt" x="870" y="304" text-anchor="middle">forecasts</text><text x="870" y="324" text-anchor="middle">table (batch) · response (online)</text>
+<line class="a" x1="870" y1="240" x2="870" y2="278" marker-end="url(#df)"/>
+</svg>
+</div>
+<figcaption class="note">The loop arrow on <code>predict</code> is the recursion: each prediction becomes a lag for the next step. ŷ<sub>h</sub> never goes back into Feast.</figcaption>
+</figure>
+
+<h3>Three times per run: scheduled_at, origin, as_of</h3>
+<table class="stack"><thead><tr><th></th><th>Meaning</th><th>Used for</th></tr></thead><tbody>
+<tr><td><b>scheduled_at</b></td><td>When the scheduler fired, an instant</td><td>Only to derive origin</td></tr>
+<tr><td><b>origin</b></td><td>The last complete trading day before <code>scheduled_at</code>'s local date. History ends there, and h = 1 is the next trading day.</td><td>Forecast dates, idempotency keys, the forecast partition, the <code>window_end</code> check</td></tr>
+<tr><td><b>as_of</b></td><td>The point-in-time of every Feast read, fixed when an <b>attempt is claimed</b> and recorded in <code>core.runs</code></td><td>Feast <code>event_timestamp</code>. A retry after a late load reads the new data, and <code>:rerun</code> replays the recorded value.</td></tr>
+</tbody></table>
+<p>The scheduler sends <code>scheduled_at</code>, and the API derives <code>origin</code> with the spec's trading calendar and time zone. At 06:15 on Tuesday, origin is Monday, history ends Monday, and Tuesday is h = 1. Each attempt then reads at its own claim time. If Monday's <code>target_recent</code> build lands at 06:30, the 06:15 attempt sees Friday's window, fails the <code>window_end</code> check and <b>defers itself</b> with a backoff, without using up an attempt. The next attempt gets a fresh as_of and reads Monday's window. The backoff is clamped to the deadline (e.g. <code>predict: "07:00"</code>): a 06:57 deferral with a 300 s backoff retries at 07:00, not after it. A deferral is refused once the deadline has passed, and the job ends <code>FAILED</code> and the deadline alert fires. An attempt with a pinned as_of (a rerun or a default backfill) never defers, because the same as_of reads the same data: it fails straight away. Resending a chain also gives the reset steps fresh as_of values, so recovery never depends on the original schedule. Online, <code>serve</code> uses as_of = now and derives origin by the same rule, so batch and online agree.</p>
+<p><b>Backfills</b> send <code>origin</code>. By default their as_of is pinned to the run that would have produced it: the next trading day after origin, at the run time of the spec's schedule whose steps include <code>predict</code>. If the source was late at that time, send <code>as_of: "at_run"</code> to read at claim time instead.</p>
+<h3>Feature views for recursive forecasting</h3>
+<table class="stack"><thead><tr><th>Feature view</th><th>Key</th><th>Values</th><th>Fetched as</th></tr></thead><tbody>
+<tr><td><code>target_recent</code></td><td><code>entity</code></td><td>Array of the last L values of y, rebuilt daily (L ≥ largest lag + longest rolling window), plus <code>window_end</code>, the date of the newest value</td><td>1 row per entity. Exploded into the long-format <code>history</code> frame.</td></tr>
+<tr><td><code>entity_static</code></td><td><code>entity</code></td><td>Attributes (sector, size, …)</td><td>1 row per entity: <code>static</code></td></tr>
+<tr><td><code>event_calendar</code></td><td><code>entity</code>, <code>target_date</code> (string <code>YYYY-MM-DD</code>)</td><td><code>event_today</code>, <code>days_to_event</code>, <code>days_since_event</code>. <code>event_timestamp</code> = when the event was announced.</td><td>H rows per entity, one per target date: <code>future</code></td></tr>
+</tbody></table>
+
+<div class="two">
+<div><h3>Batch (<code>worker-inf</code>, offline, at as_of)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code># from the claimed attempt: origin (last complete trading day) and as_of (fixed at claim time,
+# recorded in core.runs; pinned for reruns and default backfills)
+dates = next_trading_days(origin, H)                   # h=1 = first trading day AFTER origin
+
+ent = pd.DataFrame({&quot;entity&quot;: ids, &quot;event_timestamp&quot;: as_of})
+hs = fs.get_historical_features(entity_df=ent, features=[
+        &quot;target_recent:y_window&quot;, &quot;target_recent:window_end&quot;,
+        &quot;entity_static:sector&quot;, &quot;entity_static:size&quot;]).to_df()
+if (hs.window_end != origin.isoformat()).any():       # input check: history must end AT origin
+    if defer(lease, delay_seconds=300, reason=&quot;stale history&quot;, deadline=spec_deadline(origin)):
+        return                                         # retried by the deadline, with a fresh as_of
+    finish(lease, &quot;FAILED&quot;, &quot;stale history&quot;)   # deadline passed, or as_of pinned
+    return
+
+fut = pd.DataFrame([(e, d.isoformat(), as_of) for e in ids for d in dates],
+                   columns=[&quot;entity&quot;, &quot;target_date&quot;, &quot;event_timestamp&quot;])
+ev = fs.get_historical_features(entity_df=fut, features=[
+        &quot;event_calendar:event_today&quot;, &quot;event_calendar:days_to_event&quot;,
+        &quot;event_calendar:days_since_event&quot;]).to_df()
+# point-in-time at as_of: only events announced by then come back
+
+inputs = ForecastInputs(history=explode(hs.y_window, end=origin),
+                        future=ev.assign(h=step_index(dates)),
+                        static=hs[[&quot;entity&quot;, &quot;sector&quot;, &quot;size&quot;]],
+                        origin=origin, freq=&quot;B&quot;)
+out = model.predict(inputs, horizon=H)</code></pre></div></div>
+<div><h3>Online (<code>serve</code>, online store, as_of = now)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>as_of = now()
+origin = origin_for(as_of, spec.timezone, calendar)    # same rule as batch: last complete trading day
+dates = next_trading_days(origin, H)
+
+r1 = fs.get_online_features(features=[
+        &quot;target_recent:y_window&quot;, &quot;target_recent:window_end&quot;,
+        &quot;entity_static:sector&quot;, &quot;entity_static:size&quot;],
+        entity_rows=[{&quot;entity&quot;: e} for e in ids]).to_dict()
+if any(w != origin.isoformat() for w in r1[&quot;window_end&quot;]):   # e.g. called before the morning build
+    raise StaleHistory(origin)                         # 409, or answer with stale=true and the
+                                                       # window&#x27;s own origin if the request allows it
+
+r2 = fs.get_online_features(features=[
+        &quot;event_calendar:event_today&quot;, &quot;event_calendar:days_to_event&quot;,
+        &quot;event_calendar:days_since_event&quot;],
+        entity_rows=[{&quot;entity&quot;: e, &quot;target_date&quot;: d.isoformat()}
+                     for e in ids for d in dates]).to_dict()
+
+inputs = ForecastInputs(history=explode(r1[&quot;y_window&quot;], end=origin), future=frame(r2),
+                        static=frame(r1), origin=origin, freq=&quot;B&quot;)
+out = model.predict(inputs, horizon=H)</code></pre></div>
+<p class="note">The online store has no as-of date. It returns the latest materialized value per key. Future dates are only there if <code>materialize</code> has loaded them, so <code>event_calendar</code> rows are materialized as soon as an event is announced, not on the daily schedule alone.</p></div>
+</div>
+
+<h3>Known-future events with a recursive model</h3>
+<p>Repeating a one-step model reaches the horizon, but it doesn't by itself tell the model that an event falls on step k. The event has to reach that step through the <code>future</code> frame, in one of two ways. Both are a plugin choice and use the same frames.</p>
+<table class="stack"><thead><tr><th>Approach</th><th>How the event enters</th><th>Use when</th></tr></thead><tbody>
+<tr><td>A. Event as model input</td><td>The one-step model is trained with the <code>event_calendar</code> columns next to its lags. At step h the lags come from the feedback and the event columns from <code>future[h]</code>.</td><td>Enough past events to learn the effect, especially pooled across entities in a global model</td></tr>
+<tr><td>B. AR baseline + event adjustment</td><td>A lags-only model runs H steps. An adjustment step adds the effect estimated from past events, by day relative to the event. Config decides whether the adjusted value is fed back (the shock persists through the lags) or only overlaid on the output.</td><td>Few events per entity, or a simple model must stay event-free</td></tr>
+</tbody></table>
+
+<div class="two">
+<div><h3>Rules this adds to the design</h3>
+<ul>
+<li><b>One fetch per forecast.</b> <code>build_frames</code> makes two Feast calls per origin, whatever H is. Backtests stack all origins into those same two calls.</li>
+<li><b>Point-in-time events.</b> <code>event_calendar</code> uses the announcement time as <code>event_timestamp</code>. A backtest from before an announcement doesn't see the event, A move or cancellation is a new revision of the event. The expansion job recomputes every date in the old and the new window as of the revision time, from all events still active. Old dates get explicit no-event rows instead of keeping a ghost <code>event_today = 1</code>, and overlapping events stay correct.</li>
+<li><b>No skipped revisions.</b> New revisions are found by anti-join against <code>event_revisions_applied</code>, not by a timestamp watermark, so a revision loaded late is still expanded. Its <code>materialize</code> run starts at the batch's earliest <code>announced_at</code>, so the online store gets it too.</li>
+<li><b>Event-to-step mapping.</b> Target dates come from the entity's trading calendar. An event after market close is mapped to the next session, the first step it can affect. The mapping is part of how <code>event_calendar</code> is built, not of the model.</li>
+<li><b>Past events in history too.</b> The history frame carries the same event columns, so a past spike isn't read as a level shift.</li>
+<li><b>One feature function.</b> <code>make_features(hist, future[h])</code> is the same code in training (actual lags) and inference (actual, then predicted lags).</li>
+<li><b>History ends exactly at origin.</b> Lags are built from the window ending on <code>window_end</code>, and <code>window_end</code> must equal origin. If it's earlier (late build), the batch attempt defers with a backoff until the spec's deadline and then fails. <code>serve</code> answers 409, or flags <code>stale</code> if the request allows it. Lags are never silently off by a day, and h = 1 is always the first trading day after the last observation.</li>
+<li><b>History length.</b> The spec validator requires L ≥ <code>max_lag</code> + the longest rolling window.</li>
+</ul></div>
+<div><h3>Protocol, conformance and metrics</h3>
+<ul>
+<li><code>Capabilities</code> gains <code>strategy: recursive | direct | multi_output</code> and <code>max_lag</code>. Direct models also enforce <code>horizon ≤ max_horizon</code>.</li>
+<li>A spec with event columns and a plugin declaring <code>future_covariates=False</code> is refused, unless the spec names an event-adjustment step (approach B).</li>
+<li>Conformance adds two tests. Changing y after the origin must not change the output. A past-only covariate must not be used at steps where it isn't known yet.</li>
+<li>Backtests and monitoring report error by step h <b>and</b> by event window (event day, ±k days) as well as normal days. The promotion gate checks the event-window metric, so an aggregate score can't hide missed events.</li>
+<li>Intervals are calibrated per step and separately for event-window steps.</li>
+<li>Online cost is H sequential batched model calls per request. Steps can't run in parallel. The online latency target assumes H ≤ 30 for CPU models.</li>
+</ul></div>
+</div>
+</div></section>
+</div>
+
+<div role="tabpanel" id="p-flows" aria-labelledby="t-flows" data-tab="flows" hidden>
+<section class="band" id="s-flows"><div class="wrap">
+<h2>Five flows cover v0</h2>
+<div class="two">
+<div><h3>Backtest and train</h3>
+<ol>
+<li><code>POST /v1/runs {kind: backtest}</code>: the API validates and writes a job and a manifest (spec hash, plugin version, image tag, Feast SHA, origins, seed).</li>
+<li><code>worker-exp</code> claims it, builds frames for all origins with two Feast calls (history and static, then known-future rows), with every origin stacked, then runs fit and predict for each origin.</li>
+<li>Metrics by series × h × origin go to <code>backtest_metrics</code>, and aggregates go to MLflow.</li>
+<li><code>kind: train</code> fits once on all data, registers a version and sets <code>@challenger</code>.</li>
+</ol></div>
+<div><h3>Batch predict</h3>
+<ol>
+<li>The scheduler fires <code>POST /v1/chains {spec, steps: [materialize, predict], scheduled_at}</code>. The API derives origin, resolves <code>@champion</code> to a version number and pins it.</li>
+<li><code>worker-inf</code> claims the job, which fixes as_of for this attempt, and runs the input checks. Stale history defers the attempt with a backoff until the deadline. Other failures block the run and raise an alert.</li>
+<li>The worker builds frames as of the origin, predicts and runs sanity checks.</li>
+<li>It publishes to <code>forecast.forecasts</code> atomically, fenced by its lease, and marks the job <code>SUCCEEDED</code>.</li>
+</ol></div>
+</div>
+<h3>Evaluate</h3>
+<p>Runs on its own schedule, because actuals mature after the forecast is made (the example spec runs it at 20:00). In a backfill of past origins, where actuals already exist, it can follow <code>predict</code> in the same chain. It is claimed by <code>monitor</code> from the <code>monitoring</code> queue. It reads actuals from the same place training reads labels: the <code>labels_daily_v1</code> feature service, point-in-time at the evaluate attempt's as_of. There is no separate actuals table, so accuracy is scored against the numbers the model was trained on. It joins them to forecasts on <code>(series_id, ds)</code>, keeping origin and h, scores only matured cells: <code>ds + maturity_lag ≤</code> the local date (spec time zone) of the evaluate attempt's as_of. With <code>maturity_lag: 1</code>, the 20:00 Tuesday run scores Monday, whose actuals loaded Tuesday morning, and writes rows to <code>monitoring.accuracy</code> stamped with the as_of used. Re-scoring after corrections is a new evaluate run with a later as_of.</p>
+<div class="two">
+<div><h3>Materialize</h3>
+<ol>
+<li>The scheduler calls <code>POST /v1/runs {kind: materialize}</code> after each feature source load.</li>
+<li><code>worker-inf</code> runs incremental materialization from the last end timestamp to now. It is a cross-spec job (no <code>spec_name</code>), keyed by the source load watermark it materializes up to. A second load on the same day is a new trigger and runs, while re-sending the same trigger is a no-op. It covers every feature service with an online path, plus the <code>target_recent</code> history view. A newly announced event also triggers a materialize of <code>event_calendar</code>, so its future target dates are online before the next request.</li>
+<li>It records the new end timestamp and emits an OpenLineage event (offline tables in, online tables out).</li>
+<li>The monitor checks freshness and runs the online/offline skew sample.</li>
+</ol></div>
+<div><h3>Online forecast</h3>
+<ol>
+<li>A client calls <code>POST /v1/online/forecast {spec, series, overrides?}</code> on <code>serve</code>. It takes as_of = now, and origin = the last complete trading day, the same rule as batch.</li>
+<li><code>serve</code> reads features for those keys from Feast online. A what-if request replaces known-future values for the next H dates with its overrides.</li>
+<li>It predicts with the champion version it has loaded and returns quantiles plus <code>model_version</code> and feature freshness.</li>
+<li>Requests above the series cap are refused (use a batch run). Responses are logged to <code>forecast.online_requests</code> for audit and later scoring.</li>
+</ol></div>
+</div>
+</div></section>
+</div>
+<div role="tabpanel" id="p-scheduling" aria-labelledby="t-scheduling" data-tab="scheduling" hidden>
+<section class="band" id="s-scheduling"><div class="wrap">
+<h2>The scheduler decides when; the job queue decides order and does the work</h2>
+<p>Ordering lives in the platform: a chain is a set of jobs linked by <code>depends_on</code>, and a job is only claimable once its upstream jobs have succeeded. A scheduler only has to create a chain for a scheduled time. The platform derives the origin and fixes each attempt's as_of when it starts. Its contract is four API calls, and schedules are declared in the specs in a neutral format. Prefect is the v0 scheduler, in an optional Compose profile. Plain cron meets the same contract with no extra containers. Changing scheduler never touches the platform image.</p>
+<table class="stack"><thead><tr><th>Responsibility</th><th>Scheduler</th><th>Platform (API + job queue)</th></tr></thead><tbody>
+<tr><td>When runs happen (time triggers, events, backfill)</td><td>Yes</td><td>No</td></tr>
+<tr><td>Order (materialize → predict → evaluate), stop on failure</td><td>No</td><td>Yes: <code>depends_on</code>, <code>UPSTREAM_FAILED</code></td></tr>
+<tr><td>Run times</td><td>Sends <code>scheduled_at</code>, the scheduled instant</td><td>Derives <code>origin</code> from it (trading calendar, spec time zone). Fixes each attempt's <code>as_of</code> at claim time.</td></tr>
+<tr><td>Claiming, heartbeats, single-job retry, exp/inf separation</td><td>No</td><td>Yes</td></tr>
+<tr><td>Duplicate protection, resuming a failed chain</td><td>Re-sends the same chain</td><td>Enforces it (idempotency keys)</td></tr>
+<tr><td>Deadlines</td><td>No</td><td>Yes (<code>monitor</code>)</td></tr>
+</tbody></table>
+
+<h3>The contract: what any scheduler must do</h3>
+<div class="two">
+<div><ul>
+<li><b>Read schedules</b> from <code>GET /v1/schedules</code>, built from each spec's <code>schedules</code> block: name, cron, time zone, steps.</li>
+<li><b>Create a chain</b> through <code>POST /v1/chains {spec, steps, scheduled_at}</code> (or <code>origin</code> for backfills). The platform creates one job per step, each depending on the previous one.</li>
+<li><b>Optionally observe</b> it through <code>GET /v1/chains/{id}</code>, to show the outcome in the scheduler's UI.</li>
+<li><b>Send <code>scheduled_at</code></b>, the scheduled instant, never "now", and no date arithmetic. The platform derives origin from it, so a 20:00 Toronto run (01:00 UTC the next day) still gets the right origin. It does not set as_of: each attempt reads at its claim time, so a late load heals on retry. Backfills send <code>origin</code> (optionally with <code>as_of: "at_run"</code>).</li>
+<li><b>Take origins from the platform's trading calendar</b> (<code>GET /v1/specs/{spec}/origins</code>) for backfills. <code>POST /v1/chains</code> rejects non-trading origins with 422.</li>
+<li>Nothing else. It never touches Postgres, Feast or MLflow, and the platform never imports it.</li>
+</ul></div>
+<div><div class="pre"><button class="cp" type="button">Copy</button><pre><code># in the ForecastSpec: neutral, scheduler-agnostic
+schedules:
+  - name: daily
+    cron: "15 6 * * 1-5"          # 06:15 on weekdays
+    timezone: America/Toronto
+    steps: [materialize, predict]
+  - name: evaluate
+    cron: "0 20 * * 1-5"
+    timezone: America/Toronto
+    steps: [evaluate]
+deadlines: { predict: "07:00" }   # missed -> monitor alert</code></pre></div></div>
+</div>
+
+<h3>Two ways to run v0</h3>
+<table class="stack"><thead><tr><th></th><th>Prefect (Compose profile <code>scheduler</code>)</th><th>cron / systemd timer</th></tr></thead><tbody>
+<tr><td>Extra containers</td><td>2 (<code>prefect-server</code>, <code>scheduler</code>), plus a <code>prefect</code> database</td><td>0. One crontab line per schedule, generated from <code>GET /v1/schedules</code>.</td></tr>
+<tr><td>SCH-1 triggers, SCH-2 order, SCH-4 replaceable</td><td>Met</td><td>Met. Order comes from the platform either way.</td></tr>
+<tr><td>SCH-3 backfill</td><td><code>backfill</code> deployment</td><td><code>forecast-cli backfill</code>: loops <code>POST /v1/chains</code> over dates</td></tr>
+<tr><td>SCH-3 catch-up after downtime</td><td>Late runs execute when it returns (check in the pinned version)</td><td>Not automatic. <code>monitor</code> flags the missed deadline, and an operator runs a backfill.</td></tr>
+<tr><td>Visibility</td><td>UI with schedules, history, late runs</td><td>Logs, plus the platform's chain and job tables</td></tr>
+</tbody></table>
+<p class="note">Since ordering moved into the platform, the remaining difference is catch-up and a UI. Start with cron for the smallest footprint, or with Prefect if you want the UI from day one. Switching later costs about a day either way.</p>
+
+<h3>Prefect, with as few dependencies as possible</h3>
+<table class="stack"><thead><tr><th>Piece</th><th>Choice</th><th>Why</th></tr></thead><tbody>
+<tr><td><code>prefect-server</code></td><td>Official image, pinned. One replica. Uses a <code>prefect</code> database on the existing Postgres. No Redis.</td><td>No new datastore. Redis is only needed to run several server replicas.</td></tr>
+<tr><td><code>scheduler</code></td><td>Its own small image with <code>prefect</code> and <code>httpx</code> only. Runs <code>serve()</code>: no work pools, no Prefect workers.</td><td>The platform image stays free of Prefect.</td></tr>
+<tr><td>Flows</td><td><code>chain</code> fires a chain and waits for its outcome. <code>backfill</code> loops over trading days from the platform's calendar. No ordering or forecasting logic.</td><td>Thin enough to rewrite in any scheduler.</td></tr>
+<tr><td>Licence</td><td>Prefect 3 is Apache-2.0. RBAC, SSO and audit logs are Prefect Cloud only.</td><td>Self-hosted needs a reverse proxy for auth.</td></tr>
+</tbody></table>
+<div class="two">
+<div><h3><code>scheduler/flows.py</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Prefect flows for the forecast platform.
+
+Prefect decides WHEN runs happen; the platform decides ORDER (depends_on in the job queue) and
+does the work. Flows only call the platform API (POST /v1/chains, GET /v1/chains/{id}), so the
+platform image has no Prefect dependency and cron or another scheduler can replace this file.
+&quot;&quot;&quot;
+from __future__ import annotations
+
+import os
+import time
+from datetime import datetime
+
+import httpx
+from prefect import flow, get_run_logger, task
+from prefect.runtime import flow_run
+
+API_URL = os.environ.get(&quot;FORECAST_API_URL&quot;, &quot;http://api:8000&quot;)
+API_KEY = os.environ.get(&quot;FORECAST_API_KEY&quot;, &quot;&quot;)
+
+
+def client() -&gt; httpx.Client:
+    return httpx.Client(base_url=API_URL, headers={&quot;X-API-Key&quot;: API_KEY}, timeout=30)
+
+
+def scheduled_at(scheduled: datetime | None = None) -&gt; str:
+    &quot;&quot;&quot;When this run was SCHEDULED (an instant), never &quot;now&quot;. It only determines origin, which the
+    platform derives with the spec&#x27;s trading calendar and time zone. The run&#x27;s as_of (point-in-time
+    of its reads) is fixed by the platform when each attempt starts, so a retry after a late load
+    reads the new data.&quot;&quot;&quot;
+    when = scheduled or flow_run.scheduled_start_time
+    return when.isoformat()
+
+
+@task(retries=3, retry_delay_seconds=30)
+def submit_chain(spec: str, steps: list[str], when: dict) -&gt; dict:
+    &quot;&quot;&quot;Create the whole chain in one call, with {&quot;scheduled_at&quot;: ...} (scheduled runs) or
+    {&quot;origin&quot;: ...} (backfills: as_of is pinned to the predict schedule&#x27;s run time after origin,
+    or {&quot;as_of&quot;: &quot;at_run&quot;} to read current data). Ordering is enforced by the job queue
+    (depends_on); re-sending is idempotent and resumes.&quot;&quot;&quot;
+    with client() as c:
+        r = c.post(&quot;/v1/chains&quot;, json={&quot;spec&quot;: spec, &quot;steps&quot;: steps, **when})
+        r.raise_for_status()
+        return r.json()            # {&quot;chain_id&quot;, &quot;origin&quot;}
+
+
+@task(timeout_seconds=6 * 3600)
+def wait_chain(chain_id: str, poll_seconds: float = 15) -&gt; None:
+    &quot;&quot;&quot;Observe the chain so the Prefect UI shows its outcome; fail if any step failed.&quot;&quot;&quot;
+    with client() as c:
+        while True:
+            r = c.get(f&quot;/v1/chains/{chain_id}&quot;)
+            r.raise_for_status()
+            body = r.json()
+            if body[&quot;state&quot;] == &quot;SUCCEEDED&quot;:
+                return
+            if body[&quot;state&quot;] in (&quot;FAILED&quot;, &quot;CANCELLED&quot;):          # every terminal state ends the wait
+                failed = [s[&quot;kind&quot;] for s in body[&quot;steps&quot;] if s[&quot;state&quot;] != &quot;SUCCEEDED&quot;]
+                raise RuntimeError(f&quot;chain {chain_id} {body[&#x27;state&#x27;].lower()} at {failed}&quot;)
+            time.sleep(poll_seconds)
+
+
+@flow(name=&quot;chain&quot;)
+def chain(spec: str, steps: list[str], origin: str | None = None, read_at_run: bool = False,
+          poll_seconds: float = 15) -&gt; str:
+    &quot;&quot;&quot;Fire one chain and wait for its outcome. Scheduled runs send scheduled_at; backfills send
+    origin (read_at_run=True if the source was late at the time and current data should be used).&quot;&quot;&quot;
+    if origin:
+        when = {&quot;origin&quot;: origin, **({&quot;as_of&quot;: &quot;at_run&quot;} if read_at_run else {})}
+    else:
+        when = {&quot;scheduled_at&quot;: scheduled_at()}
+    ch = submit_chain(spec, steps, when)
+    get_run_logger().info(&quot;%s %s origin=%s chain=%s&quot;, spec, steps, ch[&quot;origin&quot;], ch[&quot;chain_id&quot;])
+    wait_chain(ch[&quot;chain_id&quot;], poll_seconds)
+    return ch[&quot;origin&quot;]
+
+
+def trading_origins(spec: str, start: str, end: str) -&gt; list[str]:
+    &quot;&quot;&quot;Origins come from the platform&#x27;s trading calendar for the spec, not from weekday rules:
+    market holidays are skipped. (POST /v1/chains also rejects non-trading origins.)&quot;&quot;&quot;
+    with client() as c:
+        r = c.get(f&quot;/v1/specs/{spec}/origins&quot;, params={&quot;start&quot;: start, &quot;end&quot;: end})
+        r.raise_for_status()
+        return r.json()[&quot;origins&quot;]
+
+
+@flow(name=&quot;backfill&quot;)
+def backfill(spec: str, steps: list[str], start: str, end: str, read_at_run: bool = False,
+             poll_seconds: float = 15) -&gt; list[str]:
+    &quot;&quot;&quot;Re-create missed or historical origins, oldest first, one trading day at a time.&quot;&quot;&quot;
+    done = []
+    for o in trading_origins(spec, start, end):
+        chain(spec, steps, origin=o, read_at_run=read_at_run, poll_seconds=poll_seconds)
+        done.append(o)
+    return done</code></pre></div></div>
+<div><h3><code>scheduler/serve.py</code></h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Entry point of the `scheduler` container: one process, no Prefect workers or work pools.
+
+Schedules come from the platform (each spec&#x27;s `schedule` block, via GET /v1/schedules), so they are
+versioned with the specs. Restart this container after a spec&#x27;s schedule changes (CI does it).
+&quot;&quot;&quot;
+from prefect import serve
+from prefect.schedules import Cron
+
+from flows import backfill, chain, client
+
+
+def load_schedules() -&gt; list[dict]:
+    with client() as c:
+        r = c.get(&quot;/v1/schedules&quot;)
+        r.raise_for_status()
+        return r.json()   # [{spec, name, cron, timezone, steps}, ...]
+
+
+def deployments(schedules: list[dict]):
+    out = [
+        chain.to_deployment(
+            name=f&quot;{s[&#x27;spec&#x27;]}-{s[&#x27;name&#x27;]}&quot;,
+            schedules=[Cron(s[&quot;cron&quot;], timezone=s[&quot;timezone&quot;])],
+            parameters={&quot;spec&quot;: s[&quot;spec&quot;], &quot;steps&quot;: s[&quot;steps&quot;]},
+            tags=[&quot;forecast&quot;, s[&quot;spec&quot;]],
+        )
+        for s in schedules
+    ]
+    out.append(backfill.to_deployment(name=&quot;backfill&quot;, tags=[&quot;forecast&quot;]))   # run on demand
+    out.append(chain.to_deployment(name=&quot;on-demand&quot;, tags=[&quot;forecast&quot;]))     # event triggers
+    return out
+
+
+if __name__ == &quot;__main__&quot;:
+    serve(*deployments(load_schedules()))</code></pre></div>
+<h3>Tested</h3>
+<p>The flows were tested with Prefect 3.9.6 against a fake platform API, in 8 tests:</p>
+<ul>
+<li>one chain call per origin;</li>
+<li>a failed step fails the flow;</li>
+<li>a re-run creates no new chain;</li>
+<li>a backfill skips weekends and market holidays (from the calendar endpoint);</li>
+<li>a cancelled chain ends the wait instead of spinning;</li>
+<li>a scheduled run sends <code>scheduled_at</code> and no as_of, and gets back origin = the previous trading day;</li>
+<li><code>scheduled_at</code> is the scheduled instant, with no date math in the scheduler;</li>
+<li>a backfill can ask to read at run time.</li>
+</ul>
+<p>The ordering itself was tested against Postgres (see the Components tab).</p>
+<p class="note">Pin the whole dependency set. An unpinned install pulled FastAPI 0.165.1 with OpenTelemetry API 1.46.0, which broke Prefect's server until OpenTelemetry was pinned to 1.45.3.</p></div>
+</div>
+
+<h3>Moving between schedulers</h3>
+<table class="stack"><thead><tr><th>Scheduler</th><th>What you write</th><th>Effort</th></tr></thead><tbody>
+<tr><td>cron / systemd timers</td><td>A generator that turns <code>GET /v1/schedules</code> into crontab lines calling <code>POST /v1/chains</code></td><td>Hours</td></tr>
+<tr><td>Prefect (current adapter)</td><td>Already written</td><td>—</td></tr>
+<tr><td>Dagster or Airflow</td><td>One op/task that fires a chain and waits, plus a schedule generator</td><td>About a day, plus running the service</td></tr>
+<tr><td>Databricks Workflows, Argo, Kubernetes CronJobs</td><td>The same fire-and-wait step in that tool's format</td><td>About a day</td></tr>
+</tbody></table>
+</div></section>
+</div>
+
+<div role="tabpanel" id="p-monitoring" aria-labelledby="t-monitoring" data-tab="monitoring" hidden>
+<section class="band" id="s-monitoring"><div class="wrap">
+<h2>Monitoring is five checks and a webhook, behind an interface you can replace</h2>
+<table class="stack"><thead><tr><th>Check</th><th>What it computes</th><th>When</th><th>Default action</th></tr></thead><tbody>
+<tr><td>Job health</td><td>Failed jobs, stale heartbeats, missed deadlines (a spec's <code>deadlines</code> not met for the expected origin)</td><td>Every 5 min</td><td>Alert. Requeueing is done by every worker's lease reaping, not by <code>monitor</code>.</td></tr>
+<tr><td>Input checks</td><td>Freshness of source tables, <code>window_end</code> of <code>target_recent</code> equal to the expected last trading day, row count against the trailing median, null rate per column, schema match (pandera)</td><td>Before every <code>predict</code></td><td>Block the run + alert</td></tr>
+<tr><td>Accuracy</td><td>WAPE, bias, MASE and skill vs seasonal naive, broken down by h, origin, segment and event window, on matured cells of official forecasts only (ad hoc runs are scored on demand)</td><td>When actuals land, or daily</td><td>Alert when skill &lt; 0 for k origins, or |bias| over threshold</td></tr>
+<tr><td>Online freshness</td><td>Age of the last successful materialize per feature service, against the spec's limit</td><td>Every 5 min</td><td>Alert; <code>serve</code> reports stale features in its response</td></tr>
+<tr><td>Online/offline skew</td><td>Sampled keys: online value vs an offline point-in-time read at the same timestamp</td><td>After each materialize</td><td>Alert on any mismatch</td></tr>
+</tbody></table>
+<div class="two">
+<div><h3>Metric definitions</h3>
+<ul>
+<li><b>WAPE</b> = Σ|y − ŷ| / Σ|y|, the headline metric, robust to zeros in aggregate.</li>
+<li><b>Bias</b> = Σ(ŷ − y) / Σy: positive means over-forecasting.</li>
+<li><b>MASE</b> = mean|y − ŷ| / in-sample mean |y<sub>t</sub> − y<sub>t−m</sub>|, comparable across series.</li>
+<li><b>Skill</b> = 1 − WAPE<sub>model</sub> / WAPE<sub>seasonal naive</sub>: the retraining signal, because it separates model decay from demand volatility.</li>
+</ul></div>
+<div><h3>Alert rules (<code>monitoring.yaml</code>)</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>webhook: ${ALERT_WEBHOOK_URL}
+rules:
+  - { metric: job_failed,        op: ">",  value: 0 }
+  - { metric: heartbeat_age_s,   op: ">",  value: 180 }   # lease is 120 s; reaper requeues at 120 s
+  - { metric: input_check_fail,  op: ">",  value: 0, action: block_predict }
+  - { metric: skill_vs_snaive,   op: "<",  value: 0.0, window: 3_origins }
+  - { metric: abs_bias,          op: ">",  value: 0.10, window: 3_origins }
+  - { metric: online_staleness_h, op: ">", value: 26 }
+  - { metric: online_skew_rows,  op: ">",  value: 0 }</code></pre></div></div>
+</div>
+<p>All results go to <code>monitoring.*</code> through a <code>MetricsSink</code> interface. Read them via <code>GET /v1/monitoring/...</code>, or point Grafana's Postgres data source at the same tables. Moving later to Evidently for drift and Prometheus for service metrics means adding sinks, not changing the workers.</p>
+</div></section>
+</div>
+<div role="tabpanel" id="p-health" aria-labelledby="t-health" data-tab="health" hidden>
+<section class="band" id="s-health"><div class="wrap">
+<h2>System health monitoring: what must be watched is set, how is still open</h2>
+<p class="note"><b>Status: open decision.</b> The signals below are requirements. The tooling is not chosen yet. Model monitoring (accuracy, freshness, skew) stays in <code>monitor</code> whatever is picked here.</p>
+<p>Health monitoring answers one question: is each component up, fast and keeping pace? It sits beside job health and model monitoring. Every option must cover the same signals.</p>
+<table class="stack"><thead><tr><th>Component</th><th>Signals</th><th>Example alert</th></tr></thead><tbody>
+<tr><td><code>api</code>, <code>serve</code></td><td><code>/healthz</code> (alive), <code>/readyz</code> (can do its job: Postgres and MLflow reachable; for <code>serve</code>, champion loaded and online store answering), request rate, error rate, p95 latency</td><td>Not ready for 2 min; p95 or errors over the SLO</td></tr>
+<tr><td>Workers</td><td>Heartbeat and last poll per worker</td><td>No poll for 2 min</td></tr>
+<tr><td><code>monitor</code> itself</td><td>Dead man's switch: <code>monitor</code> writes a heartbeat row each cycle, and the health tool, which runs outside <code>monitor</code>, alerts when it stops. Deadline and accuracy alerts can't fire while <code>monitor</code> is down.</td><td>No heartbeat for 3 min</td></tr>
+<tr><td>Job queue</td><td>Depth by queue and state, age of the oldest pending job, failure rate</td><td>Oldest pending inference job older than 10 min</td></tr>
+<tr><td>Scheduler</td><td>Scheduler process and Prefect server up; late runs; deadlines met</td><td>Run late or deadline missed</td></tr>
+<tr><td>Postgres</td><td>Up, connections against the maximum, disk and database size, long queries</td><td>Over 80% of connections or disk</td></tr>
+<tr><td>MLflow, Marquez, Prefect UI</td><td>Health endpoints</td><td>Down for 2 min</td></tr>
+<tr><td>Feast online</td><td>Materialize lag, online read latency</td><td>Lag over the spec's limit</td></tr>
+<tr><td>End to end</td><td>Synthetic online forecast for a canary entity every 5 min</td><td>Fails or slow</td></tr>
+<tr><td>Host and containers</td><td>CPU, memory, disk, restarts</td><td>Disk over 85%; restart loop</td></tr>
+</tbody></table>
+
+<h3>Options</h3>
+<table class="stack"><thead><tr><th>Option</th><th>What it is</th><th>Adds</th><th>Gives up</th></tr></thead><tbody>
+<tr><td>A. Extend <code>monitor</code></td><td>Poll health endpoints and SQL metrics every minute, write <code>monitoring.health</code>, alert via webhook. Docker healthchecks and restart policies for recovery.</td><td>Nothing new to run</td><td>No host metrics. Latency from polling only. Hand-built dashboards.</td></tr>
+<tr><td>B. Uptime Kuma</td><td>One container for black-box up/down and latency checks, with its own alerts</td><td>1 container</td><td>No internal metrics such as queue depth</td></tr>
+<tr><td>C. OpenTelemetry + Prometheus + Grafana + Alertmanager</td><td>Services export metrics; node_exporter, cAdvisor and postgres_exporter cover host, containers and DB. Optionally Loki for logs.</td><td>4–6 containers</td><td>More to run and secure</td></tr>
+<tr><td>D. Platform-managed</td><td>The cloud's or Databricks' monitoring, through an OpenTelemetry exporter</td><td>Vendor service</td><td>Less platform-agnostic</td></tr>
+</tbody></table>
+
+<h3>What is fixed now, whatever is chosen</h3>
+<ul>
+<li>Every service exposes <code>/healthz</code> and <code>/readyz</code> with the meanings above, plus structured JSON logs with <code>job_id</code> and <code>run_id</code>.</li>
+<li>Metrics go through a <code>MetricsSink</code> or OpenTelemetry interface, never a vendor SDK, so A can grow into C or D.</li>
+<li>Docker healthchecks plus <code>restart: unless-stopped</code> on every container.</li>
+<li>Alert routing goes to one place: the webhook now, Alertmanager if C is chosen.</li>
+</ul>
+<h3>Open questions</h3>
+<ul>
+<li>SLOs: availability and latency targets for <code>serve</code> and the batch deadline.</li>
+<li>Who is on call, and where alerts go.</li>
+<li>Does the target VM or platform already run a monitoring stack to plug into (C or D)?</li>
+<li>Log retention and whether logs need central search.</li>
+</ul>
+</div></section>
+</div>
+
+<div role="tabpanel" id="p-lineage" aria-labelledby="t-lineage" data-tab="lineage" hidden>
+<section class="band" id="s-lineage"><div class="wrap">
+<h2>OpenLineage records what produced every forecast, in a format any lineage tool reads</h2>
+<p>The run manifest already holds the facts: spec hash, feature service, model version, origin. OpenLineage publishes them as standard run events, so the chain from source tables through Feast feature views and an MLflow model version to a forecast partition can be queried in one graph. In v0 the lineage backend is optional. With Marquez enabled, events go to its API and it stores them in its own <code>marquez</code> database on the same Postgres. Without it, the client writes events to a file and nothing else changes.</p>
+<table class="stack"><thead><tr><th>OpenLineage concept</th><th>What it is in this platform</th></tr></thead><tbody>
+<tr><td>Job</td><td>Namespace <code>forecast-platform</code>, name <code>{spec}.{kind}</code>, e.g. <code>entity_daily.predict</code>, <code>entity_daily.backtest</code>, <code>entity_daily.promote</code></td></tr>
+<tr><td>Run</td><td>One run per <b>attempt</b>: <code>runId</code> = <code>core.runs.id</code> of that attempt, with a <code>parent</code> facet pointing at the job, and an <code>attempt</code> number in <code>forecastManifest</code>. A retried job therefore emits one <code>START</code> per attempt, each under its own runId. The same UUID is the MLflow run tag and the <code>run_id</code> column on every forecast row.</td></tr>
+<tr><td>Input datasets</td><td>Feast feature views (namespace <code>feast://forecasting</code>), source tables (<code>postgres://postgres:5432</code>, name <code>feast.features.event_calendar</code>), the model version (namespace <code>mlflow://mlflow:5000</code>, name <code>models/entity_daily/versions/7</code>), actuals for evaluate runs</td></tr>
+<tr><td>Output datasets</td><td><code>forecast_app.forecast.forecasts</code> for predict, the new model version for train, <code>forecast_app.monitoring.accuracy</code> for evaluate, Feast online tables (<code>postgres://postgres:5432</code>, <code>feast.online.*</code>) for materialize</td></tr>
+<tr><td>Standard facets</td><td><code>nominalTime</code> = forecast origin; <code>jobType</code>; <code>parent</code> (links a train run to its backtest); <code>schema</code> and <code>dataSource</code> on datasets; <code>errorMessage</code> on failure</td></tr>
+<tr><td>Custom run facets</td><td><code>forecastManifest</code>: spec name, version and hash, plugin and version, image tag, Feast repo SHA, model version, seed. <code>modelSelection</code>: <code>champion</code>, <code>explicit</code> or <code>rerun</code>.</td></tr>
+</tbody></table>
+<div class="two">
+<div><h3>When events are emitted</h3>
+<ol>
+<li><code>START</code> when a worker claims a job, once per attempt.</li>
+<li><code>COMPLETE</code> after the atomic publish, or <code>FAIL</code> with the error, when the job ends.</li>
+<li>A promotion emits one <code>COMPLETE</code> event for job <code>{spec}.promote</code>, with the challenger version as input and the champion alias as output. That puts every alias move into the lineage graph as well as the audit table.</li>
+<li>Read-only API calls emit nothing.</li>
+</ol>
+<h3>Rules</h3>
+<ul>
+<li>Emission never fails a job. It is asynchronous with a 2-second timeout. A failed delivery is logged and counted as <code>lineage_emit_failed</code> in the monitoring tables.</li>
+<li>Dataset names follow OpenLineage naming: <code>postgres://host:port</code> as namespace, <code>database.schema.table</code> as name. Then any backend joins them.</li>
+<li>Configuration only through env: <code>OPENLINEAGE_URL</code> (or a file transport) and <code>OPENLINEAGE_NAMESPACE</code>. Workers depend on a <code>LineageEmitter</code> port, never on the client directly.</li>
+<li>Recent Feast releases have their own OpenLineage integration. v0 doesn't depend on it: workers name the Feast feature views as inputs themselves, so lineage looks the same whichever Feast version is pinned.</li>
+</ul></div>
+<div><h3>Example: a predict run completes</h3>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>{
+  "eventType": "COMPLETE",
+  "eventTime": "2026-12-07T04:12:09Z",
+  "producer": "https://github.com/your-org/forecast-platform/tree/v0.1.0",
+  "schemaURL": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent",
+  "job": { "namespace": "forecast-platform", "name": "entity_daily.predict" },
+  "run": {
+    "runId": "0193a6f2-6c1e-7b8a-9f2d-4e5c1a2b3c4d",
+    "facets": {
+      "nominalTime": { "nominalStartTime": "2026-12-07T00:00:00Z" },
+      "forecastManifest": {
+        "_producer": "https://github.com/your-org/forecast-platform/tree/v0.1.0",
+        "_schemaURL": "https://your-org/schemas/ForecastManifestRunFacet.json",
+        "spec": "entity_daily", "spec_version": 3, "spec_hash": "sha256:9c1f…",
+        "plugin": "mlforecast_lgbm", "plugin_version": "0.3.1",
+        "model_version": 7, "feast_repo_sha": "a41e9d2", "image": "forecast/platform:0.1.0"
+      }
+    }
+  },
+  "inputs": [
+    { "namespace": "feast://forecasting", "name": "forecast_daily_v1.event_calendar" },
+    { "namespace": "mlflow://mlflow:5000", "name": "models/entity_daily/versions/7" }
+  ],
+  "outputs": [
+    { "namespace": "postgres://postgres:5432", "name": "forecast_app.forecast.forecasts" }
+  ]
+}</code></pre></div>
+<p class="note">The values are illustrative. Pin the <code>openlineage-python</code> client and the spec version together, and check facet names against that release.</p>
+</div>
+</div>
+</div></section>
+</div>
+<div role="tabpanel" id="p-api" aria-labelledby="t-api" data-tab="api" hidden>
+<section class="band" id="s-api"><div class="wrap">
+<h2>The API is a thin control plane</h2>
+<p>Anything that computes returns <code>202</code> with a <code>job_id</code>. Forecast results are read from the table by spec and origin; the API never streams millions of rows. The one synchronous prediction path is <code>serve</code>, a separate FastAPI app on the inference side, with a series cap per request.</p>
+<table class="stack"><thead><tr><th>Method and path</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>GET /v1/plugins</code>, <code>GET /v1/plugins/{name}</code></td><td>Installed models, capabilities, params JSON Schema</td></tr>
+<tr><td><code>POST /v1/specs:validate</code></td><td>Dry-run of all four validation layers</td></tr>
+<tr><td><code>POST /v1/specs</code>, <code>GET /v1/specs</code>, <code>GET /v1/specs/{name}/versions/{v}</code></td><td>Register and read immutable spec versions. The first registration of a spec also creates its forecast table (<code>core.register_spec_partition</code>).</td></tr>
+<tr><td><code>POST /v1/runs</code></td><td><code>{spec, version, kind, origin?, model_version?, idempotency_key}</code> → <code>202 {job_id}</code>. Without <code>model_version</code> the champion is used.</td></tr>
+<tr><td><code>POST /v1/chains</code>, <code>GET /v1/chains/{id}</code></td><td><code>{spec, steps, scheduled_at | origin, as_of?, materialize_trigger?}</code> → origin = last trading day before scheduled_at's local date, or the given origin. as_of is left to each attempt's claim time; for a backfill it defaults to a pinned value (next trading day after origin at the run time of the spec's <code>predict</code> schedule), or <code>"at_run"</code>. Returns origin, one job per step linked by <code>depends_on</code>; idempotent per origin and resumable; 422 for a non-trading origin. Status: <code>PENDING</code>, <code>RUNNING</code>, <code>SUCCEEDED</code>, <code>FAILED</code> or <code>CANCELLED</code>, plus every step.</td></tr>
+<tr><td><code>GET /v1/specs/{spec}/origins?start=&amp;end=</code></td><td>Trading-day origins for a spec, from the platform's calendar. Used by backfills.</td></tr>
+<tr><td><code>GET /v1/schedules</code></td><td>Schedules from all active specs, in the neutral format the scheduler reads</td></tr>
+<tr><td><code>POST /v1/runs/{id}:rerun</code>, <code>GET /v1/models/{name}/versions/{v}/runnable</code></td><td>Reproduce a past run from its manifest; check whether a version can run on this image (see the Old versions tab)</td></tr>
+<tr><td><code>GET /v1/jobs/{id}</code>, <code>GET /v1/jobs?spec=&amp;state=</code>, <code>POST /v1/jobs/{id}:cancel</code></td><td>Job status and control</td></tr>
+<tr><td><code>GET /v1/runs/{id}/manifest</code>, <code>GET /v1/runs/{id}/metrics</code></td><td>Reproducibility manifest and backtest scorecard</td></tr>
+<tr><td><code>GET /v1/models/{name}/versions</code>, <code>GET /v1/models/{name}/versions/{v}/gate</code></td><td>Registry view; dry-run of the promotion gate</td></tr>
+<tr><td><code>PUT /v1/models/{name}/aliases/champion</code>, <code>POST /v1/models/{name}:rollback</code>, <code>GET /v1/models/{name}/promotions</code></td><td>Gated promotion, one-step rollback, audit history (see the Promotion tab)</td></tr>
+<tr><td><code>GET /v1/forecasts?spec=&amp;origin=&amp;series_id=</code></td><td>Paged forecast read for one origin</td></tr>
+<tr><td><code>GET /v1/monitoring/{spec}/accuracy?by=h,origin</code>, <code>/checks</code>, <code>/alerts</code></td><td>Monitoring read models</td></tr>
+<tr><td><code>GET /healthz</code>, <code>GET /readyz</code></td><td>Liveness; readiness checks Postgres and MLflow</td></tr>
+<tr><td><code>POST /v1/online/forecast</code> (on <code>serve</code>, port 8001)</td><td><code>{spec, series[], overrides?}</code> → quantiles per series and horizon step, plus <code>model_version</code> and feature freshness. Up to 100 series per request.</td></tr>
+<tr><td><code>GET /v1/online/features?spec=&amp;series_id=</code> (on <code>serve</code>)</td><td>The online feature values a forecast would use, for debugging</td></tr>
+<tr><td><code>GET /healthz</code>, <code>GET /readyz</code> (on <code>serve</code>)</td><td>Ready only once the champion is loaded and the online store answers</td></tr>
+</tbody></table>
+<h3>Who is calling: API keys mapped to principals and roles (v0)</h3>
+<p>OIDC is deferred, but v0 already needs identity: promotion needs an approver, explicit-version runs need a modeler, and "approver isn't the author" needs to know who submitted what. Each API key maps to a principal and roles in <code>core.api_keys</code>. Only the key's hash is stored. The principal is recorded as <code>submitted_by</code> on chains, jobs and promotions.</p>
+<div class="two">
+<div><div class="pre"><button class="cp" type="button">Copy</button><pre><code>CREATE TABLE core.api_keys (
+  key_sha256  bytea PRIMARY KEY,           -- hash only; the key itself is shown once
+  principal   text  NOT NULL,              -- e.g. "alice", "svc:scheduler", "svc:ci"
+  roles       text[] NOT NULL,             -- viewer | modeler | approver | admin | service
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  revoked_at  timestamptz
+);</code></pre></div></div>
+<div><table class="stack"><thead><tr><th>Route</th><th>Role</th></tr></thead><tbody>
+<tr><td>Reads (<code>GET</code>)</td><td>viewer</td></tr>
+<tr><td>Specs; backtest, train, ad hoc, shadow and dry runs</td><td>modeler</td></tr>
+<tr><td>Official chains and runs</td><td>service (scheduler, CI) or admin</td></tr>
+<tr><td>Promote, rollback, replace an official forecast</td><td>approver. The principal must differ from the training run's <code>submitted_by</code>.</td></tr>
+<tr><td>Keys, roles</td><td>admin</td></tr>
+</tbody></table></div>
+</div>
+<p class="note">Moving to OIDC later only replaces how the principal and roles are resolved. The checks, the <code>submitted_by</code> records and the role names stay.</p>
+</div></section>
+</div>
+<div role="tabpanel" id="p-roadmap" aria-labelledby="t-roadmap" data-tab="roadmap" hidden>
+<section class="band" id="s-later"><div class="wrap">
+<h2>What v0 defers, and the seam each one plugs into</h2>
+<table class="stack"><thead><tr><th>Deferred</th><th>Seam already in v0</th><th>Likely next step</th></tr></thead><tbody>
+<tr><td>Distributed and GPU compute</td><td><code>Executor</code> port over the job table</td><td>Databricks Jobs, Kubernetes Job or Ray adapters</td></tr>
+<tr><td>Richer monitoring</td><td><code>MetricsSink</code> + <code>monitoring.*</code> tables</td><td>Evidently drift reports, OTel → Prometheus/Grafana, retrain webhook into <code>POST /v1/runs</code></td></tr>
+<tr><td>Partition count</td><td>One leaf per spec and trading day, about 250 per spec per year</td><td>Fine for v0. Before <code>evaluate</code>'s joins across origins reach a few thousand leaves, merge old origins into yearly partitions (detach the old leaves, then attach one yearly table covering their origins).</td></tr>
+<tr><td>Faster online path</td><td>Feast <code>online_store</code> config; <code>serve</code> is its own process</td><td>Redis online store, Feast feature server, more <code>serve</code> replicas behind a load balancer, cached latest forecasts for plain lookups</td></tr>
+<tr><td>Different scheduler</td><td>Scheduler contract: three API calls and neutral schedules in specs</td><td>Dagster or Airflow for many specs and cross-team dependencies; a built-in scheduler to drop the dependency</td></tr>
+<tr><td>Health tooling</td><td>Health endpoints, JSON logs, OpenTelemetry/<code>MetricsSink</code> interface</td><td>Choose among the options on the Health tab</td></tr>
+<tr><td>Object storage</td><td>MLflow artifact destination</td><td>MinIO on the VM, then S3/GCS/ADLS</td></tr>
+<tr><td>Auth and tenancy</td><td>API dependency injection; tenant column reserved</td><td>OIDC/JWT with viewer, modeler and approver roles</td></tr>
+<tr><td>Column-level lineage</td><td><code>LineageEmitter</code> port and dataset naming</td><td><code>columnLineage</code> facets on feature views and forecast outputs</td></tr>
+<tr><td>Hierarchical reconciliation</td><td>Post-predict hook with the same plugin mechanics</td><td><code>Reconciler</code> plugins (bottom-up, MinT-shrink)</td></tr>
+</tbody></table>
+<h3>Open questions to settle before building</h3>
+<ul>
+<li>Do the known-future sources (event calendars, scheduled plans) keep revision history, meaning what was known when? If they only keep the latest version, backtests will be optimistic until daily snapshots accumulate.</li>
+<li>Series count and grain for the first spec. This decides whether the Postgres offline store is enough or whether a DuckDB/Parquet offline store is needed sooner.</li>
+<li>Where actuals come from, and their maturity lag. This sets when accuracy can be scored.</li>
+<li>Who approves promotion, and whether the skill threshold differs by spec.</li>
+</ul>
+</div></section>
+</div>
+</main>
+
+<script>
+{
+  for (const b of document.querySelectorAll('.cp')) {
+    b.addEventListener('click', async () => {
+      const code = b.parentElement.querySelector('code').textContent;
+      try { await navigator.clipboard.writeText(code); b.textContent = 'Copied'; }
+      catch (e) { b.textContent = 'Select and copy'; }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+    });
+  }
+
+  const tabs=[...document.querySelectorAll('[role=tab]')], panels=[...document.querySelectorAll('[role=tabpanel]')];
+  const names=tabs.map(t=>t.dataset.tab);
+  function show(name,focus){
+    if(!names.includes(name)) name='overview';
+    for(const t of tabs){const on=t.dataset.tab===name;t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1;if(on){t.scrollIntoView({block:'nearest',inline:'nearest'});if(focus)t.focus();}}
+    for(const p of panels) p.hidden=p.dataset.tab!==name;
+  }
+  function go(name,focus){ if(location.hash.slice(1)!==name){ try{location.hash=name;}catch(e){} } show(name,focus); window.scrollTo(0,0); }
+  for(const t of tabs){
+    t.addEventListener('click',()=>go(t.dataset.tab));
+    t.addEventListener('keydown',e=>{
+      const i=names.indexOf(t.dataset.tab); let j=null;
+      if(e.key==='ArrowRight') j=(i+1)%names.length;
+      if(e.key==='ArrowLeft') j=(i-1+names.length)%names.length;
+      if(e.key==='Home') j=0; if(e.key==='End') j=names.length-1;
+      if(j!==null){e.preventDefault();go(names[j],true);}
+    });
+  }
+  window.addEventListener('hashchange',()=>show(location.hash.slice(1)));
+  show(location.hash.slice(1));
+}
+</script>
+</body>
+</html>
