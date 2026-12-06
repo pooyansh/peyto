@@ -71,7 +71,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <div role="tabpanel" id="p-overview" aria-labelledby="t-overview" data-tab="overview">
 <header class="band hero"><div class="wrap">
 <h1>Forecast platform v0: one Postgres, three queues, no broker</h1>
-<p class="lede">FastAPI is the only entry point. Every piece of state lives in one Postgres instance: specs, jobs, forecasts, monitoring metrics, the MLflow backend and the Feast registry. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
+<p class="lede">FastAPI is the only entry point. Every piece of state lives in one Postgres instance: specs, jobs, forecasts, monitoring metrics, the MLflow backend and the Feast registry. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. Time is user-defined per spec: a grid of periods (every 10 minutes, every day, market days, market-hour bars, or a plugin), a data lag, and run rules. Origins and forecast targets are period starts, so the same platform runs a 10-minute and a daily forecast. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
 
 <figure class="map">
 <div class="scroll">
@@ -212,35 +212,42 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>APP-5</td><td>Application</td><td>Read forecasts by spec and origin, and monitoring results</td><td>Paged responses. No endpoint returns an unbounded row set.</td></tr>
 <tr><td>APP-6</td><td>Application</td><td>Roll back to the previous champion in one call</td><td><code>@champion</code> returns to <code>@previous_champion</code>. Audited. The next predict uses it.</td></tr>
 <tr><td>APP-7</td><td>Application</td><td>API keys map to a principal and roles; <code>submitted_by</code> recorded on chains, jobs, promotions</td><td>A modeler key can't promote. An approver can't promote a version they trained.</td></tr>
+<tr><td>TIME-1</td><td>Time</td><td>Each spec declares its time grid (see the Models &amp; jobs tab): built-in <code>fixed</code> (e.g. every 10m, every 1d) and <code>calendar</code> (listed days, optional session bars), or a plugin from the <code>forecast.grids</code> entry-point group</td><td><code>GET /v1/grids</code> lists installed kinds. A spec with an unknown kind or invalid config is refused at validation. The same plugin and spec run on a 10-minute and a daily grid.</td></tr>
+<tr><td>TIME-2</td><td>Time</td><td>Origin = the latest period with <code>end + data_lag ≤ scheduled_at</code>; targets = the periods after it</td><td>10-minute grid, 2-minute lag: 10:23 gives the 10:10 bar. Daily market grid, 6 h lag: Tuesday 06:15 gives Monday, and after a Friday and Monday holiday gives Thursday. Session grid: 09:31 Tuesday gives Monday's last bar. Tested.</td></tr>
+<tr><td>TIME-3</td><td>Time</td><td>Run rules: <code>on: period</code> (one run per period, due at <code>end + data_lag</code>) or <code>cron</code></td><td>A scheduler ticking every minute creates exactly one chain per period: ticks with the same origin collapse. <code>GET /v1/specs/{spec}/run_times</code> previews due times.</td></tr>
+<tr><td>TIME-4</td><td>Time</td><td>Deadlines are relative: <code>origin.end + data_lag + deadline</code></td><td>The same rule alerts a late 10-minute run within minutes and a late daily run at its morning cut-off.</td></tr>
+<tr><td>TIME-5</td><td>Time</td><td>A target period is scorable once <code>end + data_lag ≤ as_of</code></td><td>Evaluate scores exactly the matured periods on any grid.</td></tr>
+<tr><td>TIME-6</td><td>Time</td><td>Forecast gap: <code>horizon: {steps: H, gap: g}</code> targets periods g+1 … g+H after origin</td><td>Output, publishing and accuracy carry h = g+1 … g+H. Recursive models roll through the gap but don't publish it.</td></tr>
+<tr><td>TIME-7</td><td>Time</td><td>Lags, seasonality and windows are grid periods or wall-clock durations (<code>{every: 1d}</code>) resolved through the grid</td><td>On a session grid, <code>{every: 1d}</code> is the same bar on the previous listed day, and null after a holiday. <code>history_window</code> is checked against the resolved maximum.</td></tr>
 <tr><td>CMP-1</td><td>Compute</td><td>Discover model plugins via entry points; only conformance-passing plugins usable</td><td><code>GET /v1/plugins</code> lists capabilities and params schema. A failing plugin is rejected at spec validation.</td></tr>
 <tr><td>CMP-2</td><td>Compute</td><td>Backtest with expanding or sliding origins</td><td>Metrics stored by series × h × origin, plus aggregates in MLflow.</td></tr>
 <tr><td>CMP-3</td><td>Compute</td><td>Train and register as <code>@challenger</code></td><td>A new model version exists with manifest tags. Zero-shot plugins register without a fit.</td></tr>
-<tr><td>CMP-4</td><td>Compute</td><td>Batch predict for one origin with the champion pinned</td><td>The run record holds a version number, not an alias. The forecast partition appears atomically.</td></tr>
+<tr><td>CMP-4</td><td>Compute</td><td>Batch predict for one origin with the champion pinned</td><td>The run record holds a version number, not an alias. The origin's forecast rows appear atomically, with its ledger row.</td></tr>
 <tr><td>CMP-5</td><td>Compute</td><td>Experimentation and inference separated</td><td>Separate queues. <code>inf_role</code> cannot register models. <code>exp_role</code> cannot publish. <code>inf_role</code> can publish only through the definer functions, and has no DDL rights. Tested.</td></tr>
-<tr><td>CMP-6</td><td>Compute</td><td>Online and what-if forecasts from <code>serve</code> with the pinned champion</td><td>For the same origin and as_of, the same output as a batch run of that version. Both use origin = last complete trading day. Overrides change only the overridden covariates.</td></tr>
+<tr><td>CMP-6</td><td>Compute</td><td>Online and what-if forecasts from <code>serve</code> with the pinned champion</td><td>For the same origin and as_of, the same output as a batch run of that version. Both use origin = the last complete period of the spec's grid. Overrides change only the overridden covariates.</td></tr>
 <tr><td>CMP-7</td><td>Compute</td><td>Run any registered version explicitly, for backtest, predict or backfill</td><td>Output goes to <code>adhoc_forecasts</code> or <code>backtest_metrics</code> under that version. Official forecasts are unchanged.</td></tr>
 <tr><td>CMP-8</td><td>Compute</td><td>Reproduce a past run from its manifest</td><td><code>:rerun</code> uses the same model version, spec version, origin and image, and the as_of recorded in <code>core.runs</code> by the attempt that succeeded. Its diff against the original is empty for deterministic plugins. Tested.</td></tr>
 <tr><td>CMP-9</td><td>Compute</td><td>Recursive, direct and multi-output models use the same frames, with one Feast fetch per forecast</td><td>Two Feast calls per origin regardless of H. ŷ never written to Feast. Same output from batch and online for the same inputs.</td></tr>
-<tr><td>CMP-10</td><td>Compute</td><td>Fenced completion and publishing: only the current lease holder can heartbeat, finish or publish, and only through <code>core.publish_forecast</code></td><td>A reaped worker can't stage, finish or attach. Staging is per attempt. The heartbeat stops before publishing. An attached partition is never dropped. <code>inf_role</code> has no DDL rights. Tested.</td></tr>
+<tr><td>CMP-10</td><td>Compute</td><td>Fenced completion and publishing: only the current lease holder can heartbeat, finish or publish, and only through <code>core.publish_forecast</code></td><td>A reaped worker can't stage, finish or publish. Staging is per attempt. The heartbeat stops before publishing. Published rows are never changed or dropped. <code>inf_role</code> has no DDL rights. Tested.</td></tr>
 <tr><td>CMP-11</td><td>Compute</td><td>Defer with backoff instead of failing when inputs are late</td><td>A deferred attempt isn't claimable before its backoff, which is clamped to the deadline, and doesn't count toward max attempts. Deferral is refused once the deadline has passed, and always when as_of is pinned (rerun, default backfill); the job then fails. A resend sets <code>attempt_base = attempts</code> and <code>deferrals = 0</code>, so the new budget is exactly max attempts. Attempt numbers stay unique. Tested.</td></tr>
 <tr><td>FS-1</td><td>Feature store</td><td>Point-in-time-correct retrieval for stacked backtest origins</td><td>Two Feast calls per backtest (history and static, then known-future rows), with all origins stacked. A leakage test on shifted data passes.</td></tr>
 <tr><td>FS-2</td><td>Feature store</td><td>Known-future covariates served as known at the origin</td><td>A known-future value revised after the origin doesn't appear in that origin's frame.</td></tr>
 <tr><td>FS-3</td><td>Feature store</td><td>Online retrieval of the latest features for a spec's feature service</td><td><code>serve</code> gets every feature the champion needs for 100 series in one online call.</td></tr>
 <tr><td>FS-4</td><td>Feature store</td><td>Scheduled incremental materialization with freshness tracking</td><td>Online values are no older than the spec's limit. A skew sample matches offline reads.</td></tr>
-<tr><td>FS-5</td><td>Feature store</td><td>Known-future events served point-in-time offline and materialized ahead online</td><td>A backtest from before an announcement doesn't see the event. An announced event is online for all its future target dates within one materialize run.</td></tr>
-<tr><td>FS-6</td><td>Feature store</td><td>scheduled_at gives origin; each attempt reads at its own as_of (claim time); history must end exactly at origin</td><td>At 06:15 Tuesday, origin is Monday and h = 1 is Tuesday. A build landing at 06:30 heals on a deferred retry with a fresh as_of. Past the deadline the job fails and alerts. Tested.</td></tr>
-<tr><td>FS-7</td><td>Feature store</td><td>Event moves and cancellations leave no ghost; late-loaded revisions aren't skipped</td><td>Old date shows no event after the revision. A revision loaded late is expanded. Tested.</td></tr>
+<tr><td>FS-5</td><td>Feature store</td><td>Known-future events served point-in-time offline and materialized ahead online</td><td>A backtest from before an announcement doesn't see the event. An announced event is online for all its future target periods within one materialize run.</td></tr>
+<tr><td>FS-6</td><td>Feature store</td><td>scheduled_at gives origin (TIME-2); each attempt reads at its own as_of (claim time); history must end exactly at origin</td><td>Daily market grid: at 06:15 Tuesday, origin is Monday and h = 1 is Tuesday. 10-minute grid: at 10:23, origin is the 10:10 bar and h = 1 is 10:20. A late build heals on a deferred retry with a fresh as_of. Past the deadline the job fails and alerts. Tested.</td></tr>
+<tr><td>FS-7</td><td>Feature store</td><td>Event moves and cancellations leave no ghost; late-loaded revisions aren't skipped</td><td>The old period shows no event after the revision. A revision loaded late is expanded. Tested.</td></tr>
 <tr><td>STO-1</td><td>Storage</td><td>All state in one Postgres: <code>forecast_app</code>, <code>mlflow</code>, <code>feast</code>, plus <code>prefect</code> and <code>marquez</code> when those profiles are on</td><td>Stopping every container except Postgres and the artifact volume loses nothing.</td></tr>
-<tr><td>STO-2</td><td>Storage</td><td>Published forecasts are immutable, with exactly one official partition per spec and origin</td><td>A second official publish for the same spec and origin is refused by Postgres (overlapping partition value) and its job ends <code>FAILED</code>. Re-runs write to <code>adhoc_forecasts</code>. Replacing an official forecast is a separate, approver-only operation (detach the old partition and attach the new one in one transaction). Tested.</td></tr>
-<tr><td>SCH-1</td><td>Scheduler</td><td>Create runs on each spec's schedules and on events, sending the scheduled instant as <code>scheduled_at</code></td><td>A late or retried trigger sends the same scheduled_at, gets the same origin and resolves to the same jobs. as_of is never set by the scheduler.</td></tr>
+<tr><td>STO-2</td><td>Storage</td><td>Published forecasts are immutable, with exactly one official forecast per spec and origin, at any cadence</td><td>A second official publish for the same spec and origin hits the <code>forecast.published</code> primary key and its job ends <code>FAILED</code> (already published). Re-runs write to <code>adhoc_forecasts</code>. Replacing an official forecast is a separate, approver-only operation that supersedes the ledger row and its rows in one transaction. Partition count stays bounded at a 10-minute cadence. Tested.</td></tr>
+<tr><td>SCH-1</td><td>Scheduler</td><td>Create runs from each spec's run rules (<code>on: period</code> or <code>cron</code>) and on events, sending the scheduled instant as <code>scheduled_at</code></td><td>A late or retried trigger sends the same scheduled_at, gets the same origin and resolves to the same jobs. Ticks inside one period collapse to one chain. as_of is never set by the scheduler.</td></tr>
 <tr><td>SCH-2</td><td>Scheduler</td><td>Run steps in order and stop on failure</td><td>Enforced by the job queue: <code>predict</code> isn't claimable until <code>materialize</code> SUCCEEDED, and a failure marks downstream jobs <code>UPSTREAM_FAILED</code>. Holds for any scheduler.</td></tr>
-<tr><td>SCH-3</td><td>Scheduler</td><td>Backfill and catch-up</td><td>A date range creates one chain per business day. Missed runs either run late (Prefect) or are flagged by the deadline check and backfilled (cron).</td></tr>
+<tr><td>SCH-3</td><td>Scheduler</td><td>Backfill and catch-up</td><td>A date range creates one chain per period of the spec's grid. Missed runs either run late (Prefect) or are flagged by the deadline check and backfilled (cron).</td></tr>
 <tr><td>SCH-4</td><td>Scheduler</td><td>Replaceable</td><td>It only uses <code>GET /v1/schedules</code>, <code>POST /v1/chains</code> and <code>GET /v1/chains/{id}</code>. The platform image has no scheduler dependency.</td></tr>
 <tr><td>MON-1</td><td>Monitoring</td><td>Job health: failures, stale heartbeats, missed schedules</td><td>A killed consumer's job, including <code>monitor</code>'s own <code>evaluate</code>, is requeued by any other consumer within one claim cycle after its 120 s lease expires.</td></tr>
 <tr><td>MON-2</td><td>Monitoring</td><td>Input checks block predict</td><td>A stale or empty source table stops the run and raises an alert.</td></tr>
-<tr><td>MON-3</td><td>Monitoring</td><td>Accuracy on matured actuals: WAPE, bias, MASE, skill vs seasonal naive by h and origin, using the same labels as training (<code>labels_daily_v1</code> at the evaluate run's as_of)</td><td>Matches a hand-computed fixture to 1e-9. The Feast suite checks that the service returns the same labels as the training view.</td></tr>
+<tr><td>MON-3</td><td>Monitoring</td><td>Accuracy on matured actuals (TIME-5): WAPE, bias, MASE, skill vs seasonal naive by forecast lag h and origin, using the same labels as training (<code>labels_daily_v1</code> at the evaluate run's as_of)</td><td>Matches a hand-computed fixture to 1e-9. The Feast suite checks that the service returns the same labels as the training view.</td></tr>
 <tr><td>MON-4</td><td>Monitoring</td><td>Threshold rules post to a webhook</td><td>Each rule in <code>monitoring.yaml</code> fires once per breach, not once per check.</td></tr>
-<tr><td>MON-5</td><td>Monitoring</td><td>Accuracy by event window as well as by step</td><td>Event-day and ±k-day metrics stored separately and usable by the promotion gate.</td></tr>
+<tr><td>MON-5</td><td>Monitoring</td><td>Accuracy by event window as well as by step</td><td>Event-period and ±k-period metrics stored separately and usable by the promotion gate.</td></tr>
 <tr><td>HLT-1</td><td>Health</td><td>Health signals per component, as listed on the Health tab (tooling open)</td><td>Each listed signal is collected and alertable once a tool is chosen.</td></tr>
 <tr><td>LIN-1</td><td>Lineage</td><td>Every run emits <code>START</code> and <code>COMPLETE</code> or <code>FAIL</code> with its inputs and outputs</td><td>Marquez (or the file transport) shows a run per job, with Feast views, model version and output table linked.</td></tr>
 <tr><td>LIN-2</td><td>Lineage</td><td>One run id across systems</td><td>Per attempt: <code>core.runs.id</code> = OpenLineage <code>runId</code> = MLflow tag. Forecast rows carry <code>job_id</code> and <code>attempt</code> of the attempt that published, which identify that run.</td></tr>
@@ -254,9 +261,9 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>Lineage completeness</td><td>Every run traceable from forecast row back to source tables and model version</td><td>100% of runs have a terminal OpenLineage event. Emission adds under 1 s per job and never fails a job.</td></tr>
 <tr><td>Isolation</td><td>Experimentation and inference cannot write each other's outputs</td><td>Enforced by DB grants and registry adapter mode. Covered by tests.</td></tr>
 <tr><td>Reliability</td><td>No lost or half-published work</td><td>An API restart loses no jobs. Stale jobs requeue within about 2 min (120 s lease plus one claim cycle). A worker that lost its lease can't heartbeat, finish or publish (fencing). A failed batch is never visible.</td></tr>
-<tr><td>Performance</td><td>Control plane stays responsive. Jobs start promptly.</td><td>Control endpoints p95 under 200 ms. Job pickup within 10 s (5 s poll). Online forecast for up to 100 series with CPU models p95 under 500 ms. Proposed targets, to confirm with load.</td></tr>
+<tr><td>Performance</td><td>Control plane stays responsive. Jobs start promptly.</td><td>Control endpoints p95 under 200 ms. Job pickup within 10 s (5 s poll). Online forecast for up to 100 series with CPU models p95 under 500 ms. On a 10-minute grid, claim → publish of one predict completes well within one period. Proposed targets, to confirm with load.</td></tr>
 <tr><td>Schedule reliability</td><td>Scheduled work runs on time</td><td>Each deadline is met or alerted. Late runs are visible in the scheduler UI.</td></tr>
-<tr><td>Feature freshness</td><td>Online features are current enough to forecast from</td><td>Online store at most 26 h behind the offline store for daily sources (set per spec). Online/offline skew sample: zero mismatches.</td></tr>
+<tr><td>Feature freshness</td><td>Online features are current enough to forecast from</td><td>Online store at most one period plus <code>data_lag</code> behind the offline store (e.g. 26 h for daily sources, 12 minutes for a 10-minute grid; set per spec). Online/offline skew sample: zero mismatches.</td></tr>
 <tr><td>Scalability</td><td>Scale by adding processes, not redesigning</td><td>API stateless. Workers added per queue. <code>SKIP LOCKED</code> prevents double claims.</td></tr>
 <tr><td>Observability</td><td>Every log line and metric ties to a run</td><td>Structured JSON logs carry <code>run_id</code> and <code>job_id</code>. <code>/healthz</code> and <code>/readyz</code> exist.</td></tr>
 <tr><td>Security</td><td>Least privilege and no secrets in specs</td><td>Secrets from env only. API keys map to a principal and roles (viewer, modeler, approver, admin, service), and promotion requires approver ≠ author. Per-service DB roles (<code>exp_role</code>, <code>inf_role</code>, <code>serve_role</code>; publishing only through definer functions). Pinned images. No runtime <code>pip install</code>.</td></tr>
@@ -279,7 +286,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td><code>serve</code></td><td>FastAPI on port 8001: online forecasts and what-if requests, using the pinned champion and Feast's online store</td><td>Feast online store, MLflow (read-only), Postgres as <code>serve_role</code> (inserts <code>forecast.online_requests</code> only)</td><td>None (model cached in memory)</td></tr>
 <tr><td><code>monitor</code></td><td>One process, two loops: the checks loop (job health, input checks, freshness, deadlines, alert rules) and a claim loop on the <code>monitoring</code> queue for <code>evaluate</code> jobs. The claim loop uses the shared worker code (heartbeat, lease reaping).</td><td>Postgres, alert webhook</td><td>None</td></tr>
 <tr><td><code>prefect-server</code> (profile <code>scheduler</code>)</td><td>Prefect API and UI (port 4200), one replica, no Redis. Omit it if you schedule with cron.</td><td>Postgres (<code>prefect</code> DB)</td><td>In Postgres</td></tr>
-<tr><td><code>scheduler</code> (profile <code>scheduler</code>)</td><td>Small image (prefect + httpx). <code>serve()</code> fires chains on each spec's schedules. Replaceable by cron.</td><td><code>api</code>, <code>prefect-server</code></td><td>None</td></tr>
+<tr><td><code>scheduler</code> (profile <code>scheduler</code>)</td><td>Small image (prefect + httpx). <code>serve()</code> fires chains from each spec's run rules (a tick for <code>on: period</code>, the user's cron otherwise). Replaceable by cron.</td><td><code>api</code>, <code>prefect-server</code></td><td>None</td></tr>
 <tr><td><code>marquez</code>, <code>marquez-web</code> (optional)</td><td>Lineage API and UI that receive OpenLineage events</td><td>Postgres (<code>marquez</code> DB)</td><td>In Postgres</td></tr>
 </tbody></table>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>services:
@@ -398,15 +405,15 @@ volumes: { pgdata: {}, mlartifacts: {} }
 <tr><td><code>serve_role</code></td><td><code>serve</code></td><td>Read forecasts; insert <code>forecast.online_requests</code></td></tr>
 </tbody></table>
 <table class="stack"><thead><tr><th>Database.schema</th><th>Tables</th><th>Written by</th></tr></thead><tbody>
-<tr><td><code>forecast_app.core</code></td><td><code>specs</code>, <code>spec_versions</code> (immutable, hashed), <code>jobs</code>, <code>runs</code> (manifest JSON), <code>audit</code></td><td>api, workers</td></tr>
-<tr><td><code>forecast_app.forecast</code></td><td><code>forecasts</code> (spec, origin, job_id, attempt, model_version, series_id, ds, h, yhat, q10, q50, q90): <code>LIST (spec)</code> then <code>LIST (origin)</code>, one leaf per spec and origin, official runs only, owned by <code>forecast_publisher</code>. <code>online_requests</code>, written by <code>serve</code>. Schema <code>forecast_stage</code> holds per-attempt staging tables. <code>adhoc_forecasts</code> (same columns plus purpose), for explicit-version runs and reruns; <code>backtest_metrics</code> (actuals live only in Feast's <code>target_daily</code>)</td><td>worker-inf, worker-exp, loaders</td></tr>
+<tr><td><code>forecast_app.core</code></td><td><code>specs</code>, <code>spec_versions</code> (immutable, hashed), <code>calendars</code> (name, day, optional session open/close: the listed days of calendar grids), <code>jobs</code>, <code>runs</code> (manifest JSON), <code>audit</code></td><td>api, workers</td></tr>
+<tr><td><code>forecast_app.forecast</code></td><td><code>forecasts</code> (spec, origin, job_id, attempt, model_version, series_id, ds, h, yhat, q10, q50, q90): <code>LIST (spec)</code> then <code>RANGE (origin)</code> by day (sub-daily grids) or month (daily and coarser), official runs only, owned by <code>forecast_publisher</code>. <code>published</code>: the ledger, one row per (spec, origin). <code>spec_storage</code>: each spec's partition granularity. <code>online_requests</code>, written by <code>serve</code>. Schema <code>forecast_stage</code> holds per-attempt staging tables. <code>adhoc_forecasts</code> (same columns plus purpose), for explicit-version runs and reruns; <code>backtest_metrics</code> (actuals live only in Feast's <code>target_daily</code>)</td><td>worker-inf, worker-exp, loaders</td></tr>
 <tr><td><code>forecast_app.monitoring</code></td><td><code>data_checks</code>, <code>accuracy</code>, <code>alerts</code></td><td>monitor, worker-inf (pre-predict checks)</td></tr>
 <tr><td><code>mlflow</code></td><td>MLflow backend store</td><td>mlflow server</td></tr>
 <tr><td><code>feast</code></td><td>Feast SQL registry, <code>features.*</code> source tables (offline store), <code>online.*</code> tables (online store)</td><td><code>feast apply</code>, feature loaders, <code>materialize</code> jobs</td></tr>
 <tr><td><code>prefect</code> (with the scheduler profile)</td><td>Prefect's own state: deployments, schedules, flow runs, logs</td><td><code>prefect-server</code></td></tr>
 <tr><td><code>marquez</code> (optional)</td><td>Lineage graph: jobs, runs, datasets, versions</td><td>Marquez, from OpenLineage events</td></tr>
 </tbody></table>
-<p>Forecasts are published atomically. The worker writes into a staging table named for its own attempt (<code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>), whose partition value is <code>&lt;spec&gt;:&lt;origin&gt;</code>. Postgres won't attach two partitions with the same value, so the database itself guarantees one official forecast per spec and origin. It runs sanity checks (non-negative values, monotone quantiles, expected series count, a jump test against the previous origin), then calls <code>core.publish_forecast</code>, which attaches the partition and finishes the job in one fenced transaction. The job row is locked only if this worker still holds the lease. Replacing an official forecast (approver only) detaches the old leaf and attaches the new one in one transaction. <code>DETACH</code> briefly takes an <code>ACCESS EXCLUSIVE</code> lock on that spec's table, so schedule replacements outside the batch window. A failed batch never leaves a half-written origin, and a worker that lost its lease never publishes.</p>
+<p>Forecasts are published atomically. The worker writes into a staging table named for its own attempt (<code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>) and runs sanity checks (non-negative values, monotone quantiles, expected series count, a jump test against the previous origin). It then calls <code>core.publish_forecast</code>, which, in one fenced transaction, inserts the ledger row <code>forecast.published (spec, origin)</code>, copies the staged rows into <code>forecast.forecasts</code> and finishes the job. The ledger's primary key guarantees one official forecast per spec and origin, at a 10-minute cadence as much as a daily one. The job row is locked only if this worker still holds the lease. Replacing an official forecast (approver only) moves the old ledger row and rows to <code>forecast.superseded</code> and publishes the new ones in one transaction. A failed batch never leaves a half-written origin, and a worker that lost its lease never publishes.</p>
 </div></section>
 </div>
 <div role="tabpanel" id="p-models" aria-labelledby="t-models" data-tab="models" hidden>
@@ -414,7 +421,8 @@ volumes: { pgdata: {}, mlartifacts: {} }
 <h2>Any model that satisfies the protocol can be registered</h2>
 <p>Plugins receive three frames and never touch Feast, MLflow or Postgres. Capabilities are declared up front, so the API rejects an impossible spec before any compute runs. Plugins are discovered through the <code>forecast.models</code> entry-point group.</p>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable, ClassVar, Literal, Sequence, Mapping, Any
+from datetime import datetime
+from typing import Protocol, runtime_checkable, ClassVar, Literal, Sequence, Mapping, Any, Self
 import pyarrow as pa
 
 @dataclass(frozen=True)
@@ -426,23 +434,26 @@ class Capabilities:
     static_covariates: bool
     output: Literal["point", "quantile", "samples"]
     strategy: Literal["recursive", "direct", "multi_output"] = "multi_output"
-    max_lag: int | None = None    # recursive/lag models: history window must cover it
-    max_horizon: int | None = None
-    min_history: int = 1
+    max_lag: int | None = None    # in grid periods (after resolving duration lags)
+    max_horizon: int | None = None  # in grid periods, gap included
+    min_history: int = 1            # in grid periods
     hardware: Literal["cpu", "gpu", "either"] = "cpu"
     deterministic: bool = True
 
 @dataclass(frozen=True)
 class ForecastInputs:
     history: pa.Table             # series_id, ds, y, past covariates      (ds &lt;= origin)
-    future: pa.Table | None       # series_id, origin, ds, h, future covs  (ds &gt; origin)
-    static: pa.Table | None       # series_id, static covariates
-    origin: Any
-    freq: str
+    origin: datetime              # start of the last complete period (tz-aware)
+    targets: tuple[datetime, ...] # starts of the periods to forecast, from the spec's grid
+    steps_ahead: tuple[int, ...]  # h of each target: gap+1 .. gap+H periods after origin
+    future: pa.Table | None = None  # series_id, ds, h, future covs       (ds &gt; origin)
+    static: pa.Table | None = None  # series_id, static covariates
+    # ds, origin and targets are period starts (timestamptz). There is no freq: the grid
+    # decides which periods exist (10-minute bars, days, market days, sessions, plugins).
 
 @dataclass(frozen=True)
 class ForecastOutput:
-    table: pa.Table               # series_id, origin, ds, h, mean, q0.1, q0.5, q0.9, ...
+    table: pa.Table               # series_id, origin, ds, h, mean, q10, q50, q90, ...
     quantiles: Sequence[float]
 
 @dataclass(frozen=True)
@@ -460,9 +471,9 @@ class Forecaster(Protocol):
     capabilities: ClassVar[Capabilities]
     params_schema: ClassVar[type]        # Pydantic model for hyperparameters
 
-    def fit(self, inputs: ForecastInputs, *, horizon: int, seed: int | None = None) -&gt; "Forecaster": ...
-    def predict(self, inputs: ForecastInputs, *, horizon: int,
-                quantiles: Sequence[float] = (0.5,)) -&gt; ForecastOutput: ...
+    def fit(self, inputs: ForecastInputs, *, seed: int | None = None) -&gt; Self: ...
+    def predict(self, inputs: ForecastInputs, *,
+                quantiles: Sequence[float] = (0.5,)) -&gt; ForecastOutput: ...   # horizon = inputs.targets
     def save(self, directory: str) -&gt; ArtifactManifest: ...
     @classmethod
     def load(cls, directory: str, manifest: ArtifactManifest) -&gt; "Forecaster": ...</code></pre></div>
@@ -475,6 +486,7 @@ class Forecaster(Protocol):
 <li>Same seed, same output when <code>deterministic=True</code>.</li>
 <li>Recursive models: changing y after the origin doesn't change output; a past-only covariate isn't used at steps where it isn't known yet.</li>
 <li>Edge cases: history shorter than <code>min_history</code>, all-zero series, cold start, missing future covariates.</li>
+<li>Every check runs on two grids (a daily calendar grid and a 10-minute fixed grid), with and without a forecast gap. Output <code>h</code> must equal <code>steps_ahead</code>.</li>
 </ul></div>
 <div><h3>Reference plugins for v0</h3>
 <ul>
@@ -493,7 +505,6 @@ kind: ForecastSpec
 metadata: { name: entity_daily, owner: ds-team }
 data:
   series_keys: [entity_id]
-  freq: B                                      # trading days
   target: { feature_view: target_daily, column: y }
   features:
     feast_project: forecasting
@@ -502,26 +513,64 @@ data:
     static: [sector, size_bucket]
     events: { feature_view: event_calendar, use: model_input }   # or: adjustment (AR baseline + event effect)
   lags: { source: plugin }                     # store: read target_lags (parity-tested)
-  history_window: 400
-  calendar: { trading_days: features.trading_days, timezone: America/Toronto }   # origin rule
+  history_window: 400                          # periods; must cover the resolved max lag + window
+time:                                          # see "Time is part of the spec" below
+  timezone: America/Toronto
+  grid: { kind: calendar, calendar: tsx }      # one period per market day
+  data_lag: 6h                                 # a day's value is loaded by 06:00 next morning
+  runs:
+    - { name: daily,    on: period, steps: [materialize, predict], deadline: 45m }
+    - { name: evaluate, cron: "0 20 * * 1-5", steps: [evaluate] }
 model:
   plugin: mlforecast_lgbm
   plugin_version: "&gt;=0.1,&lt;1"
-  params: { lags: [1, 2, 5, 21], lag_transforms: { 1: [rolling_mean_5, rolling_mean_21] }, num_leaves: 127 }
+  params: { lags: [1, 2, { every: 7d }, 21], lag_transforms: { 1: [rolling_mean_5, rolling_mean_21] }, num_leaves: 127 }
   quantiles: [0.1, 0.5, 0.9]
   seed: 42
-horizon: { steps: 10 }
-backtest: { strategy: expanding, n_origins: 6, step: 5, metrics: [wape, mase, bias, skill_vs_snaive], breakdowns: [h, event_window] }
+horizon: { steps: 10, gap: 0 }                 # targets = periods gap+1 .. gap+steps after origin
+backtest: { strategy: expanding, n_origins: 6, step: 5, metrics: [wape, mase, bias, skill_vs_snaive], breakdowns: [h, event_window] }   # h = forecast lag
 promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
-schedules:
-  - { name: daily, cron: "15 6 * * 1-5", timezone: America/Toronto, steps: [materialize, predict] }
-  - { name: evaluate, cron: "0 20 * * 1-5", timezone: America/Toronto, steps: [evaluate] }
-deadlines: { predict: "07:00" }
 monitoring:
   actuals: { feature_service: labels_daily_v1 }   # same labels as training, read at evaluate's as_of
-  maturity_lag: 1        # days after ds until its actual is loaded; ds matures when ds + lag <= evaluate as_of's local date
+                         # a target period matures when its end + time.data_lag <= evaluate's as_of
   checks: [freshness, row_count, null_rate, schema]</code></pre></div>
-<p>Validation runs in four layers. Pydantic checks structure. The plugin's <code>params_schema</code> checks hyperparameters. Capability cross-checks catch impossible combinations, such as future covariates on a plugin that can't use them, or a horizon above <code>max_horizon</code>. Feast reference checks confirm the feature service exists and its columns match. <code>POST /v1/specs:validate</code> runs all four without registering anything.</p>
+<p>Validation runs in four layers. Pydantic checks structure, and builds the spec's time grid from <code>time.grid</code>: an unknown kind or an invalid grid config is refused, duration lags are resolved through the grid, and <code>history_window</code> must cover the resolved maximum lag plus the longest window. The plugin's <code>params_schema</code> checks hyperparameters. Capability cross-checks catch impossible combinations, such as future covariates on a plugin that can't use them, or a horizon above <code>max_horizon</code>. Feast reference checks confirm the feature service exists and its columns match. <code>POST /v1/specs:validate</code> runs all four without registering anything.</p>
+</div></section>
+<section class="band" id="s-time"><div class="wrap">
+<h2>Time is part of the spec: a grid of periods, a data lag and run rules</h2>
+<p>Every spec declares its own time model, so the same platform runs a 10-minute forecast and a daily one. A <b>period</b> is a half-open interval <code>[start, end)</code>, labelled by its start. Origins, forecast targets and history timestamps are period starts, stored as <code>timestamptz</code>. The spec's <b>grid</b> says which periods exist. Everything else is derived from it.</p>
+<table class="stack"><thead><tr><th>Grid</th><th>Config</th><th>Periods</th></tr></thead><tbody>
+<tr><td>Fixed, sub-daily</td><td><code>{kind: fixed, every: 10m}</code></td><td>Every 10 minutes, around the clock, aligned to a UTC anchor</td></tr>
+<tr><td>Fixed, whole days</td><td><code>{kind: fixed, every: 1d}</code></td><td>Every local calendar day, local midnight to local midnight (DST days are 23 or 25 hours)</td></tr>
+<tr><td>Calendar</td><td><code>{kind: calendar, calendar: tsx}</code></td><td>One period per listed day: market days, business days or any custom list from <code>core.calendars</code></td></tr>
+<tr><td>Calendar with sessions</td><td><code>{kind: calendar, calendar: tsx, every: 10m, session: {open: "09:30", close: "16:00"}}</code></td><td>10-minute bars inside each listed day's session only</td></tr>
+<tr><td>Plugin</td><td><code>{kind: my_grid, ...}</code></td><td>Any class registered under the <code>forecast.grids</code> entry-point group. It implements <code>periods(start, end)</code>; the platform derives the rest.</td></tr>
+</tbody></table>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>time:
+  timezone: America/Toronto
+  grid: { kind: calendar, calendar: tsx, every: 10m, session: { open: "09:30", close: "16:00" } }
+  data_lag: 2m          # a period's value is complete and loaded this long after the period ends
+  runs:
+    - { name: intraday, on: period, steps: [materialize, predict], deadline: 5m }
+    - { name: evaluate, cron: "0 20 * * 1-5", steps: [evaluate] }</code></pre></div>
+<h3>Rules derived from the grid</h3>
+<table class="stack"><thead><tr><th>Rule</th><th>Definition</th><th>Used by</th></tr></thead><tbody>
+<tr><td>Origin</td><td>The latest period with <code>end + data_lag ≤ scheduled_at</code>: the last complete period</td><td>Chains, idempotency keys, publishing, the <code>window_end</code> check</td></tr>
+<tr><td>Targets</td><td>Periods <code>gap+1 … gap+H</code> after the origin (<code>horizon: {steps: H, gap: g}</code>); <code>h</code> is the forecast lag</td><td>Plugins, publishing, accuracy by forecast lag</td></tr>
+<tr><td>Run rule</td><td><code>on: period</code>: one run per period, due at <code>end + data_lag</code>. <code>cron</code>: the user's own times.</td><td>The scheduler contract</td></tr>
+<tr><td>Deadline</td><td><code>origin.end + data_lag + deadline</code></td><td>Deferral, deadline alerts</td></tr>
+<tr><td>Maturity</td><td>A target period is scorable once <code>end + data_lag ≤ as_of</code></td><td>Evaluate</td></tr>
+<tr><td>Lags</td><td>An integer is that many grid periods back. <code>{every: 1d}</code> is the period starting exactly one day earlier, or null if there is none (a holiday, a night).</td><td>Plugins, feature windows, <code>history_window</code> validation</td></tr>
+<tr><td>Events</td><td>An event instant maps to the first period starting at or after it; distances are counted in periods</td><td><code>event_calendar</code></td></tr>
+<tr><td>Valid origins</td><td>Only period starts. <code>GET /v1/specs/{spec}/origins</code> lists them; other values get 422.</td><td>Backfills</td></tr>
+</tbody></table>
+<table class="stack"><thead><tr><th>Grid</th><th>data_lag</th><th>Run at</th><th>Origin</th><th>h = 1</th></tr></thead><tbody>
+<tr><td>Every 10m</td><td>2m</td><td>10:23</td><td>10:10 bar (ends 10:20, +2m = 10:22 ≤ 10:23)</td><td>10:20 bar</td></tr>
+<tr><td>Every 1d</td><td>6h</td><td>Tue 06:15</td><td>Mon (ends Tue 00:00, +6h = 06:00)</td><td>Tue</td></tr>
+<tr><td>Market days</td><td>6h</td><td>Tue 06:15 after a Fri and Mon holiday</td><td>Thu</td><td>Tue</td></tr>
+<tr><td>Market 10m bars</td><td>2m</td><td>Tue 09:31</td><td>Mon 15:50 bar (the session's last)</td><td>Tue 09:30 bar</td></tr>
+</tbody></table>
+<p><b>How <code>on: period</code> fires with any scheduler.</b> The scheduler only ticks (for example every minute) and sends <code>scheduled_at</code>. Chains are idempotent per spec and origin, so ticks that map to the same origin collapse into one chain, and the first tick after a period completes creates the next one. Nights, weekends, holidays and sessions need no scheduler logic: the origin simply doesn't change while nothing new has completed. <code>data_lag</code> and <code>deadline</code> are the only wall-clock settings; every other count is in grid periods.</p>
 </div></section>
 <section class="band" id="s-jobs"><div class="wrap">
 <h2>Postgres is the job queue</h2>
@@ -553,8 +602,9 @@ END $$;
 
 -- Job queue tables (database: forecast_app, schema: core), owned by queue_owner.
 -- scheduled_at = when the scheduler fired; it only determines origin.
--- origin       = last complete trading day before scheduled_at (history ends there; h=1 is the
---                next trading day). Keys and partitions use it.
+-- origin       = start of the last complete period of the spec&#x27;s grid at scheduled_at:
+--                the latest period with end + data_lag &lt;= scheduled_at (history ends there;
+--                targets are the periods after it). Keys, the ledger and partitions use it.
 -- as_of        = point-in-time of every Feast read, fixed when an ATTEMPT is claimed and recorded
 --                in core.runs. A retry after a late load therefore reads the new data. Reruns pin
 --                the as_of recorded by the attempt they reproduce (pin_as_of = true).
@@ -563,7 +613,7 @@ CREATE SCHEMA IF NOT EXISTS core AUTHORIZATION queue_owner;
 CREATE TABLE IF NOT EXISTS core.chains (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   spec_name       text NOT NULL,
-  origin          date NOT NULL,
+  origin          timestamptz NOT NULL,          -- a period start of the spec&#x27;s grid
   scheduled_at    timestamptz,                   -- NULL for backfills submitted by origin
   steps           text[] NOT NULL,
   job_ids         uuid[] NOT NULL DEFAULT &#x27;{}&#x27;,  -- in step order; a step may reuse an existing job
@@ -579,7 +629,7 @@ CREATE TABLE IF NOT EXISTS core.jobs (
   kind            text NOT NULL CHECK (kind IN (&#x27;backtest&#x27;,&#x27;train&#x27;,&#x27;predict&#x27;,&#x27;evaluate&#x27;,&#x27;materialize&#x27;)),
   spec_name       text,                          -- NULL only for cross-spec materialize jobs
   spec_version    int,
-  origin          date,                          -- keys and partitions use origin
+  origin          timestamptz,                   -- period start; keys and the ledger use it
   scheduled_at    timestamptz,
   as_of           timestamptz,                   -- set at each claim unless pinned
   pin_as_of       boolean NOT NULL DEFAULT false,-- reruns: replay the recorded as_of
@@ -796,56 +846,99 @@ GRANT EXECUTE ON FUNCTION core.claim_job(text, text, text, int, int), core.heart
 GRANT SELECT, UPDATE (heartbeat_at) ON core.jobs TO forecast_publisher;
 GRANT EXECUTE ON FUNCTION core.finish_job(uuid, text, text, text, int) TO forecast_publisher;</code></pre></div>
 <p>Every consumer updates <code>heartbeat_at</code> every 30 seconds. <b>Recovery doesn't depend on any single process.</b> Every consumer (<code>worker-exp</code>, <code>worker-inf</code>, <code>monitor</code>) first reaps expired leases across <em>all</em> queues (heartbeat older than 120 s), then claims from its own queue. A job whose worker died goes back to <code>PENDING</code>. After three attempts it is <code>FAILED</code>, and its dependents become <code>UPSTREAM_FAILED</code>. If <code>monitor</code> dies mid-<code>evaluate</code>, the next claim cycle of <code>worker-inf</code> or <code>worker-exp</code> requeues the job. Docker restarts <code>monitor</code>, and it picks the job up again.</p>
-<p><b>Publishing without DDL rights.</b> <code>forecast.forecasts</code> is owned by <code>forecast_publisher</code>, a role that can't log in. It is partitioned <code>LIST (spec)</code>, and each spec's table is partitioned <code>LIST (origin)</code>, so there is one leaf per spec and origin. Workers (<code>inf_role</code>) only get <code>EXECUTE</code> on three <code>SECURITY DEFINER</code> functions:</p>
+<p><b>Publishing without DDL rights, at any cadence.</b> <code>forecast.forecasts</code> is owned by <code>forecast_publisher</code>, a role that can't log in. It is partitioned <code>LIST (spec)</code>, and each spec's table <code>RANGE (origin)</code>: one partition per day for sub-daily grids, one per month for daily and coarser grids. A 10-minute spec therefore has about 365 partitions a year, not 52,000. Uniqueness doesn't come from partitions: the ledger <code>forecast.published (spec, origin)</code> has a primary key, so the database guarantees one official forecast per spec and origin. Workers (<code>inf_role</code>) only get <code>EXECUTE</code> on three <code>SECURITY DEFINER</code> functions:</p>
 <ul>
-<li><code>core.create_staging</code> creates this attempt's staging table, owned by the publisher, with a <code>CHECK</code> matching the leaf's partition constraint so <code>ATTACH</code> skips its validation scan. It grants <code>inf_role</code> <code>INSERT</code> on it.</li>
-<li><code>core.publish_forecast</code> checks that the spec is registered, runs the fence check, attaches the partition, revokes <code>inf_role</code>'s access, and finishes the job.</li>
-<li><code>core.discard_staging(job, worker, attempt)</code> drops a staging table. It is fenced: refused while that attempt is live and held by another worker, and refused for an attached partition.</li>
+<li><code>core.create_staging</code> creates this attempt's staging table in <code>forecast_stage</code>, owned by the publisher, and grants <code>inf_role</code> <code>INSERT</code> on it.</li>
+<li><code>core.publish_forecast</code> runs the fence check, inserts the ledger row (a conflict means another job already published this origin), copies the staged rows into <code>forecast.forecasts</code>, drops the staging table and finishes the job, in one transaction.</li>
+<li><code>core.discard_staging(job, worker, attempt)</code> drops an attempt's staging table. It is fenced: refused while that attempt is live and held by another worker. Published rows live in <code>forecast.forecasts</code>, never in <code>forecast_stage</code>, so a discard can't touch them.</li>
 </ul>
-<p>A worker can't <code>ATTACH</code>, <code>DETACH</code>, <code>DROP</code> or insert into published data. The spec-level table is created when the spec is registered (<code>core.register_spec_partition</code>, called by the API), not at first publish, so two first publishes can't race on <code>CREATE TABLE</code>.</p>
-<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Publishing official forecasts without giving workers DDL rights.
--- forecast.forecasts is owned by forecast_publisher (NOLOGIN):
---   forecast.forecasts            PARTITION BY LIST (spec)
---     forecast.forecasts_&lt;spec&gt;   PARTITION BY LIST (origin)   -- one leaf per (spec, origin)
--- The spec-level table is created when the spec is REGISTERED (api_role), not at first publish, so
--- two concurrent first publishes can&#x27;t race on CREATE TABLE. Postgres refuses a second leaf for the
--- same origin (&quot;would overlap&quot;), which guarantees one official forecast per spec and origin.
--- Staging tables are per ATTEMPT and carry a CHECK matching the leaf&#x27;s partition constraint, so
--- ATTACH skips the validation scan.
+<p>A worker can't create, alter or drop tables, and has no <code>INSERT</code>, <code>UPDATE</code> or <code>DELETE</code> on published data. The API creates each spec's table at registration (<code>core.register_spec_partition</code>, with the granularity chosen from the spec's grid) and the origin partitions ahead of time (<code>core.ensure_origin_partitions</code>, at registration, at chain creation and in a daily sweep), so publishers never race on DDL. Replacing an official forecast is a separate approver-only function that moves the old ledger row and rows to <code>forecast.superseded</code> and publishes the new ones in one transaction.</p>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Publishing official forecasts without giving workers DDL rights or table write rights.
+--   forecast.forecasts                  PARTITION BY LIST (spec)
+--     forecast.forecasts_&lt;spec&gt;         PARTITION BY RANGE (origin)
+--       forecast.forecasts_&lt;spec&gt;_&lt;YYYYMMDD | YYYYMM&gt;   per day (sub-daily grid) or month (daily+)
+--   forecast.published (spec, origin)   PRIMARY KEY: one official forecast per spec and origin.
+-- Partition count stays bounded at any cadence; uniqueness comes from the ledger, not partitions.
 CREATE SCHEMA IF NOT EXISTS forecast       AUTHORIZATION forecast_publisher;
 CREATE SCHEMA IF NOT EXISTS forecast_stage AUTHORIZATION forecast_publisher;
 
 CREATE TABLE IF NOT EXISTS forecast.forecasts (
-  spec          text NOT NULL,
-  origin        date NOT NULL,                 -- last observed trading day; h=1 is the next one
-  job_id        uuid NOT NULL,
-  attempt       int  NOT NULL,
-  model_version int  NOT NULL,
-  series_id     text NOT NULL,
-  ds            date NOT NULL,
-  h             int  NOT NULL,
+  spec          text        NOT NULL,
+  origin        timestamptz NOT NULL,   -- start of the last complete period
+  job_id        uuid        NOT NULL,
+  attempt       int         NOT NULL,
+  model_version int         NOT NULL,
+  series_id     text        NOT NULL,
+  ds            timestamptz NOT NULL,   -- start of the target period
+  h             int         NOT NULL,   -- forecast lag in periods (gap+1 .. gap+H)
   yhat real, q10 real, q50 real, q90 real
 ) PARTITION BY LIST (spec);
-ALTER TABLE forecast.forecasts OWNER TO forecast_publisher;
 
+CREATE TABLE IF NOT EXISTS forecast.published (
+  spec          text        NOT NULL,
+  origin        timestamptz NOT NULL,
+  job_id        uuid        NOT NULL,
+  attempt       int         NOT NULL,
+  model_version int         NOT NULL,
+  n_rows        int         NOT NULL,
+  published_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (spec, origin)
+);
+
+-- One row per registered spec: how its forecasts are range-partitioned.
+CREATE TABLE IF NOT EXISTS forecast.spec_storage (
+  spec        text PRIMARY KEY,
+  granularity text NOT NULL CHECK (granularity IN (&#x27;day&#x27;, &#x27;month&#x27;))
+);
+
+-- Online request log written by serve (serve_role has INSERT here and nothing on forecasts).
 CREATE TABLE IF NOT EXISTS forecast.online_requests (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), at timestamptz NOT NULL DEFAULT now(),
-  spec text NOT NULL, origin date NOT NULL, model_version int NOT NULL,
+  spec text NOT NULL, origin timestamptz NOT NULL, model_version int NOT NULL,
   series_ids text[] NOT NULL, overrides jsonb, response jsonb
 );
+ALTER TABLE forecast.forecasts       OWNER TO forecast_publisher;
+ALTER TABLE forecast.published       OWNER TO forecast_publisher;
+ALTER TABLE forecast.spec_storage    OWNER TO forecast_publisher;
 ALTER TABLE forecast.online_requests OWNER TO forecast_publisher;
 
 CREATE OR REPLACE FUNCTION core.stage_name(p_job uuid, p_attempt int) RETURNS text
 LANGUAGE sql IMMUTABLE AS $$ SELECT &#x27;stage_&#x27; || replace(p_job::text, &#x27;-&#x27;, &#x27;&#x27;) || &#x27;_a&#x27; || p_attempt $$;
 
--- Called by the API when a spec is registered.
-CREATE OR REPLACE FUNCTION core.register_spec_partition(p_spec text) RETURNS text
+-- Called by the API when a spec is registered. p_granularity: &#x27;day&#x27; for sub-daily grids,
+-- &#x27;month&#x27; for daily and coarser grids (the API decides it from the spec&#x27;s grid).
+CREATE OR REPLACE FUNCTION core.register_spec_partition(p_spec text, p_granularity text) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF p_spec !~ &#x27;^[a-z][a-z0-9_]{0,40}$&#x27; THEN RAISE EXCEPTION &#x27;invalid spec name %&#x27;, p_spec; END IF;
+  INSERT INTO forecast.spec_storage (spec, granularity) VALUES (p_spec, p_granularity)
+  ON CONFLICT (spec) DO NOTHING;
   EXECUTE format(&#x27;CREATE TABLE IF NOT EXISTS forecast.%I PARTITION OF forecast.forecasts
-                  FOR VALUES IN (%L) PARTITION BY LIST (origin)&#x27;, &#x27;forecasts_&#x27; || p_spec, p_spec);
+                  FOR VALUES IN (%L) PARTITION BY RANGE (origin)&#x27;, &#x27;forecasts_&#x27; || p_spec, p_spec);
   RETURN &#x27;forecasts_&#x27; || p_spec;
+END $$;
+
+-- Create the origin range partitions covering [p_from, p_to). Idempotent. Run by the API at
+-- registration, when a chain is created (for its origin) and in a daily sweep a few days ahead.
+CREATE OR REPLACE FUNCTION core.ensure_origin_partitions(p_spec text, p_from timestamptz,
+                                                         p_to timestamptz) RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET TimeZone = &#x27;UTC&#x27; AS $$
+DECLARE g text; step interval; b timestamptz; e timestamptz; n int := 0;
+BEGIN
+  SELECT granularity INTO g FROM forecast.spec_storage WHERE spec = p_spec;
+  IF NOT FOUND THEN RAISE EXCEPTION &#x27;spec % not registered&#x27;, p_spec; END IF;
+  step := CASE g WHEN &#x27;day&#x27; THEN interval &#x27;1 day&#x27; ELSE interval &#x27;1 month&#x27; END;
+  b := date_trunc(g, p_from);
+  WHILE b &lt; p_to LOOP
+    e := b + step;
+    EXECUTE format(&#x27;CREATE TABLE IF NOT EXISTS forecast.%I PARTITION OF forecast.%I
+                    FOR VALUES FROM (%L) TO (%L)&#x27;,
+                   &#x27;forecasts_&#x27; || p_spec || &#x27;_&#x27; || to_char(b, CASE g WHEN &#x27;day&#x27; THEN &#x27;YYYYMMDD&#x27; ELSE &#x27;YYYYMM&#x27; END),
+                   &#x27;forecasts_&#x27; || p_spec, b, e);
+    n := n + 1;
+    b := e;
+  END LOOP;
+  RETURN n;
 END $$;
 
 -- This attempt&#x27;s staging table (fenced). Returns its qualified name, or NULL = lease lost.
@@ -869,34 +962,36 @@ END $$;
 -- (the last two finish the job FAILED).
 CREATE OR REPLACE FUNCTION core.publish_forecast(p_job uuid, p_worker text, p_attempt int) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE j record; t text := core.stage_name(p_job, p_attempt); parent text;
+DECLARE j record; t text := core.stage_name(p_job, p_attempt); n int;
 BEGIN
-  SELECT spec_name, origin INTO j FROM core.jobs
+  SELECT spec_name, origin, model_version INTO j FROM core.jobs
    WHERE id = p_job AND state = &#x27;RUNNING&#x27; AND worker_id = p_worker AND attempts = p_attempt
-   FOR UPDATE;                                   -- the reaper SKIPs locked rows
+   FOR UPDATE;                                     -- the reaper SKIPs locked rows
   IF NOT FOUND THEN RETURN &#x27;lease_lost&#x27;; END IF;
-  parent := &#x27;forecasts_&#x27; || j.spec_name;
-  IF to_regclass(format(&#x27;forecast.%I&#x27;, parent)) IS NULL THEN
+  IF NOT EXISTS (SELECT 1 FROM forecast.spec_storage WHERE spec = j.spec_name) THEN
     PERFORM core.finish_job(p_job, &#x27;FAILED&#x27;, &#x27;spec not registered&#x27;, p_worker, p_attempt);
     RETURN &#x27;spec_not_registered&#x27;;
   END IF;
-  BEGIN
-    EXECUTE format(&#x27;ALTER TABLE forecast.%I ATTACH PARTITION forecast_stage.%I FOR VALUES IN (%L)&#x27;,
-                   parent, t, j.origin);
-  EXCEPTION WHEN invalid_object_definition THEN   -- &quot;would overlap partition&quot;
+  EXECUTE format(&#x27;SELECT count(*) FROM forecast_stage.%I&#x27;, t) INTO n;
+  -- The ledger row decides who publishes. A concurrent publisher of the same origin waits on the
+  -- primary key, then sees the conflict.
+  INSERT INTO forecast.published (spec, origin, job_id, attempt, model_version, n_rows)
+  VALUES (j.spec_name, j.origin, p_job, p_attempt, j.model_version, n)
+  ON CONFLICT (spec, origin) DO NOTHING;
+  IF NOT FOUND THEN
     PERFORM core.finish_job(p_job, &#x27;FAILED&#x27;, &#x27;already published for this spec and origin&#x27;,
                             p_worker, p_attempt);
     RETURN &#x27;already_published&#x27;;
-  END;
-  EXECUTE format(&#x27;REVOKE ALL ON forecast_stage.%I FROM inf_role&#x27;, t);   -- immutable once published
-  EXECUTE format(&#x27;ALTER TABLE forecast_stage.%I SET SCHEMA forecast&#x27;, t);
+  END IF;
+  EXECUTE format(&#x27;INSERT INTO forecast.forecasts SELECT * FROM forecast_stage.%I&#x27;, t);
+  EXECUTE format(&#x27;DROP TABLE forecast_stage.%I&#x27;, t);   -- spent: the rows now live in forecasts
   PERFORM core.finish_job(p_job, &#x27;SUCCEEDED&#x27;, NULL, p_worker, p_attempt);
   RETURN &#x27;published&#x27;;
 END $$;
 
 -- Drop an attempt&#x27;s staging table. Fenced: refused while that attempt is live and held by another
--- worker, and refused for an attached partition. The holder may drop its own; anyone may drop a
--- dead attempt&#x27;s table.
+-- worker. The holder may drop its own; anyone may drop a dead attempt&#x27;s table. Published rows are
+-- never in forecast_stage, so this can&#x27;t remove published data.
 CREATE OR REPLACE FUNCTION core.discard_staging(p_job uuid, p_worker text, p_attempt int) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE t text := core.stage_name(p_job, p_attempt);
@@ -905,34 +1000,33 @@ BEGIN
                 AND attempts = p_attempt AND worker_id IS DISTINCT FROM p_worker) THEN
     RETURN false;
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relname = t) THEN
-    RETURN false;
-  END IF;
   EXECUTE format(&#x27;DROP TABLE IF EXISTS forecast_stage.%I&#x27;, t);
   RETURN true;
 END $$;
 
-ALTER FUNCTION core.register_spec_partition(text)       OWNER TO forecast_publisher;
-ALTER FUNCTION core.create_staging(uuid, text, int)     OWNER TO forecast_publisher;
-ALTER FUNCTION core.publish_forecast(uuid, text, int)   OWNER TO forecast_publisher;
-ALTER FUNCTION core.discard_staging(uuid, text, int)    OWNER TO forecast_publisher;
-REVOKE ALL ON FUNCTION core.register_spec_partition(text), core.create_staging(uuid, text, int),
+ALTER FUNCTION core.register_spec_partition(text, text)                          OWNER TO forecast_publisher;
+ALTER FUNCTION core.ensure_origin_partitions(text, timestamptz, timestamptz)     OWNER TO forecast_publisher;
+ALTER FUNCTION core.create_staging(uuid, text, int)                              OWNER TO forecast_publisher;
+ALTER FUNCTION core.publish_forecast(uuid, text, int)                            OWNER TO forecast_publisher;
+ALTER FUNCTION core.discard_staging(uuid, text, int)                             OWNER TO forecast_publisher;
+REVOKE ALL ON FUNCTION core.register_spec_partition(text, text),
+  core.ensure_origin_partitions(text, timestamptz, timestamptz), core.create_staging(uuid, text, int),
   core.publish_forecast(uuid, text, int), core.discard_staging(uuid, text, int) FROM PUBLIC;
-
-GRANT EXECUTE ON FUNCTION core.register_spec_partition(text) TO api_role;
+GRANT EXECUTE ON FUNCTION core.register_spec_partition(text, text),
+  core.ensure_origin_partitions(text, timestamptz, timestamptz) TO api_role;
 GRANT USAGE ON SCHEMA forecast, forecast_stage TO inf_role, serve_role, monitor_role, api_role;
 GRANT EXECUTE ON FUNCTION core.create_staging(uuid, text, int), core.publish_forecast(uuid, text, int),
   core.discard_staging(uuid, text, int) TO inf_role;
-GRANT SELECT ON forecast.forecasts TO serve_role, monitor_role, api_role;
+GRANT SELECT ON forecast.forecasts, forecast.published TO serve_role, monitor_role, api_role;
 GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
-<p><b>Fencing.</b> A claim returns a lease token: <code>(worker_id, attempts)</code>. Heartbeat, finish and publish succeed only while the token still matches. If a live worker stalls past its lease (a long CPU-bound fit, a database blip) and another worker re-claims the job, the attempt number changes. The first worker's next heartbeat updates 0 rows, so it raises <code>LeaseLost</code>, stops, and discards its own attempt's staging table. Staging is per attempt, so it can't touch the new holder's data. Its finish matches nothing. <code>core.publish_forecast</code> locks the job row under the token, attaches the staged partition and finishes the job in one transaction. The reaper skips locked rows, so it can't requeue a job while its publish is in progress.</p>
+<p><b>Fencing.</b> A claim returns a lease token: <code>(worker_id, attempts)</code>. Heartbeat, finish and publish succeed only while the token still matches. If a live worker stalls past its lease (a long CPU-bound fit, a database blip) and another worker re-claims the job, the attempt number changes. The first worker's next heartbeat updates 0 rows, so it raises <code>LeaseLost</code>, stops, and discards its own attempt's staging table. Staging is per attempt, so it can't touch the new holder's data. Its finish matches nothing. <code>core.publish_forecast</code> locks the job row under the token, writes the ledger row and the staged rows, and finishes the job in one transaction. The reaper skips locked rows, so it can't requeue a job while its publish is in progress.</p>
 <p><b>Worker protocol around publishing:</b></p>
 <ol>
 <li>Claim, and start the heartbeat thread (<code>LeaseKeeper</code>, on its own connection).</li>
 <li>Write to <code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>.</li>
 <li><b>Stop the heartbeat thread</b>, then open the fenced publish transaction. A heartbeat running after the commit would see <code>SUCCEEDED</code>, report a lost lease and trigger a discard. Once the publish transaction is open, the row lock protects the lease instead.</li>
-<li>If the attach fails with "would overlap partition", another job already published this spec and origin. The transaction rolls back, the job is finished <code>FAILED</code> with "already published" (so its chain's later steps don't run on someone else's forecast), and its unattached staging table is discarded.</li>
-<li>Never discard after publishing has started. <code>discard_staging</code> also refuses any table listed in <code>pg_inherits</code>: Postgres would otherwise let <code>DROP TABLE</code> delete an attached partition, which means published forecasts.</li>
+<li>If <code>publish_forecast</code> returns <code>already_published</code>, another job already published this spec and origin: the ledger insert hit the primary key. The job is finished <code>FAILED</code> with "already published" (so its chain's later steps don't run on someone else's forecast), and its staging table is discarded.</li>
+<li>Never discard after publishing has started. A successful publish drops the staging table itself, and published rows never live in <code>forecast_stage</code>, so no discard can remove published forecasts.</li>
 </ol>
 <p> The scheduler (see the Scheduling tab) only calls <code>POST /v1/chains</code>. It never touches the queue directly. All of this sits behind an <code>Executor</code> port, so Databricks Jobs, Kubernetes Jobs or Ray can replace the polling worker later.</p>
 <p class="note">Tested against PostgreSQL 16 with real roles, in 35 tests:</p>
@@ -949,10 +1043,13 @@ GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
 <li>a live heartbeat isn't reaped;</li>
 <li>reclaiming gives a new token;</li>
 <li>a lease lost before a reclaim can't finish;</li>
-<li>publishing runs through the definer function, after which <code>inf_role</code> can't drop, detach or insert;</li>
+<li>publishing runs through the definer function, and <code>inf_role</code> can't insert, update, delete or drop published data;</li>
 <li><code>exp_role</code> can't publish;</li>
 <li>a reaped worker can't stage, publish or finish;</li>
-<li>discard refuses an attached partition;</li>
+<li>discard never touches published rows, and a publish leaves no staging table behind;</li>
+<li>a 10-minute spec over a year creates about 365 origin partitions, not 52,000, and two publishers of the same origin end with one ledger row;</li>
+<li>ten ticks inside one 10-minute period create one chain, and the first tick after the period completes creates the next;</li>
+<li>an origin that isn't a period start of the grid is refused with 422;</li>
 <li>the heartbeat is stopped before publishing;</li>
 <li>a heartbeat that detects a lost lease makes publish refuse;</li>
 <li>a second official publish for the same spec and origin is refused;</li>
@@ -967,7 +1064,7 @@ GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
 <li>a rerun replays the recorded as_of;</li>
 <li>a backfill can pin as_of.</li>
 <li>publishing to an unregistered spec fails cleanly;</li>
-<li>origin is the last complete trading day (Tuesday 06:15 gives Monday; 20:00 Toronto, which is the next day in UTC, still gives Monday; after a long weekend, the Thursday before), and h = 1 is the next trading day.</li>
+<li>origin is the last complete period: on a daily market grid with a 6 h lag, Tuesday 06:15 gives Monday, 20:00 Toronto (the next day in UTC) still gives Monday, and after a long weekend the Thursday before; on a 10-minute grid with a 2-minute lag, 10:23 gives the 10:10 bar; h = 1 is the next period of the grid.</li>
 </ul>
 </div></section>
 </div>
@@ -1163,7 +1260,7 @@ job.payload |= choice.as_payload()                    # pinned; the worker never
 <h3>Reproducibility comes from the knowledge-time rule</h3>
 <p>Feast has no cut-off on <code>created_timestamp</code>. <code>get_historical_features</code> filters only on <code>event_timestamp</code>, and <code>created_timestamp</code> only breaks ties, with the latest winning. So reruns rely on one loading rule, applied to every source:</p>
 <ul>
-<li><b><code>event_timestamp</code> = knowledge time</b>: when the value was loaded, built or announced. The date a value is about is a key column (<code>target_date</code>, <code>window_end</code>), never the timestamp. <code>target_recent</code> is a daily rebuild stamped with its build time, and <code>event_calendar</code> uses the announcement time.</li>
+<li><b><code>event_timestamp</code> = knowledge time</b>: when the value was loaded, built or announced. The period a value is about is a key column (<code>target_ts</code>, <code>window_end</code>), never the timestamp. <code>target_recent</code> is rebuilt every period and stamped with its build time, and <code>event_calendar</code> uses the announcement time.</li>
 <li><b>A correction is a new row with a later <code>event_timestamp</code></b> (when the correction became known), never an update in place.</li>
 <li>Each attempt's as_of is fixed at claim time and recorded in <code>core.runs</code>. <code>:rerun</code> pins the as_of recorded by the attempt that succeeded, so every point-in-time read returns what was known then, and later corrections stay invisible. Reruns never depend on the schedule. Tested in the queue suite (the recorded as_of is replayed) and the Feast suite (a corrected label is invisible at the original as_of).</li>
 </ul>
@@ -1230,10 +1327,10 @@ entity_key_serialization_version: 3</code></pre></div>
 <table class="stack"><thead><tr><th>Feature</th><th>Offline (batch)</th><th>Online (serve)</th></tr></thead><tbody>
 <tr><td>Target history for lags</td><td>Raw history window, as of the origin</td><td>Array feature view <code>target_recent</code>: the last L values per series, rebuilt daily and materialized</td></tr>
 <tr><td>Target lags, rolling stats</td><td colspan="2">Computed inside the model plugin from the history window, the same code in both paths</td></tr>
-<tr><td>Known-future plans (scheduled values)</td><td>Keyed by <code>(series, target_date)</code>, as known at the origin</td><td>The current plan for the next H dates. A what-if request can override it.</td></tr>
+<tr><td>Known-future plans (scheduled values)</td><td>Keyed by <code>(series, target_ts)</code>, as known at the origin</td><td>The current plan for the next H target periods. A what-if request can override it.</td></tr>
 <tr><td>Past-observed covariates</td><td>Joined as of the origin</td><td>Latest value</td></tr>
 <tr><td>Static attributes</td><td>Long TTL, joined as of the origin</td><td>Latest value</td></tr>
-<tr><td>Known-future events</td><td><code>event_calendar</code> keyed by <code>(entity, target_date)</code>, as announced by the origin</td><td>Materialized as soon as an event is announced, for every upcoming target date</td></tr>
+<tr><td>Known-future events</td><td><code>event_calendar</code> keyed by <code>(entity, target_ts)</code>, as announced by the origin</td><td>Materialized as soon as an event is announced, for every upcoming target period</td></tr>
 <tr><td>Calendar</td><td colspan="2">Shared library, no store</td></tr>
 <tr><td>Aggregates (e.g. sector mean)</td><td colspan="2">Precomputed by SQL into source tables, then served like any other view</td></tr>
 </tbody></table>
@@ -1253,12 +1350,13 @@ svc = fs.get_feature_service(spec.data.features.feature_service)
 def online_frames(spec, series_ids, overrides=None):
     rows = [{"entity_id": e} for e in series_ids]
     feats = fs.get_online_features(features=svc, entity_rows=rows).to_df()
-    future = future_plan_rows(spec, series_ids)              # (series, target_date) for the H dates after origin
+    origin = last_complete(spec.grid, now(), spec.time.data_lag)  # same rule as batch (TIME-2)
+    targets = target_periods(spec.grid, origin, spec.horizon.steps, spec.horizon.gap)
+    future = future_plan_rows(spec, series_ids, targets)     # (series, target_ts) per target period
     plan = fs.get_online_features(features=svc_future(spec), entity_rows=future).to_df()
     if overrides:                                            # what-if: request-supplied promo / price
         plan = apply_overrides(plan, overrides)
-    origin = origin_for(now(), spec.timezone, calendar)          # last complete trading day
-    if (feats.window_end != origin.isoformat()).any():
+    if (feats.window_end != origin.start.isoformat()).any():
         raise StaleHistory(origin)                               # see Inference flow tab
     return to_forecast_inputs(history=unpack_recent(feats, end=origin), future=plan, static=feats, origin=origin)</code></pre></div>
 <p>A backtest is still two Feast point-in-time calls (history and static, then known-future rows), not one per origin. <code>build_frames(spec, origins)</code> stacks every origin into the entity DataFrames and returns the <code>history</code>, <code>future</code> and <code>static</code> frames that the protocol expects.</p>
@@ -1276,7 +1374,7 @@ def online_frames(spec, series_ids, overrides=None):
 <div><h3>Repo layout</h3>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>feature_repo/
   feature_store.yaml            registry, offline and online store (env: PG_HOST, FEAST_PW)
-  entities.py                   entity (entity_id), target_date ('YYYY-MM-DD')
+  entities.py                   entity (entity_id), target_ts (ISO-8601 UTC start of the target period)
   sources.py                    one PostgreSQLSource per table in schema features
   views.py                      target_daily, target_recent, target_lags, entity_static, event_calendar
   on_demand.py                  target_rolling: rolling means computed at read time, never stored
@@ -1286,11 +1384,11 @@ def online_frames(spec, series_ids, overrides=None):
 tests/test_feature_repo.py      end-to-end test against Postgres</code></pre></div>
 <h3>Views and the frame each feeds</h3>
 <table class="stack"><thead><tr><th>View</th><th>Key</th><th>Frame</th><th>Online</th><th>TTL</th></tr></thead><tbody>
-<tr><td><code>target_daily</code></td><td>entity, target_date</td><td>label</td><td>No</td><td>400 days</td></tr>
+<tr><td><code>target_daily</code></td><td>entity, target_ts</td><td>label</td><td>No</td><td>400 days</td></tr>
 <tr><td><code>target_recent</code></td><td>entity</td><td>history</td><td>Yes</td><td>7 days</td></tr>
 <tr><td><code>target_lags</code> (optional)</td><td>entity</td><td>history</td><td>Yes</td><td>7 days</td></tr>
 <tr><td><code>entity_static</code></td><td>entity</td><td>static</td><td>Yes</td><td>400 days</td></tr>
-<tr><td><code>event_calendar</code></td><td>entity, target_date</td><td>future</td><td>Yes</td><td>400 days</td></tr>
+<tr><td><code>event_calendar</code></td><td>entity, target_ts</td><td>future</td><td>Yes</td><td>400 days</td></tr>
 <tr><td><code>target_rolling</code> (on demand)</td><td>entity</td><td>history</td><td>Computed per read</td><td>from <code>target_recent</code></td></tr>
 </tbody></table>
 <p>Each view's <code>frame</code> tag tells <code>build_frames</code> which <code>ForecastInputs</code> frame it feeds. A spec names a feature service, never individual views.</p>
@@ -1300,14 +1398,14 @@ tests/test_feature_repo.py      end-to-end test against Postgres</code></pre></d
 <li><code>feast apply</code> succeeds.</li>
 <li>History and static features come back as of the origin.</li>
 <li>An event announced after the origin is invisible to that origin and visible to a later one.</li>
-<li>An after-close event maps to the next session.</li>
-<li><code>materialize</code> fills the online store, and online reads by <code>(entity, target_date)</code> return the event rows.</li>
+<li>An event at 16:05 maps to the first period starting at or after it: the next day on a daily market grid, the next session's first bar on a session grid.</li>
+<li><code>materialize</code> fills the online store, and online reads by <code>(entity, target_ts)</code> return the event rows.</li>
 <li>Dates outside any event window return null, which the plugin fills with defaults.</li>
 <li>A moved event leaves no ghost on its old date, and the old knowledge stays visible to earlier origins.</li>
 <li>A cancelled event disappears from later origins.</li>
 <li>A revision loaded late is still expanded, and overlapping events are both kept.</li>
 <li>The online store reflects the latest revisions.</li>
-<li>After a long weekend, the 7-day TTL still returns history, with <code>window_end</code> equal to that run's origin.</li>
+<li>After a long weekend, the TTL still returns history, with <code>window_end</code> equal to that run's origin. The same suite runs on a 10-minute grid.</li>
 <li>At 06:15 Tuesday the window ends Monday, while a read before the morning build sees Friday, which is stale.</li>
 <li>A corrected label is invisible to a rerun at the original <code>as_of</code>.</li>
 <li>Recomputed event rows win the tie on <code>created_ts</code>.</li>
@@ -1321,7 +1419,7 @@ Tag `frame` tells build_frames which ForecastInputs frame a view feeds:
   label   -&gt; training targets / actuals (never sent to predict)
   history -&gt; history frame (values observed up to the origin)
   static  -&gt; static frame (one row per series)
-  future  -&gt; future frame (one row per series per target date, known as of the origin)
+  future  -&gt; future frame (one row per series per target period, known as of the origin)
 Derivation happens upstream (SQL in the transformation layer); Feast only serves the results.
 &quot;&quot;&quot;
 from datetime import timedelta
@@ -1329,7 +1427,7 @@ from datetime import timedelta
 from feast import FeatureView, Field
 from feast.types import Array, Float32, Int32, String
 
-from entities import entity, target_date
+from entities import entity, target_ts
 from sources import (
     entity_static_src,
     event_calendar_src,
@@ -1345,7 +1443,7 @@ HISTORY_LEN = 400  # L: must cover max_lag + longest rolling window of any regis
 # label read at as_of returns what was known then.
 target_daily = FeatureView(
     name=&quot;target_daily&quot;,
-    entities=[entity, target_date],
+    entities=[entity, target_ts],
     ttl=timedelta(days=400),
     schema=[Field(name=&quot;y&quot;, dtype=Float32)],
     source=target_daily_src,
@@ -1357,14 +1455,14 @@ target_daily = FeatureView(
 target_recent = FeatureView(
     name=&quot;target_recent&quot;,
     entities=[entity],
-    # TTL only bounds how far back Feast looks; it is NOT the staleness guard. 7 days covers long
-    # weekends and holidays (a Tuesday origin after a Fri-Mon holiday sees a ~4-day-old row).
-    # Staleness is checked on window_end by the input checks (window_end must equal the expected
-    # last trading day for the origin).
+    # TTL only bounds how far back Feast looks; it is NOT the staleness guard. Set it from the grid:
+    # the longest gap between consecutive periods plus margin (7 days for a daily market grid covers
+    # long weekends; a 10-minute session grid needs the overnight-plus-weekend gap too).
+    # Staleness is checked on window_end: it must equal the origin period's start.
     ttl=timedelta(days=7),
     schema=[
         Field(name=&quot;y_window&quot;, dtype=Array(Float32)),   # oldest -&gt; newest, length HISTORY_LEN
-        Field(name=&quot;window_end&quot;, dtype=String),         # &#x27;YYYY-MM-DD&#x27; of the newest value
+        Field(name=&quot;window_end&quot;, dtype=String),         # ISO start of the newest value&#x27;s period
     ],
     source=target_recent_src,
     online=True,
@@ -1404,13 +1502,14 @@ entity_static = FeatureView(
     tags={&quot;frame&quot;: &quot;static&quot;},
 )
 
-# Known-future events. Keyed by (entity, target_date); event_timestamp = announcement time, so a
-# point-in-time read at origin t0 returns only events announced by t0. Sparse: rows exist only for
-# dates near an event; a missing row means &quot;no known event&quot; and the plugin fills defaults.
+# Known-future events. Keyed by (entity, target_ts); event_timestamp = announcement time, so a
+# point-in-time read at origin t0 returns only events announced by t0. Built for one grid (here the
+# daily market grid); a spec on another grid uses a view built for its grid. Sparse: rows exist only
+# for periods near an event; a missing row means &quot;no known event&quot; and the plugin fills defaults.
 event_calendar = FeatureView(
     name=&quot;event_calendar&quot;,
-    entities=[entity, target_date],
-    ttl=timedelta(days=400),  # an announcement stays valid until its target date has passed
+    entities=[entity, target_ts],
+    ttl=timedelta(days=400),  # an announcement stays valid until its target period has passed
     schema=[
         Field(name=&quot;event_today&quot;, dtype=Int32),
         Field(name=&quot;days_to_event&quot;, dtype=Int32),
@@ -1454,7 +1553,7 @@ target_lags_src = _src(&quot;target_lags&quot;, &quot;Precomputed lags and rolli
 entity_static_src = _src(&quot;entity_static&quot;, &quot;Slowly changing attributes per series.&quot;)
 event_calendar_src = _src(
     &quot;event_calendar&quot;,
-    &quot;Known-future events per (series, target_date); event_timestamp = announcement time.&quot;,
+    &quot;Known-future events per (series, target_ts); event_timestamp = announcement time.&quot;,
 )</code></pre></div>
 <h3><code>services.py</code></h3>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Feature services: the versioned bundles a ForecastSpec references by name.
@@ -1492,29 +1591,31 @@ labels_daily_v1 = FeatureService(
     tags={&quot;purpose&quot;: &quot;labels&quot;},
 )</code></pre></div></div>
 <div><h3>Deriving <code>event_calendar</code> rows (SQL, upstream)</h3>
-<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Expand event revisions into event_calendar rows (one row per entity, target date and knowledge
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>-- Expand event revisions into event_calendar rows (one row per entity, target period and knowledge
 -- time). Run in ONE transaction after each events load, then materialize event_calendar with
 -- start = min(announced_at) of the batch, so late-loaded revisions reach the online store too.
 --
 -- Correctness rules:
 --  * New revisions are found by ANTI-JOIN against event_revisions_applied, not by a timestamp
 --    watermark: a revision loaded late (announced before rows already written) is never skipped.
---  * A move or cancellation recomputes every date in the OLD window as well as the new one, from
+--  * A move or cancellation recomputes every period in the OLD window as well as the new one, from
 --    all events active at that knowledge time. Old dates get explicit &quot;no event&quot; rows (event_today=0,
 --    capped distances) instead of keeping a ghost event_today=1; overlapping events stay correct.
 --  * Every knowledge time of a touched entity at or after the earliest new revision is recomputed,
 --    so a late revision is also reflected in rows written for later revisions.
---  * Distances are in trading days; an after-close event maps to the next trading day.
+--  * Distances are in periods of the view&#x27;s grid (features.grid_periods, generated from the grid).
+--    An event instant maps to the first period starting at or after it, so an event after the
+--    close lands on the next session with no special rule.
 WITH newrev AS (
   SELECT e.* FROM features.events e
    WHERE NOT EXISTS (SELECT 1 FROM features.event_revisions_applied a
                       WHERE a.event_id = e.event_id AND a.announced_at = e.announced_at)
 ), tmin AS (
   SELECT entity_id, min(announced_at) AS t FROM newrev GROUP BY entity_id
-), rev AS (            -- all revisions of touched entities, mapped to a trading-day sequence
-  SELECT e.*, (SELECT td.seq FROM features.trading_days td
-                WHERE td.d &gt;= e.event_date + CASE WHEN e.after_close THEN 1 ELSE 0 END
-                ORDER BY td.d LIMIT 1) AS seq
+), rev AS (            -- all revisions of touched entities, mapped to the grid&#x27;s period sequence
+  SELECT e.*, (SELECT gp.seq FROM features.grid_periods gp
+                WHERE gp.grid = :grid AND gp.start &gt;= e.event_at
+                ORDER BY gp.start LIMIT 1) AS seq
     FROM features.events e WHERE e.entity_id IN (SELECT entity_id FROM tmin)
 ), changes AS (        -- revisions at or after the entity&#x27;s earliest new revision, with the previous one
   SELECT r.entity_id, r.announced_at AS t, r.seq, r.cancelled,
@@ -1523,7 +1624,7 @@ WITH newrev AS (
     LEFT JOIN LATERAL (SELECT p.seq, p.cancelled FROM rev p
                         WHERE p.event_id = r.event_id AND p.announced_at &lt; r.announced_at
                         ORDER BY p.announced_at DESC LIMIT 1) p ON true
-), affected AS (       -- (entity, knowledge time, date) whose value can change at that time
+), affected AS (       -- (entity, knowledge time, period) whose value can change at that time
   SELECT DISTINCT c.entity_id, c.t, w.seq FROM changes c
    CROSS JOIN LATERAL (
      SELECT generate_series(c.seq - 10, c.seq + 10) AS seq WHERE NOT c.cancelled
@@ -1537,18 +1638,19 @@ WITH newrev AS (
                    WHERE r.entity_id = k.entity_id AND r.announced_at &lt;= k.t
                    ORDER BY r.event_id, r.announced_at DESC) x ON NOT x.cancelled
 ), rows AS (
-  SELECT af.entity_id, td.d, af.t,
+  SELECT af.entity_id, gp.start, af.t,
          coalesce(bool_or(ac.ev_seq = af.seq), false)::int AS event_today,
          LEAST(coalesce(min(ac.ev_seq - af.seq) FILTER (WHERE ac.ev_seq &gt;= af.seq), 10), 10) AS days_to,
          LEAST(coalesce(min(af.seq - ac.ev_seq) FILTER (WHERE ac.ev_seq &lt;= af.seq), 10), 10) AS days_since
     FROM affected af
-    JOIN features.trading_days td ON td.seq = af.seq
+    JOIN features.grid_periods gp ON gp.grid = :grid AND gp.seq = af.seq
     LEFT JOIN active ac ON ac.entity_id = af.entity_id AND ac.t = af.t
-   GROUP BY af.entity_id, td.d, af.t
+   GROUP BY af.entity_id, gp.start, af.t
 ), ins AS (
   INSERT INTO features.event_calendar
-    (entity_id, target_date, event_timestamp, event_today, days_to_event, days_since_event)
-  SELECT entity_id, to_char(d, &#x27;YYYY-MM-DD&#x27;), t, event_today, days_to, days_since FROM rows
+    (entity_id, target_ts, event_timestamp, event_today, days_to_event, days_since_event)
+  SELECT entity_id, to_char(start AT TIME ZONE &#x27;UTC&#x27;, &#x27;YYYY-MM-DD&quot;T&quot;HH24:MI:SS&quot;Z&quot;&#x27;), t,
+         event_today, days_to, days_since FROM rows
   RETURNING 1
 )
 INSERT INTO features.event_revisions_applied (event_id, announced_at)
@@ -1609,12 +1711,13 @@ def target_rolling(inputs: dict) -&gt; dict:
 </div>
 <h3>Rules</h3>
 <ul>
-<li><b>Knowledge time.</b> On every source, <code>event_timestamp</code> is when the value became known (loaded, built, announced), never the date it's about. That date is a key (<code>target_date</code>) or a column (<code>window_end</code>). A correction is a new row with a later <code>event_timestamp</code>, never an update. Point-in-time reads at a run's <code>as_of</code> then return exactly what was known, and reruns reproduce.</li>
+<li><b>Knowledge time.</b> On every source, <code>event_timestamp</code> is when the value became known (loaded, built, announced), never the date it's about. That period is a key (<code>target_ts</code>) or a column (<code>window_end</code>). A correction is a new row with a later <code>event_timestamp</code>, never an update. Point-in-time reads at a run's <code>as_of</code> then return exactly what was known, and reruns reproduce.</li>
 <li><b>Ties.</b> <code>created_timestamp_column="created_ts"</code> is set on every source, including <code>event_calendar</code>. Feast uses it only to break ties between rows with the same key and <code>event_timestamp</code>, and the latest wins. The event expansion relies on this when it recomputes rows for an existing knowledge time.</li>
 <li>A feature service used by a registered model version is never edited or deleted. Changes ship as <code>_v2</code>, so old versions stay runnable.</li>
 <li><code>feast apply</code> runs in CI on merge to the repo. Its git SHA goes into every run manifest.</li>
-<li>The <code>event_calendar</code> expansion job runs after each events load, and is followed by a <code>materialize</code> of that view starting at the batch's earliest <code>announced_at</code>. Moves and cancellations are revisions, and the job writes no-event rows for dates the event left.</li>
-<li>TTLs bound how far back Feast looks; they aren't the staleness guard. <code>target_recent</code> and <code>target_lags</code> use 7 days, which covers long weekends. Staleness is checked on <code>window_end</code>.</li>
+<li>The <code>event_calendar</code> expansion job runs after each events load, and is followed by a <code>materialize</code> of that view starting at the batch's earliest <code>announced_at</code>. Moves and cancellations are revisions, and the job writes no-event rows for periods the event left.</li>
+<li>TTLs bound how far back Feast looks; they aren't the staleness guard. They are set from the grid: the longest gap between consecutive periods plus margin (7 days for a daily market grid). Staleness is checked on <code>window_end</code>.</li>
+<li><b>Grid periods.</b> <code>features.grid_periods (grid, seq, start, end)</code> is generated from each grid used by a feature view, a year ahead and kept current by the daily sweep. SQL transformations count distances in <code>seq</code>, never in calendar days.</li>
 </ul>
 </div></section>
 </div>
@@ -1632,7 +1735,7 @@ def target_rolling(inputs: dict) -&gt; dict:
 </style>
 <section class="band" id="s-inference"><div class="wrap">
 <h2>Feast is called once per forecast; a recursive model loops over its horizon in memory</h2>
-<p>A one-step model can forecast 10 days by running 10 times, feeding each prediction back as the next lag. The data path doesn't change for that. <code>build_frames</code> fetches everything the whole horizon needs in two Feast calls: the history window, the statics, and the known-future rows for every target date t₀+1…t₀+H. It hands them to <code>predict()</code> once. The loop reads row h of the future frame at step h and appends ŷ<sub>h</sub> to the history in memory. Predicted values never go back to Feast. Training, backtests, batch and online all build these frames the same way. Only the store differs: offline as of t₀, or online latest.</p>
+<p>A one-step model can forecast 10 periods (10 days, or 10 ten-minute bars) by running 10 times, feeding each prediction back as the next lag. The data path doesn't change for that. <code>build_frames</code> fetches everything the whole horizon needs in two Feast calls: the history window, the statics, and the known-future rows for every target period after t₀ (gap+1 … gap+H). It hands them to <code>predict()</code> once. The loop reads row h of the future frame at step h and appends ŷ<sub>h</sub> to the history in memory. Predicted values never go back to Feast. Training, backtests, batch and online all build these frames the same way. Only the store differs: offline as of t₀, or online latest.</p>
 
 <figure class="dflow">
 <div class="scroll">
@@ -1643,7 +1746,7 @@ def target_rolling(inputs: dict) -&gt; dict:
 <text x="24" y="52">offline as of t₀ · online latest</text>
 <rect class="b" x="24" y="68" width="202" height="56" rx="8"/><text class="mo" x="125" y="92" text-anchor="middle">target_recent</text><text x="125" y="112" text-anchor="middle">last L values of y</text>
 <rect class="b" x="24" y="136" width="202" height="56" rx="8"/><text class="mo" x="125" y="160" text-anchor="middle">entity_static</text><text x="125" y="180" text-anchor="middle">attributes</text>
-<rect class="b" x="24" y="204" width="202" height="62" rx="8"/><text class="mo" x="125" y="228" text-anchor="middle">event_calendar</text><text x="125" y="248" text-anchor="middle">key: entity, target_date</text>
+<rect class="b" x="24" y="204" width="202" height="62" rx="8"/><text class="mo" x="125" y="228" text-anchor="middle">event_calendar</text><text x="125" y="248" text-anchor="middle">key: entity, target_ts</text>
 <rect class="b" x="290" y="115" width="170" height="80" rx="8"/><text class="bt" x="375" y="145" text-anchor="middle">build_frames</text><text x="375" y="167" text-anchor="middle">2 Feast calls</text>
 <line class="a" x1="226" y1="96" x2="288" y2="135" marker-end="url(#df)"/>
 <line class="a" x1="226" y1="164" x2="288" y2="160" marker-end="url(#df)"/>
@@ -1653,7 +1756,7 @@ def target_rolling(inputs: dict) -&gt; dict:
 <text x="536" y="134">history: y ≤ t₀</text>
 <text x="536" y="160">future: H rows / entity</text>
 <text x="536" y="186">static: 1 row / entity</text>
-<text x="536" y="212">origin t₀, freq</text>
+<text x="536" y="212">origin t₀, targets</text>
 <line class="a" x1="460" y1="155" x2="518" y2="155" marker-end="url(#df)"/>
 <rect class="k" x="760" y="70" width="220" height="170" rx="8"/>
 <text class="bt kt" x="870" y="96" text-anchor="middle">predict(horizon=H)</text>
@@ -1674,50 +1777,53 @@ def target_rolling(inputs: dict) -&gt; dict:
 <h3>Three times per run: scheduled_at, origin, as_of</h3>
 <table class="stack"><thead><tr><th></th><th>Meaning</th><th>Used for</th></tr></thead><tbody>
 <tr><td><b>scheduled_at</b></td><td>When the scheduler fired, an instant</td><td>Only to derive origin</td></tr>
-<tr><td><b>origin</b></td><td>The last complete trading day before <code>scheduled_at</code>'s local date. History ends there, and h = 1 is the next trading day.</td><td>Forecast dates, idempotency keys, the forecast partition, the <code>window_end</code> check</td></tr>
+<tr><td><b>origin</b></td><td>The start of the last complete period of the spec's grid: the latest period with <code>end + data_lag ≤ scheduled_at</code>. History ends there; targets are the periods after it.</td><td>Target periods, idempotency keys, the ledger, the <code>window_end</code> check</td></tr>
 <tr><td><b>as_of</b></td><td>The point-in-time of every Feast read, fixed when an <b>attempt is claimed</b> and recorded in <code>core.runs</code></td><td>Feast <code>event_timestamp</code>. A retry after a late load reads the new data, and <code>:rerun</code> replays the recorded value.</td></tr>
 </tbody></table>
-<p>The scheduler sends <code>scheduled_at</code>, and the API derives <code>origin</code> with the spec's trading calendar and time zone. At 06:15 on Tuesday, origin is Monday, history ends Monday, and Tuesday is h = 1. Each attempt then reads at its own claim time. If Monday's <code>target_recent</code> build lands at 06:30, the 06:15 attempt sees Friday's window, fails the <code>window_end</code> check and <b>defers itself</b> with a backoff, without using up an attempt. The next attempt gets a fresh as_of and reads Monday's window. The backoff is clamped to the deadline (e.g. <code>predict: "07:00"</code>): a 06:57 deferral with a 300 s backoff retries at 07:00, not after it. A deferral is refused once the deadline has passed, and the job ends <code>FAILED</code> and the deadline alert fires. An attempt with a pinned as_of (a rerun or a default backfill) never defers, because the same as_of reads the same data: it fails straight away. Resending a chain also gives the reset steps fresh as_of values, so recovery never depends on the original schedule. Online, <code>serve</code> uses as_of = now and derives origin by the same rule, so batch and online agree.</p>
-<p><b>Backfills</b> send <code>origin</code>. By default their as_of is pinned to the run that would have produced it: the next trading day after origin, at the run time of the spec's schedule whose steps include <code>predict</code>. If the source was late at that time, send <code>as_of: "at_run"</code> to read at claim time instead.</p>
+<p>The scheduler sends <code>scheduled_at</code>, and the API derives <code>origin</code> from the spec's grid and <code>data_lag</code>. On a daily market grid with a 6 h lag, at 06:15 on Tuesday origin is Monday, history ends Monday, and Tuesday is h = 1. On a 10-minute grid with a 2-minute lag, at 10:23 origin is the 10:10 bar. Each attempt then reads at its own claim time. If Monday's <code>target_recent</code> build lands at 06:30, the 06:15 attempt sees Friday's window, fails the <code>window_end</code> check and <b>defers itself</b> with a backoff, without using up an attempt. The next attempt gets a fresh as_of and reads Monday's window. The backoff is clamped to the deadline, <code>origin.end + data_lag + deadline</code> (07:00 for the daily example with a 45-minute deadline): a 06:57 deferral with a 300 s backoff retries at 07:00, not after it. On a 10-minute grid the backoff is seconds, not minutes. A deferral is refused once the deadline has passed, and the job ends <code>FAILED</code> and the deadline alert fires. An attempt with a pinned as_of (a rerun or a default backfill) never defers, because the same as_of reads the same data: it fails straight away. Resending a chain also gives the reset steps fresh as_of values, so recovery never depends on the original schedule. Online, <code>serve</code> uses as_of = now and derives origin by the same rule, so batch and online agree.</p>
+<p><b>Backfills</b> send <code>origin</code>. By default their as_of is pinned to the run that would have produced it: <code>origin.end + data_lag</code> for an <code>on: period</code> predict rule, or the first cron time of the predict rule after that. If the source was late at that time, send <code>as_of: "at_run"</code> to read at claim time instead.</p>
 <h3>Feature views for recursive forecasting</h3>
 <table class="stack"><thead><tr><th>Feature view</th><th>Key</th><th>Values</th><th>Fetched as</th></tr></thead><tbody>
-<tr><td><code>target_recent</code></td><td><code>entity</code></td><td>Array of the last L values of y, rebuilt daily (L ≥ largest lag + longest rolling window), plus <code>window_end</code>, the date of the newest value</td><td>1 row per entity. Exploded into the long-format <code>history</code> frame.</td></tr>
+<tr><td><code>target_recent</code></td><td><code>entity</code></td><td>Array of the last L values of y on the spec's grid, rebuilt every period (L ≥ the resolved largest lag + longest rolling window), plus <code>window_end</code>, the start of the newest value's period</td><td>1 row per entity. Exploded into the long-format <code>history</code> frame.</td></tr>
 <tr><td><code>entity_static</code></td><td><code>entity</code></td><td>Attributes (sector, size, …)</td><td>1 row per entity: <code>static</code></td></tr>
-<tr><td><code>event_calendar</code></td><td><code>entity</code>, <code>target_date</code> (string <code>YYYY-MM-DD</code>)</td><td><code>event_today</code>, <code>days_to_event</code>, <code>days_since_event</code>. <code>event_timestamp</code> = when the event was announced.</td><td>H rows per entity, one per target date: <code>future</code></td></tr>
+<tr><td><code>event_calendar</code></td><td><code>entity</code>, <code>target_ts</code> (ISO-8601 UTC period start)</td><td><code>event_today</code>, <code>days_to_event</code>, <code>days_since_event</code>. <code>event_timestamp</code> = when the event was announced.</td><td>H rows per entity, one per target period: <code>future</code></td></tr>
 </tbody></table>
 
 <div class="two">
 <div><h3>Batch (<code>worker-inf</code>, offline, at as_of)</h3>
-<div class="pre"><button class="cp" type="button">Copy</button><pre><code># from the claimed attempt: origin (last complete trading day) and as_of (fixed at claim time,
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code># from the claimed attempt: origin (period start, TIME-2) and as_of (fixed at claim time,
 # recorded in core.runs; pinned for reruns and default backfills)
-dates = next_trading_days(origin, H)                   # h=1 = first trading day AFTER origin
+targets = target_periods(grid, origin, H, gap)          # periods gap+1 .. gap+H after origin
 
 ent = pd.DataFrame({&quot;entity&quot;: ids, &quot;event_timestamp&quot;: as_of})
 hs = fs.get_historical_features(entity_df=ent, features=[
         &quot;target_recent:y_window&quot;, &quot;target_recent:window_end&quot;,
         &quot;entity_static:sector&quot;, &quot;entity_static:size&quot;]).to_df()
 if (hs.window_end != origin.isoformat()).any():       # input check: history must end AT origin
-    if defer(lease, delay_seconds=300, reason=&quot;stale history&quot;, deadline=spec_deadline(origin)):
+    if defer(lease, delay_seconds=backoff(grid), reason=&quot;stale history&quot;,
+             deadline=deadline_for(origin_period, data_lag, rule.deadline)):
         return                                         # retried by the deadline, with a fresh as_of
     finish(lease, &quot;FAILED&quot;, &quot;stale history&quot;)   # deadline passed, or as_of pinned
     return
 
-fut = pd.DataFrame([(e, d.isoformat(), as_of) for e in ids for d in dates],
-                   columns=[&quot;entity&quot;, &quot;target_date&quot;, &quot;event_timestamp&quot;])
+fut = pd.DataFrame([(e, p.start.isoformat(), as_of) for e in ids for p in targets],
+                   columns=[&quot;entity&quot;, &quot;target_ts&quot;, &quot;event_timestamp&quot;])
 ev = fs.get_historical_features(entity_df=fut, features=[
         &quot;event_calendar:event_today&quot;, &quot;event_calendar:days_to_event&quot;,
         &quot;event_calendar:days_since_event&quot;]).to_df()
 # point-in-time at as_of: only events announced by then come back
 
-inputs = ForecastInputs(history=explode(hs.y_window, end=origin),
-                        future=ev.assign(h=step_index(dates)),
-                        static=hs[[&quot;entity&quot;, &quot;sector&quot;, &quot;size&quot;]],
-                        origin=origin, freq=&quot;B&quot;)
-out = model.predict(inputs, horizon=H)</code></pre></div></div>
+inputs = ForecastInputs(history=explode(hs.y_window, end=origin, grid=grid),
+                        origin=origin,
+                        targets=tuple(p.start for p in targets),
+                        steps_ahead=tuple(range(gap + 1, gap + H + 1)),
+                        future=ev.assign(h=steps_ahead(targets)),
+                        static=hs[[&quot;entity&quot;, &quot;sector&quot;, &quot;size&quot;]])
+out = model.predict(inputs)</code></pre></div></div>
 <div><h3>Online (<code>serve</code>, online store, as_of = now)</h3>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>as_of = now()
-origin = origin_for(as_of, spec.timezone, calendar)    # same rule as batch: last complete trading day
-dates = next_trading_days(origin, H)
+origin = last_complete(grid, as_of, data_lag).start   # same rule as batch (TIME-2)
+targets = target_periods(grid, origin, H, gap)
 
 r1 = fs.get_online_features(features=[
         &quot;target_recent:y_window&quot;, &quot;target_recent:window_end&quot;,
@@ -1730,13 +1836,15 @@ if any(w != origin.isoformat() for w in r1[&quot;window_end&quot;]):   # e.g. ca
 r2 = fs.get_online_features(features=[
         &quot;event_calendar:event_today&quot;, &quot;event_calendar:days_to_event&quot;,
         &quot;event_calendar:days_since_event&quot;],
-        entity_rows=[{&quot;entity&quot;: e, &quot;target_date&quot;: d.isoformat()}
-                     for e in ids for d in dates]).to_dict()
+        entity_rows=[{&quot;entity&quot;: e, &quot;target_ts&quot;: p.start.isoformat()}
+                     for e in ids for p in targets]).to_dict()
 
-inputs = ForecastInputs(history=explode(r1[&quot;y_window&quot;], end=origin), future=frame(r2),
-                        static=frame(r1), origin=origin, freq=&quot;B&quot;)
-out = model.predict(inputs, horizon=H)</code></pre></div>
-<p class="note">The online store has no as-of date. It returns the latest materialized value per key. Future dates are only there if <code>materialize</code> has loaded them, so <code>event_calendar</code> rows are materialized as soon as an event is announced, not on the daily schedule alone.</p></div>
+inputs = ForecastInputs(history=explode(r1[&quot;y_window&quot;], end=origin, grid=grid), origin=origin,
+                        targets=tuple(p.start for p in targets),
+                        steps_ahead=tuple(range(gap + 1, gap + H + 1)),
+                        future=frame(r2), static=frame(r1))
+out = model.predict(inputs)</code></pre></div>
+<p class="note">The online store has no as-of date. It returns the latest materialized value per key. Future periods are only there if <code>materialize</code> has loaded them, so <code>event_calendar</code> rows are materialized as soon as an event is announced, not on the regular schedule alone.</p></div>
 </div>
 
 <h3>Known-future events with a recursive model</h3>
@@ -1750,13 +1858,13 @@ out = model.predict(inputs, horizon=H)</code></pre></div>
 <div><h3>Rules this adds to the design</h3>
 <ul>
 <li><b>One fetch per forecast.</b> <code>build_frames</code> makes two Feast calls per origin, whatever H is. Backtests stack all origins into those same two calls.</li>
-<li><b>Point-in-time events.</b> <code>event_calendar</code> uses the announcement time as <code>event_timestamp</code>. A backtest from before an announcement doesn't see the event, A move or cancellation is a new revision of the event. The expansion job recomputes every date in the old and the new window as of the revision time, from all events still active. Old dates get explicit no-event rows instead of keeping a ghost <code>event_today = 1</code>, and overlapping events stay correct.</li>
+<li><b>Point-in-time events.</b> <code>event_calendar</code> uses the announcement time as <code>event_timestamp</code>. A backtest from before an announcement doesn't see the event, A move or cancellation is a new revision of the event. The expansion job recomputes every period in the old and the new window as of the revision time, from all events still active. Old periods get explicit no-event rows instead of keeping a ghost <code>event_today = 1</code>, and overlapping events stay correct.</li>
 <li><b>No skipped revisions.</b> New revisions are found by anti-join against <code>event_revisions_applied</code>, not by a timestamp watermark, so a revision loaded late is still expanded. Its <code>materialize</code> run starts at the batch's earliest <code>announced_at</code>, so the online store gets it too.</li>
-<li><b>Event-to-step mapping.</b> Target dates come from the entity's trading calendar. An event after market close is mapped to the next session, the first step it can affect. The mapping is part of how <code>event_calendar</code> is built, not of the model.</li>
+<li><b>Event-to-step mapping.</b> Target periods come from the grid. An event instant maps to the first period starting at or after it, the first step it can affect: an event after the close lands on the next session with no special rule. The mapping is part of how <code>event_calendar</code> is built, not of the model.</li>
 <li><b>Past events in history too.</b> The history frame carries the same event columns, so a past spike isn't read as a level shift.</li>
 <li><b>One feature function.</b> <code>make_features(hist, future[h])</code> is the same code in training (actual lags) and inference (actual, then predicted lags).</li>
-<li><b>History ends exactly at origin.</b> Lags are built from the window ending on <code>window_end</code>, and <code>window_end</code> must equal origin. If it's earlier (late build), the batch attempt defers with a backoff until the spec's deadline and then fails. <code>serve</code> answers 409, or flags <code>stale</code> if the request allows it. Lags are never silently off by a day, and h = 1 is always the first trading day after the last observation.</li>
-<li><b>History length.</b> The spec validator requires L ≥ <code>max_lag</code> + the longest rolling window.</li>
+<li><b>History ends exactly at origin.</b> Lags are built from the window ending on <code>window_end</code>, and <code>window_end</code> must equal origin. If it's earlier (late build), the batch attempt defers with a backoff until the spec's deadline and then fails. <code>serve</code> answers 409, or flags <code>stale</code> if the request allows it. Lags are never silently off by a period, and h = 1 is always the first period after the last observation (or gap + 1 with a forecast gap).</li>
+<li><b>History length.</b> The spec validator requires L ≥ the resolved <code>max_lag</code> + the longest rolling window, in periods. A duration lag such as <code>{every: 1d}</code> resolves to the period starting one day earlier, or null when the grid has none.</li>
 </ul></div>
 <div><h3>Protocol, conformance and metrics</h3>
 <ul>
@@ -1791,7 +1899,7 @@ out = model.predict(inputs, horizon=H)</code></pre></div>
 </ol></div>
 </div>
 <h3>Evaluate</h3>
-<p>Runs on its own schedule, because actuals mature after the forecast is made (the example spec runs it at 20:00). In a backfill of past origins, where actuals already exist, it can follow <code>predict</code> in the same chain. It is claimed by <code>monitor</code> from the <code>monitoring</code> queue. It reads actuals from the same place training reads labels: the <code>labels_daily_v1</code> feature service, point-in-time at the evaluate attempt's as_of. There is no separate actuals table, so accuracy is scored against the numbers the model was trained on. It joins them to forecasts on <code>(series_id, ds)</code>, keeping origin and h, scores only matured cells: <code>ds + maturity_lag ≤</code> the local date (spec time zone) of the evaluate attempt's as_of. With <code>maturity_lag: 1</code>, the 20:00 Tuesday run scores Monday, whose actuals loaded Tuesday morning, and writes rows to <code>monitoring.accuracy</code> stamped with the as_of used. Re-scoring after corrections is a new evaluate run with a later as_of.</p>
+<p>Runs on its own schedule, because actuals mature after the forecast is made (the example spec runs it at 20:00). In a backfill of past origins, where actuals already exist, it can follow <code>predict</code> in the same chain. It is claimed by <code>monitor</code> from the <code>monitoring</code> queue. It reads actuals from the same place training reads labels: the <code>labels_daily_v1</code> feature service, point-in-time at the evaluate attempt's as_of. There is no separate actuals table, so accuracy is scored against the numbers the model was trained on. It joins them to forecasts on <code>(series_id, ds)</code>, keeping origin and h, scores only matured cells (TIME-5): a target period whose <code>end + data_lag ≤</code> the evaluate attempt's as_of. On the daily example (6 h lag) the 20:00 Tuesday run scores Monday, whose actuals loaded Tuesday morning; on a 10-minute grid an evaluate every hour scores every bar that ended at least <code>data_lag</code> earlier, and writes rows to <code>monitoring.accuracy</code> stamped with the as_of used. Re-scoring after corrections is a new evaluate run with a later as_of.</p>
 <div class="two">
 <div><h3>Materialize</h3>
 <ol>
@@ -1802,8 +1910,8 @@ out = model.predict(inputs, horizon=H)</code></pre></div>
 </ol></div>
 <div><h3>Online forecast</h3>
 <ol>
-<li>A client calls <code>POST /v1/online/forecast {spec, series, overrides?}</code> on <code>serve</code>. It takes as_of = now, and origin = the last complete trading day, the same rule as batch.</li>
-<li><code>serve</code> reads features for those keys from Feast online. A what-if request replaces known-future values for the next H dates with its overrides.</li>
+<li>A client calls <code>POST /v1/online/forecast {spec, series, overrides?}</code> on <code>serve</code>. It takes as_of = now, and origin = the last complete period of the spec's grid, the same rule as batch.</li>
+<li><code>serve</code> reads features for those keys from Feast online. A what-if request replaces known-future values for the target periods with its overrides.</li>
 <li>It predicts with the champion version it has loaded and returns quantiles plus <code>model_version</code> and feature freshness.</li>
 <li>Requests above the series cap are refused (use a batch run). Responses are logged to <code>forecast.online_requests</code> for audit and later scoring.</li>
 </ol></div>
@@ -1813,11 +1921,11 @@ out = model.predict(inputs, horizon=H)</code></pre></div>
 <div role="tabpanel" id="p-scheduling" aria-labelledby="t-scheduling" data-tab="scheduling" hidden>
 <section class="band" id="s-scheduling"><div class="wrap">
 <h2>The scheduler decides when; the job queue decides order and does the work</h2>
-<p>Ordering lives in the platform: a chain is a set of jobs linked by <code>depends_on</code>, and a job is only claimable once its upstream jobs have succeeded. A scheduler only has to create a chain for a scheduled time. The platform derives the origin and fixes each attempt's as_of when it starts. Its contract is four API calls, and schedules are declared in the specs in a neutral format. Prefect is the v0 scheduler, in an optional Compose profile. Plain cron meets the same contract with no extra containers. Changing scheduler never touches the platform image.</p>
+<p>Ordering lives in the platform: a chain is a set of jobs linked by <code>depends_on</code>, and a job is only claimable once its upstream jobs have succeeded. A scheduler only has to create a chain for a scheduled time. The platform derives the origin from the spec's grid and fixes each attempt's as_of when it starts. Its contract is four API calls, and run rules are declared in the specs in a neutral format: <code>on: period</code> or <code>cron</code>. Prefect is the v0 scheduler, in an optional Compose profile. Plain cron meets the same contract with no extra containers. Changing scheduler never touches the platform image.</p>
 <table class="stack"><thead><tr><th>Responsibility</th><th>Scheduler</th><th>Platform (API + job queue)</th></tr></thead><tbody>
 <tr><td>When runs happen (time triggers, events, backfill)</td><td>Yes</td><td>No</td></tr>
 <tr><td>Order (materialize → predict → evaluate), stop on failure</td><td>No</td><td>Yes: <code>depends_on</code>, <code>UPSTREAM_FAILED</code></td></tr>
-<tr><td>Run times</td><td>Sends <code>scheduled_at</code>, the scheduled instant</td><td>Derives <code>origin</code> from it (trading calendar, spec time zone). Fixes each attempt's <code>as_of</code> at claim time.</td></tr>
+<tr><td>Run times</td><td>Sends <code>scheduled_at</code>, the scheduled instant</td><td>Derives <code>origin</code> from it (spec grid and <code>data_lag</code>). Fixes each attempt's <code>as_of</code> at claim time.</td></tr>
 <tr><td>Claiming, heartbeats, single-job retry, exp/inf separation</td><td>No</td><td>Yes</td></tr>
 <tr><td>Duplicate protection, resuming a failed chain</td><td>Re-sends the same chain</td><td>Enforces it (idempotency keys)</td></tr>
 <tr><td>Deadlines</td><td>No</td><td>Yes (<code>monitor</code>)</td></tr>
@@ -1826,29 +1934,36 @@ out = model.predict(inputs, horizon=H)</code></pre></div>
 <h3>The contract: what any scheduler must do</h3>
 <div class="two">
 <div><ul>
-<li><b>Read schedules</b> from <code>GET /v1/schedules</code>, built from each spec's <code>schedules</code> block: name, cron, time zone, steps.</li>
+<li><b>Read schedules</b> from <code>GET /v1/schedules</code>, built from each spec's <code>time.runs</code>: name, cron, time zone, steps. A <code>cron</code> rule is returned as written. An <code>on: period</code> rule is returned as a <b>tick</b> (<code>* * * * *</code>, UTC, or the spec's <code>tick</code> if set): the scheduler fires every minute and the platform turns each tick into at most one chain per period.</li>
 <li><b>Create a chain</b> through <code>POST /v1/chains {spec, steps, scheduled_at}</code> (or <code>origin</code> for backfills). The platform creates one job per step, each depending on the previous one.</li>
 <li><b>Optionally observe</b> it through <code>GET /v1/chains/{id}</code>, to show the outcome in the scheduler's UI.</li>
 <li><b>Send <code>scheduled_at</code></b>, the scheduled instant, never "now", and no date arithmetic. The platform derives origin from it, so a 20:00 Toronto run (01:00 UTC the next day) still gets the right origin. It does not set as_of: each attempt reads at its claim time, so a late load heals on retry. Backfills send <code>origin</code> (optionally with <code>as_of: "at_run"</code>).</li>
-<li><b>Take origins from the platform's trading calendar</b> (<code>GET /v1/specs/{spec}/origins</code>) for backfills. <code>POST /v1/chains</code> rejects non-trading origins with 422.</li>
+<li><b>Take origins from the spec's grid</b> (<code>GET /v1/specs/{spec}/origins</code>) for backfills. <code>POST /v1/chains</code> rejects an origin that isn't a period start with 422.</li>
+<li><b>Don't wait on collapsed ticks.</b> <code>POST /v1/chains</code> answers <code>created: false</code> when the tick maps to an origin that already has a chain. The scheduler returns at once instead of waiting on it again.</li>
 <li>Nothing else. It never touches Postgres, Feast or MLflow, and the platform never imports it.</li>
 </ul></div>
 <div><div class="pre"><button class="cp" type="button">Copy</button><pre><code># in the ForecastSpec: neutral, scheduler-agnostic
-schedules:
-  - name: daily
-    cron: "15 6 * * 1-5"          # 06:15 on weekdays
-    timezone: America/Toronto
-    steps: [materialize, predict]
-  - name: evaluate
-    cron: "0 20 * * 1-5"
-    timezone: America/Toronto
-    steps: [evaluate]
-deadlines: { predict: "07:00" }   # missed -> monitor alert</code></pre></div></div>
+time:
+  timezone: America/Toronto
+  grid: { kind: fixed, every: 10m }
+  data_lag: 2m
+  runs:
+    - name: intraday
+      on: period                  # one chain per 10-minute bar, due at end + 2m
+      steps: [materialize, predict]
+      deadline: 5m                # missed -&gt; monitor alert
+    - name: evaluate
+      cron: &quot;0 * * * *&quot;           # hourly, the user&#x27;s own times
+      steps: [evaluate]
+
+# GET /v1/schedules returns
+# [{spec, name: intraday, cron: &quot;* * * * *&quot;, timezone: UTC, steps, tick: true},
+#  {spec, name: evaluate, cron: &quot;0 * * * *&quot;, timezone: America/Toronto, steps, tick: false}]</code></pre></div></div>
 </div>
 
 <h3>Two ways to run v0</h3>
 <table class="stack"><thead><tr><th></th><th>Prefect (Compose profile <code>scheduler</code>)</th><th>cron / systemd timer</th></tr></thead><tbody>
-<tr><td>Extra containers</td><td>2 (<code>prefect-server</code>, <code>scheduler</code>), plus a <code>prefect</code> database</td><td>0. One crontab line per schedule, generated from <code>GET /v1/schedules</code>.</td></tr>
+<tr><td>Extra containers</td><td>2 (<code>prefect-server</code>, <code>scheduler</code>), plus a <code>prefect</code> database</td><td>0. One crontab line per run rule, generated from <code>GET /v1/schedules</code> (a minute tick for <code>on: period</code>).</td></tr>
 <tr><td>SCH-1 triggers, SCH-2 order, SCH-4 replaceable</td><td>Met</td><td>Met. Order comes from the platform either way.</td></tr>
 <tr><td>SCH-3 backfill</td><td><code>backfill</code> deployment</td><td><code>forecast-cli backfill</code>: loops <code>POST /v1/chains</code> over dates</td></tr>
 <tr><td>SCH-3 catch-up after downtime</td><td>Late runs execute when it returns (check in the pinned version)</td><td>Not automatic. <code>monitor</code> flags the missed deadline, and an operator runs a backfill.</td></tr>
@@ -1860,7 +1975,7 @@ deadlines: { predict: "07:00" }   # missed -> monitor alert</code></pre></div></
 <table class="stack"><thead><tr><th>Piece</th><th>Choice</th><th>Why</th></tr></thead><tbody>
 <tr><td><code>prefect-server</code></td><td>Official image, pinned. One replica. Uses a <code>prefect</code> database on the existing Postgres. No Redis.</td><td>No new datastore. Redis is only needed to run several server replicas.</td></tr>
 <tr><td><code>scheduler</code></td><td>Its own small image with <code>prefect</code> and <code>httpx</code> only. Runs <code>serve()</code>: no work pools, no Prefect workers.</td><td>The platform image stays free of Prefect.</td></tr>
-<tr><td>Flows</td><td><code>chain</code> fires a chain and waits for its outcome. <code>backfill</code> loops over trading days from the platform's calendar. No ordering or forecasting logic.</td><td>Thin enough to rewrite in any scheduler.</td></tr>
+<tr><td>Flows</td><td><code>chain</code> fires a chain and waits for its outcome. <code>backfill</code> loops over the origins of the spec's grid. No ordering, date or forecasting logic.</td><td>Thin enough to rewrite in any scheduler.</td></tr>
 <tr><td>Licence</td><td>Prefect 3 is Apache-2.0. RBAC, SSO and audit logs are Prefect Cloud only.</td><td>Self-hosted needs a reverse proxy for auth.</td></tr>
 </tbody></table>
 <div class="two">
@@ -1891,7 +2006,7 @@ def client() -&gt; httpx.Client:
 
 def scheduled_at(scheduled: datetime | None = None) -&gt; str:
     &quot;&quot;&quot;When this run was SCHEDULED (an instant), never &quot;now&quot;. It only determines origin, which the
-    platform derives with the spec&#x27;s trading calendar and time zone. The run&#x27;s as_of (point-in-time
+    platform derives from the spec&#x27;s grid and data_lag. The run&#x27;s as_of (point-in-time
     of its reads) is fixed by the platform when each attempt starts, so a retry after a late load
     reads the new data.&quot;&quot;&quot;
     when = scheduled or flow_run.scheduled_start_time
@@ -1936,14 +2051,16 @@ def chain(spec: str, steps: list[str], origin: str | None = None, read_at_run: b
     else:
         when = {&quot;scheduled_at&quot;: scheduled_at()}
     ch = submit_chain(spec, steps, when)
+    if not ch[&quot;created&quot;]:          # a tick collapsed into this period&#x27;s existing chain
+        return ch[&quot;origin&quot;]
     get_run_logger().info(&quot;%s %s origin=%s chain=%s&quot;, spec, steps, ch[&quot;origin&quot;], ch[&quot;chain_id&quot;])
     wait_chain(ch[&quot;chain_id&quot;], poll_seconds)
     return ch[&quot;origin&quot;]
 
 
-def trading_origins(spec: str, start: str, end: str) -&gt; list[str]:
-    &quot;&quot;&quot;Origins come from the platform&#x27;s trading calendar for the spec, not from weekday rules:
-    market holidays are skipped. (POST /v1/chains also rejects non-trading origins.)&quot;&quot;&quot;
+def spec_origins(spec: str, start: str, end: str) -&gt; list[str]:
+    &quot;&quot;&quot;Origins are the period starts of the spec&#x27;s grid, not weekday rules: holidays, nights
+    and sessions are the grid&#x27;s business. (POST /v1/chains also rejects other origins.)&quot;&quot;&quot;
     with client() as c:
         r = c.get(f&quot;/v1/specs/{spec}/origins&quot;, params={&quot;start&quot;: start, &quot;end&quot;: end})
         r.raise_for_status()
@@ -1953,17 +2070,18 @@ def trading_origins(spec: str, start: str, end: str) -&gt; list[str]:
 @flow(name=&quot;backfill&quot;)
 def backfill(spec: str, steps: list[str], start: str, end: str, read_at_run: bool = False,
              poll_seconds: float = 15) -&gt; list[str]:
-    &quot;&quot;&quot;Re-create missed or historical origins, oldest first, one trading day at a time.&quot;&quot;&quot;
+    &quot;&quot;&quot;Re-create missed or historical origins, oldest first, one grid period at a time.&quot;&quot;&quot;
     done = []
-    for o in trading_origins(spec, start, end):
+    for o in spec_origins(spec, start, end):
         chain(spec, steps, origin=o, read_at_run=read_at_run, poll_seconds=poll_seconds)
         done.append(o)
     return done</code></pre></div></div>
 <div><h3><code>scheduler/serve.py</code></h3>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>&quot;&quot;&quot;Entry point of the `scheduler` container: one process, no Prefect workers or work pools.
 
-Schedules come from the platform (each spec&#x27;s `schedule` block, via GET /v1/schedules), so they are
-versioned with the specs. Restart this container after a spec&#x27;s schedule changes (CI does it).
+Schedules come from the platform (each spec&#x27;s `time.runs`, via GET /v1/schedules), so they are
+versioned with the specs. An `on: period` rule arrives as a minute tick; the platform collapses
+ticks into one chain per period. Restart this container after a spec&#x27;s schedule changes (CI does it).
 &quot;&quot;&quot;
 from prefect import serve
 from prefect.schedules import Cron
@@ -1975,7 +2093,7 @@ def load_schedules() -&gt; list[dict]:
     with client() as c:
         r = c.get(&quot;/v1/schedules&quot;)
         r.raise_for_status()
-        return r.json()   # [{spec, name, cron, timezone, steps}, ...]
+        return r.json()   # [{spec, name, cron, timezone, steps, tick}, ...]
 
 
 def deployments(schedules: list[dict]):
@@ -1996,14 +2114,15 @@ def deployments(schedules: list[dict]):
 if __name__ == &quot;__main__&quot;:
     serve(*deployments(load_schedules()))</code></pre></div>
 <h3>Tested</h3>
-<p>The flows were tested with Prefect 3.9.6 against a fake platform API, in 8 tests:</p>
+<p>The flows were tested with Prefect 3.9.6 against a fake platform API, in 9 tests:</p>
 <ul>
 <li>one chain call per origin;</li>
 <li>a failed step fails the flow;</li>
 <li>a re-run creates no new chain;</li>
-<li>a backfill skips weekends and market holidays (from the calendar endpoint);</li>
+<li>a backfill uses exactly the grid's origins (weekends and holidays skipped on a market grid, every bar on a 10-minute grid);</li>
+<li>a collapsed tick returns at once without waiting;</li>
 <li>a cancelled chain ends the wait instead of spinning;</li>
-<li>a scheduled run sends <code>scheduled_at</code> and no as_of, and gets back origin = the previous trading day;</li>
+<li>a scheduled run sends <code>scheduled_at</code> and no as_of, and gets back origin = the last complete period;</li>
 <li><code>scheduled_at</code> is the scheduled instant, with no date math in the scheduler;</li>
 <li>a backfill can ask to read at run time.</li>
 </ul>
@@ -2025,8 +2144,8 @@ if __name__ == &quot;__main__&quot;:
 <section class="band" id="s-monitoring"><div class="wrap">
 <h2>Monitoring is five checks and a webhook, behind an interface you can replace</h2>
 <table class="stack"><thead><tr><th>Check</th><th>What it computes</th><th>When</th><th>Default action</th></tr></thead><tbody>
-<tr><td>Job health</td><td>Failed jobs, stale heartbeats, missed deadlines (a spec's <code>deadlines</code> not met for the expected origin)</td><td>Every 5 min</td><td>Alert. Requeueing is done by every worker's lease reaping, not by <code>monitor</code>.</td></tr>
-<tr><td>Input checks</td><td>Freshness of source tables, <code>window_end</code> of <code>target_recent</code> equal to the expected last trading day, row count against the trailing median, null rate per column, schema match (pandera)</td><td>Before every <code>predict</code></td><td>Block the run + alert</td></tr>
+<tr><td>Job health</td><td>Failed jobs, stale heartbeats, missed deadlines (a run rule's <code>origin.end + data_lag + deadline</code> passed without a published forecast for that origin)</td><td>Every 5 min</td><td>Alert. Requeueing is done by every worker's lease reaping, not by <code>monitor</code>.</td></tr>
+<tr><td>Input checks</td><td>Freshness of source tables, <code>window_end</code> of <code>target_recent</code> equal to the origin period's start, row count against the trailing median, null rate per column, schema match (pandera)</td><td>Before every <code>predict</code></td><td>Block the run + alert</td></tr>
 <tr><td>Accuracy</td><td>WAPE, bias, MASE and skill vs seasonal naive, broken down by h, origin, segment and event window, on matured cells of official forecasts only (ad hoc runs are scored on demand)</td><td>When actuals land, or daily</td><td>Alert when skill &lt; 0 for k origins, or |bias| over threshold</td></tr>
 <tr><td>Online freshness</td><td>Age of the last successful materialize per feature service, against the spec's limit</td><td>Every 5 min</td><td>Alert; <code>serve</code> reports stale features in its response</td></tr>
 <tr><td>Online/offline skew</td><td>Sampled keys: online value vs an offline point-in-time read at the same timestamp</td><td>After each materialize</td><td>Alert on any mismatch</td></tr>
@@ -2165,9 +2284,11 @@ rules:
 <tr><td><code>POST /v1/specs:validate</code></td><td>Dry-run of all four validation layers</td></tr>
 <tr><td><code>POST /v1/specs</code>, <code>GET /v1/specs</code>, <code>GET /v1/specs/{name}/versions/{v}</code></td><td>Register and read immutable spec versions. The first registration of a spec also creates its forecast table (<code>core.register_spec_partition</code>).</td></tr>
 <tr><td><code>POST /v1/runs</code></td><td><code>{spec, version, kind, origin?, model_version?, idempotency_key}</code> → <code>202 {job_id}</code>. Without <code>model_version</code> the champion is used.</td></tr>
-<tr><td><code>POST /v1/chains</code>, <code>GET /v1/chains/{id}</code></td><td><code>{spec, steps, scheduled_at | origin, as_of?, materialize_trigger?}</code> → origin = last trading day before scheduled_at's local date, or the given origin. as_of is left to each attempt's claim time; for a backfill it defaults to a pinned value (next trading day after origin at the run time of the spec's <code>predict</code> schedule), or <code>"at_run"</code>. Returns origin, one job per step linked by <code>depends_on</code>; idempotent per origin and resumable; 422 for a non-trading origin. Status: <code>PENDING</code>, <code>RUNNING</code>, <code>SUCCEEDED</code>, <code>FAILED</code> or <code>CANCELLED</code>, plus every step.</td></tr>
-<tr><td><code>GET /v1/specs/{spec}/origins?start=&amp;end=</code></td><td>Trading-day origins for a spec, from the platform's calendar. Used by backfills.</td></tr>
-<tr><td><code>GET /v1/schedules</code></td><td>Schedules from all active specs, in the neutral format the scheduler reads</td></tr>
+<tr><td><code>POST /v1/chains</code>, <code>GET /v1/chains/{id}</code></td><td><code>{spec, steps, scheduled_at | origin, as_of?, materialize_trigger?}</code> → origin = the latest period of the spec's grid with <code>end + data_lag ≤ scheduled_at</code>, or the given origin. as_of is left to each attempt's claim time; for a backfill it defaults to a pinned value (when the predict rule would have run for that origin), or <code>"at_run"</code>. Returns <code>{chain_id, origin, created}</code>, one job per step linked by <code>depends_on</code>; idempotent per origin (ticks inside one period return <code>created: false</code>) and resumable; 422 for an origin that isn't a period start. Status: <code>PENDING</code>, <code>RUNNING</code>, <code>SUCCEEDED</code>, <code>FAILED</code> or <code>CANCELLED</code>, plus every step.</td></tr>
+<tr><td><code>GET /v1/specs/{spec}/origins?start=&amp;end=</code></td><td>The period starts of the spec's grid in a range. Used by backfills.</td></tr>
+<tr><td><code>GET /v1/specs/{spec}/run_times?start=&amp;end=</code></td><td>When each run rule is due in a range: <code>end + data_lag</code> per period for <code>on: period</code>, the cron times otherwise. A preview, so users can check their run logic.</td></tr>
+<tr><td><code>GET /v1/grids</code></td><td>Installed grid kinds (built-in and <code>forecast.grids</code> plugins) and their config schemas</td></tr>
+<tr><td><code>GET /v1/schedules</code></td><td>Run rules from all active specs, in the neutral format the scheduler reads (<code>on: period</code> as a minute tick)</td></tr>
 <tr><td><code>POST /v1/runs/{id}:rerun</code>, <code>GET /v1/models/{name}/versions/{v}/runnable</code></td><td>Reproduce a past run from its manifest; check whether a version can run on this image (see the Old versions tab)</td></tr>
 <tr><td><code>GET /v1/jobs/{id}</code>, <code>GET /v1/jobs?spec=&amp;state=</code>, <code>POST /v1/jobs/{id}:cancel</code></td><td>Job status and control</td></tr>
 <tr><td><code>GET /v1/runs/{id}/manifest</code>, <code>GET /v1/runs/{id}/metrics</code></td><td>Reproducibility manifest and backtest scorecard</td></tr>
@@ -2207,9 +2328,9 @@ rules:
 <table class="stack"><thead><tr><th>Deferred</th><th>Seam already in v0</th><th>Likely next step</th></tr></thead><tbody>
 <tr><td>Distributed and GPU compute</td><td><code>Executor</code> port over the job table</td><td>Databricks Jobs, Kubernetes Job or Ray adapters</td></tr>
 <tr><td>Richer monitoring</td><td><code>MetricsSink</code> + <code>monitoring.*</code> tables</td><td>Evidently drift reports, OTel → Prometheus/Grafana, retrain webhook into <code>POST /v1/runs</code></td></tr>
-<tr><td>Partition count</td><td>One leaf per spec and trading day, about 250 per spec per year</td><td>Fine for v0. Before <code>evaluate</code>'s joins across origins reach a few thousand leaves, merge old origins into yearly partitions (detach the old leaves, then attach one yearly table covering their origins).</td></tr>
+<tr><td>Storage tiering</td><td>Origin partitions by day or month per spec, kept forever in Postgres</td><td>Move old partitions to cheaper storage (detach, then archive to Parquet), keeping the <code>published</code> ledger as the index.</td></tr>
 <tr><td>Faster online path</td><td>Feast <code>online_store</code> config; <code>serve</code> is its own process</td><td>Redis online store, Feast feature server, more <code>serve</code> replicas behind a load balancer, cached latest forecasts for plain lookups</td></tr>
-<tr><td>Different scheduler</td><td>Scheduler contract: three API calls and neutral schedules in specs</td><td>Dagster or Airflow for many specs and cross-team dependencies; a built-in scheduler to drop the dependency</td></tr>
+<tr><td>Different scheduler</td><td>Scheduler contract: four API calls and neutral run rules (<code>on: period</code> / <code>cron</code>) in specs</td><td>Dagster or Airflow for many specs and cross-team dependencies; a built-in scheduler to drop the dependency</td></tr>
 <tr><td>Health tooling</td><td>Health endpoints, JSON logs, OpenTelemetry/<code>MetricsSink</code> interface</td><td>Choose among the options on the Health tab</td></tr>
 <tr><td>Object storage</td><td>MLflow artifact destination</td><td>MinIO on the VM, then S3/GCS/ADLS</td></tr>
 <tr><td>Auth and tenancy</td><td>API dependency injection; tenant column reserved</td><td>OIDC/JWT with viewer, modeler and approver roles</td></tr>
@@ -2220,7 +2341,8 @@ rules:
 <ul>
 <li>Do the known-future sources (event calendars, scheduled plans) keep revision history, meaning what was known when? If they only keep the latest version, backtests will be optimistic until daily snapshots accumulate.</li>
 <li>Series count and grain for the first spec. This decides whether the Postgres offline store is enough or whether a DuckDB/Parquet offline store is needed sooner.</li>
-<li>Where actuals come from, and their maturity lag. This sets when accuracy can be scored.</li>
+<li>Where actuals come from, and their <code>data_lag</code> per grid. This sets when accuracy can be scored.</li>
+<li>Which grids the first specs use (daily market days, 10-minute bars, sessions), so the calendar table and the partition granularity are set up from day one.</li>
 <li>Who approves promotion, and whether the skill threshold differs by spec.</li>
 </ul>
 </div></section>
