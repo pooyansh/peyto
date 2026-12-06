@@ -7,8 +7,10 @@ import pytest
 from peyto.conformance import run_conformance
 from peyto.plugins.discovery import discover_plugins
 
+PLUGINS = discover_plugins()
 
-@pytest.mark.parametrize("name", sorted(discover_plugins()))
+
+@pytest.mark.parametrize("name", sorted(PLUGINS))
 def test_registered_plugin_conforms(name: str) -> None:
-    report = run_conformance(discover_plugins()[name])
+    report = run_conformance(PLUGINS[name])
     assert report.ok, f"{name} failed conformance: {dict(report.failed)}"
