@@ -25,6 +25,7 @@ ROLE_USERS = {
     "exp": "exp_role",
     "inf": "inf_role",
     "monitor": "monitor_role",
+    "console": "console_role",
     "super": "postgres",
 }
 

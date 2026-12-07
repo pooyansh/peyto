@@ -17,7 +17,9 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
-__all__ = ["Job", "Lease", "QueueClient"]
+__all__ = ["DEFAULT_LEASE_SECONDS", "Job", "Lease", "QueueClient"]
+
+DEFAULT_LEASE_SECONDS = 120  # a RUNNING job whose heartbeat is older than this is reaped
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ class QueueClient:
         worker_id: str,
         *,
         image: str | None = None,
-        lease_seconds: int = 120,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
         max_attempts: int = 3,
     ) -> Lease | None:
         """Reap expired leases, then take the next runnable job on ``queue``.
