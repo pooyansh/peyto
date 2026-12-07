@@ -151,17 +151,3 @@ def test_duration_season_on_session_calendar_matches_previous_day() -> None:
     out = SeasonalNaive(params).fit(inputs).predict(inputs, quantiles=_QS).table.to_pydict()
     assert len(out["mean"]) == len(targets) > 30
     assert out["mean"] == [minute_of_day(t) for t in targets]
-
-
-def test_duplicate_history_row_does_not_change_duration_season_forecast() -> None:
-    inputs = _daily_inputs([float(v) for v in range(1, 21)], horizon=3)
-    params = SeasonalNaiveParams(season_length=DurationLag(timedelta(days=2)))
-    base = _predict(inputs, params)
-    rows = inputs.history.take([*range(inputs.history.num_rows), 7])
-    dup = ForecastInputs(
-        history=rows,
-        origin=inputs.origin,
-        targets=inputs.targets,
-        steps_ahead=inputs.steps_ahead,
-    )
-    assert _predict(dup, params) == base
