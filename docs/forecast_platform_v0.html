@@ -230,10 +230,11 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>CMP-9</td><td>Compute</td><td>Recursive, direct and multi-output models use the same frames, with one Feast fetch per forecast</td><td>Two Feast calls per origin regardless of H. ŷ never written to Feast. Same output from batch and online for the same inputs.</td></tr>
 <tr><td>CMP-10</td><td>Compute</td><td>Fenced completion and publishing: only the current lease holder can heartbeat, finish or publish, and only through <code>core.publish_forecast</code></td><td>A reaped worker can't stage, finish or publish. Staging is per attempt. The heartbeat stops before publishing. Published rows are never changed or dropped. <code>inf_role</code> has no DDL rights. Tested.</td></tr>
 <tr><td>CMP-11</td><td>Compute</td><td>Defer with backoff instead of failing when inputs are late</td><td>A deferred attempt isn't claimable before its backoff, which is clamped to the deadline, and doesn't count toward max attempts. Deferral is refused once the deadline has passed, and always when as_of is pinned (rerun, default backfill); the job then fails. A resend sets <code>attempt_base = attempts</code> and <code>deferrals = 0</code>, so the new budget is exactly max attempts. Attempt numbers stay unique. Tested.</td></tr>
-<tr><td>RET-1</td><td>Compute</td><td>The spec chooses the retraining strategy: <code>full</code> (from scratch on a window) or <code>incremental</code> (warm start from the champion on data since its training cutoff, with a bounded budget)</td><td>A spec with <code>retrain.strategy</code>, budget and schedule validates; the chosen strategy is recorded on the job and the resulting model version.</td></tr>
+<tr><td>RET-1</td><td>Compute</td><td>The spec declares one or more retraining rules, each with its own strategy (<code>full</code>: from scratch on a window; <code>incremental</code>: warm start from the champion on data since its training cutoff, with a bounded budget) and its own cadence (cron and/or a decay trigger)</td><td>A spec with a nightly incremental rule and a weekly full rule validates; each rule fires on its own schedule; the rule name and the strategy actually used are recorded on the job and the resulting model version.</td></tr>
 <tr><td>RET-2</td><td>Compute</td><td>Plugins declare which strategies they support; incremental training is an optional plugin method</td><td>A plugin without <code>fit_incremental</code> declares <code>retrain_strategies = ("full",)</code> and passes conformance; one with it also passes an incremental-conformance check (warm start beats or matches a cold start on the new window; save/load round-trips).</td></tr>
 <tr><td>RET-3</td><td>Compute</td><td>Fallback to full retrain when incremental isn't available or fails</td><td>Incremental requested on a full-only plugin runs a full retrain and records <code>fallback_reason: unsupported</code>; an incremental attempt that fails or fails the refit gate is retried once as full (<code>fallback_reason: incremental_failed</code> / <code>refit_gate_failed</code>). Never silent: the reason is on the job, the version tags and the console.</td></tr>
-<tr><td>RET-4</td><td>Compute</td><td>Incremental versions keep lineage to their parent</td><td>An incremental version's tags hold <code>parent_version</code> and the new-data window; a rerun reproduces it from the parent artifact plus that window. <code>full_every: N</code> forces a full retrain after N incrementals.</td></tr>
+<tr><td>RET-4</td><td>Compute</td><td>Incremental versions keep lineage to their parent</td><td>An incremental version's tags hold <code>parent_version</code> and the new-data window; a rerun reproduces it from the parent artifact plus that window. After a full rebuild is promoted, the next incremental run warm-starts from it.</td></tr>
+<tr><td>RET-5</td><td>Compute</td><td>Rules don't collide</td><td>When rules are due in the same window, only one retrain runs per spec at a time, and <code>full</code> wins over <code>incremental</code> (the incremental run for that slot is skipped and recorded as <code>superseded</code>). Retrains of one spec are serialised by an idempotency key per spec and slot.</td></tr>
 <tr><td>FS-1</td><td>Feature store</td><td>Point-in-time-correct retrieval for stacked backtest origins</td><td>Two Feast calls per backtest (history and static, then known-future rows), with all origins stacked. A leakage test on shifted data passes.</td></tr>
 <tr><td>FS-2</td><td>Feature store</td><td>Known-future covariates served as known at the origin</td><td>A known-future value revised after the origin doesn't appear in that origin's frame.</td></tr>
 <tr><td>FS-3</td><td>Feature store</td><td>Online retrieval of the latest features for a spec's feature service</td><td><code>serve</code> gets every feature the champion needs for 100 series in one online call.</td></tr>
@@ -600,13 +601,22 @@ monitoring:
 <tr><td><code>full</code></td><td>Train from scratch</td><td>All history, or a rolling window (<code>window: 2y</code>)</td><td>Normal training</td><td>Default; periodic reset; models that can't warm-start</td></tr>
 <tr><td><code>incremental</code></td><td>Warm start from the champion's artifact and continue training</td><td>Periods since the champion's training cutoff, plus an optional replay sample of older periods</td><td>Bounded: e.g. <code>epochs: 3</code> (neural nets) or <code>extra_trees: 50</code> (boosted trees)</td><td>Frequent, cheap refreshes</td></tr>
 </tbody></table>
-<div class="pre"><button class="cp" type="button">Copy</button><pre><code>retrain:
-  strategy: incremental            # user input: incremental | full
-  incremental: { budget: { epochs: 3 }, replay: 0.2 }   # replay keeps old patterns (holidays, seasonality)
-  full: { window: all }            # or 2y
-  full_every: 4                    # every 4th retrain is full: resets drift, bounds model growth
-  cron: &quot;0 2 * * *&quot;                # and/or a decay trigger from monitoring
-  promotion: auto                  # auto (light refit gate) | approve</code></pre></div>
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>retrain:                           # user input: any number of rules, each with its own cadence
+  - name: refresh
+    strategy: incremental          # warm start, cheap, often
+    cron: &quot;0 2 * * *&quot;              # nightly
+    budget: { epochs: 3 }          # or { extra_trees: 50 } for boosted trees
+    replay: 0.2                    # mix in older periods so holidays and seasonality aren&#x27;t forgotten
+    promotion: auto                # auto (light refit gate) | approve
+  - name: rebuild
+    strategy: full                 # from scratch: resets drift, bounds model growth
+    cron: &quot;0 3 * * 0&quot;              # weekly, Sunday
+    window: all                    # or 2y
+    promotion: auto
+  - name: on-decay
+    strategy: full
+    on: { skill_below: 0.0, for_origins: 3 }   # fired by monitoring
+    promotion: approve</code></pre></div>
 <h3>Plugin side</h3>
 <ul>
 <li>A plugin declares <code>retrain_strategies</code>: <code>("full",)</code> by default, <code>("full", "incremental")</code> if it implements the optional method <code>fit_incremental(self, base, inputs, *, budget, seed=None) -&gt; Self</code>. <code>base</code> is the loaded champion, and <code>inputs</code> covers the new window (plus replay).</li>
@@ -617,7 +627,7 @@ monitoring:
 <li>Spec asks for <code>full</code> → full retrain.</li>
 <li>Spec asks for <code>incremental</code>, plugin is full-only → <b>full retrain</b>, recorded as <code>fallback_reason: unsupported</code>. Spec validation shows this as a warning, not an error.</li>
 <li>Incremental training fails or its version fails the refit gate → one <b>full retrain</b> attempt, recorded as <code>incremental_failed</code> or <code>refit_gate_failed</code>.</li>
-<li>After <code>full_every</code> incrementals → the next retrain is full.</li>
+<li>Several rules due in the same slot → one retrain per spec; <code>full</code> wins, the incremental run is recorded as <code>superseded</code>.</li>
 </ol>
 <p>The strategy actually used, the fallback reason and, for incremental versions, <code>parent_version</code> and the new-data window are stored on the job and as model-version tags, and shown in the console. Nothing falls back silently.</p>
 <h3>Refit gate and safety net</h3>
