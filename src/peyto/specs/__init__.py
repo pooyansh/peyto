@@ -1,5 +1,6 @@
 """ForecastSpec models and the four-layer validation."""
 
+from peyto.specs.calendars import PostgresCalendarSource
 from peyto.specs.model import (
     Actuals,
     Backtest,
@@ -14,6 +15,13 @@ from peyto.specs.model import (
     ModelSpec,
     Monitoring,
     Promotion,
+)
+from peyto.specs.store import (
+    SpecInvalid,
+    SpecNotFound,
+    SpecStore,
+    SpecVersion,
+    load_spec_yaml,
 )
 from peyto.specs.validation import (
     DEFAULT_AT,
@@ -40,8 +48,14 @@ __all__ = [
     "ModelSpec",
     "Monitoring",
     "PermissiveCatalog",
+    "PostgresCalendarSource",
     "Promotion",
+    "SpecInvalid",
+    "SpecNotFound",
+    "SpecStore",
+    "SpecVersion",
     "ValidationIssue",
     "ValidationReport",
+    "load_spec_yaml",
     "validate_spec",
 ]
