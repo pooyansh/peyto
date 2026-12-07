@@ -1127,10 +1127,16 @@ dependencies = [
     { name = "numpy" },
     { name = "pyarrow" },
     { name = "pydantic" },
+    { name = "pyyaml" },
     { name = "tzdata" },
 ]
 
 [package.optional-dependencies]
+api = [
+    { name = "fastapi" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "uvicorn" },
+]
 console = [
     { name = "fastapi" },
     { name = "jinja2" },
@@ -1159,17 +1165,21 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'console'", specifier = ">=0.115" },
     { name = "jinja2", marker = "extra == 'console'", specifier = ">=3.1" },
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=2.17" },
     { name = "numpy", specifier = ">=2.0" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'api'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'console'", specifier = ">=3.2" },
     { name = "pyarrow", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.7" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "tzdata" },
+    { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.30" },
 ]
-provides-extras = ["mlflow", "console"]
+provides-extras = ["mlflow", "console", "api"]
 
 [package.metadata.requires-dev]
 dev = [
