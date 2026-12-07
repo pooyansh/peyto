@@ -13,6 +13,7 @@ from peyto.contracts import Forecaster
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import (
     CalendarSource,
+    CronError,
     DurationLag,
     GridError,
     Lag,
@@ -22,6 +23,7 @@ from peyto.timegrid import (
     format_duration,
     last_complete,
     max_resolved_lag,
+    parse_cron,
     period_starting,
     previous_periods,
     resolve_lag,
@@ -84,10 +86,11 @@ class ValidationReport:
     """All issues of a validation run, in layer order."""
 
     issues: tuple[ValidationIssue, ...]
+    warnings: tuple[ValidationIssue, ...] = ()
 
     @property
     def ok(self) -> bool:
-        """True when no layer found anything."""
+        """True when no layer found an error (warnings do not count)."""
         return not self.issues
 
 
@@ -112,13 +115,48 @@ def validate_spec(
     """
     moment = to_utc(at) if at is not None else DEFAULT_AT
     issues: list[ValidationIssue] = []
+    warnings: list[ValidationIssue] = []
     grid = _layer1_grid(spec, calendars, moment, issues)
+    _layer1_crons(spec, issues)
     plugin = _layer2_params(spec, plugins, issues)
     if plugin is not None:
         _layer3_capabilities(spec, plugin, grid, features, moment, issues)
+        _retrain_warnings(spec, plugin, warnings)
     if features is not None:
         _layer4_features(spec, features, issues)
-    return ValidationReport(issues=tuple(issues))
+    return ValidationReport(issues=tuple(issues), warnings=tuple(warnings))
+
+
+def _layer1_crons(spec: ForecastSpec, issues: list[ValidationIssue]) -> None:
+    """Cron syntax of run rules and retrain rules."""
+    entries = [(f"time.runs[{i}].cron", r.cron) for i, r in enumerate(spec.time.runs)]
+    entries += [(f"retrain[{i}].cron", r.cron) for i, r in enumerate(spec.retrain or [])]
+    for path, expr in entries:
+        if expr is None:
+            continue
+        try:
+            parse_cron(expr)
+        except CronError as exc:
+            issues.append(ValidationIssue(1, path, str(exc)))
+
+
+def _retrain_warnings(
+    spec: ForecastSpec, plugin: type[Forecaster], warnings: list[ValidationIssue]
+) -> None:
+    """Incremental rules on a full-only plugin fall back to full retraining (a warning)."""
+    strategies = getattr(plugin, "retrain_strategies", ("full",))
+    if "incremental" in strategies:
+        return
+    for i, rule in enumerate(spec.retrain or []):
+        if rule.strategy == "incremental":
+            warnings.append(
+                ValidationIssue(
+                    3,
+                    f"retrain[{i}].strategy",
+                    f"plugin {plugin.name} supports only full retraining; "
+                    f"rule {rule.name!r} will run as a full retrain",
+                )
+            )
 
 
 def _layer1_grid(

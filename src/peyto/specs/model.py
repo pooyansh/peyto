@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from peyto.timegrid import TimeConfig
+from peyto.timegrid import Duration, TimeConfig
 
 __all__ = [
     "Actuals",
     "Backtest",
     "ColumnRef",
     "Data",
+    "DecayTrigger",
     "Events",
     "Features",
     "ForecastSpec",
@@ -22,6 +23,7 @@ __all__ = [
     "ModelSpec",
     "Monitoring",
     "Promotion",
+    "RetrainRule",
 ]
 
 _NAME_PATTERN = r"^[a-z][a-z0-9_]{0,40}$"
@@ -127,6 +129,36 @@ class Monitoring(_SpecModel):
     actuals: Actuals
 
 
+class DecayTrigger(_SpecModel):
+    """Fires a retrain when skill stays below a threshold for consecutive origins."""
+
+    skill_below: float
+    for_origins: Annotated[int, Field(ge=1)]
+
+
+class RetrainRule(_SpecModel):
+    """One retraining rule: a strategy plus a cadence (cron, decay trigger, or both)."""
+
+    name: _Name
+    strategy: Literal["full", "incremental"]
+    cron: str | None = None
+    on: DecayTrigger | None = None
+    budget: dict[str, int | float] | None = None
+    replay: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+    window: Literal["all"] | Duration | None = None
+    promotion: Literal["auto", "approve"] = "auto"
+
+    @model_validator(mode="after")
+    def _consistent(self) -> RetrainRule:
+        if self.cron is None and self.on is None:
+            raise ValueError("at least one of 'cron' or 'on' is required")
+        if self.strategy == "full" and (self.budget is not None or self.replay is not None):
+            raise ValueError("'budget' and 'replay' apply to incremental rules only")
+        if self.strategy == "incremental" and self.window is not None:
+            raise ValueError("'window' applies to full rules only")
+        return self
+
+
 class ForecastSpec(_SpecModel):
     """A registered forecast definition: data, time, model, horizon and evaluation."""
 
@@ -144,3 +176,12 @@ class ForecastSpec(_SpecModel):
     backtest: Backtest
     promotion: Promotion = Field(default_factory=Promotion)
     monitoring: Monitoring
+    retrain: list[RetrainRule] | None = None
+
+    @model_validator(mode="after")
+    def _unique_retrain_names(self) -> ForecastSpec:
+        names = [r.name for r in self.retrain or []]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise ValueError(f"retrain rule names must be unique, duplicated: {dupes}")
+        return self

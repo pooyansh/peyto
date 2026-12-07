@@ -2,6 +2,7 @@
 
 from peyto.timegrid.calendar import CalendarGrid, CalendarSource, InMemoryCalendarSource
 from peyto.timegrid.config import RunRule, TimeConfig
+from peyto.timegrid.cron import CronError, CronSchedule, cron_times, parse_cron
 from peyto.timegrid.days import weekdays
 from peyto.timegrid.durations import Duration, format_duration, parse_duration
 from peyto.timegrid.fixed import FixedGrid
@@ -30,6 +31,8 @@ __all__ = [
     "DAY",
     "CalendarGrid",
     "CalendarSource",
+    "CronError",
+    "CronSchedule",
     "Duration",
     "DurationLag",
     "FixedGrid",
@@ -43,12 +46,14 @@ __all__ = [
     "TimeConfig",
     "TimeGrid",
     "build_grid",
+    "cron_times",
     "deadline_for",
     "format_duration",
     "last_complete",
     "local_midnight",
     "max_resolved_lag",
     "next_periods",
+    "parse_cron",
     "parse_duration",
     "period_starting",
     "previous_periods",

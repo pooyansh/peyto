@@ -1,7 +1,396 @@
-"""Router for the spec and time-preview routes (filled in by Task 4.4). No endpoints yet."""
+"""Spec routes: validate, register, read, and time previews (origins, run times, schedules)."""
 
-from fastapi import APIRouter
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from typing import Annotated, Any
+
+import psycopg
+import yaml
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
+
+from peyto.api.deps import MODELER, VIEWER, Principal, get_conn, require_role
+from peyto.api.schemas import Page
+from peyto.plugins.discovery import discover_plugins
+from peyto.specs.calendars import PostgresCalendarSource
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecInvalid, SpecNotFound, SpecStore, SpecVersion, parse_spec_yaml
+from peyto.specs.validation import ValidationIssue, ValidationReport, validate_spec
+from peyto.timegrid import (
+    GridError,
+    TimeGrid,
+    build_grid,
+    cron_times,
+    require_aware,
+    run_times,
+    to_utc,
+)
 
 __all__ = ["router"]
 
 router = APIRouter()
+_STORE = SpecStore()
+
+DEFAULT_PAGE = 50
+MAX_PAGE = 200
+MAX_ORIGINS = 1000
+MAX_RUN_TIMES = 1000
+MAX_ORIGIN_WINDOW = timedelta(days=366)
+MAX_RUN_WINDOW = timedelta(days=31)
+TICK_CRON = "* * * * *"
+TICK_TIMEZONE = "UTC"
+
+
+class IssueOut(BaseModel):
+    """One validation finding."""
+
+    layer: int
+    path: str
+    message: str
+
+
+class ValidationOut(BaseModel):
+    """Result of a dry-run validation."""
+
+    valid: bool
+    errors: list[IssueOut]
+    warnings: list[IssueOut]
+
+
+class Registered(BaseModel):
+    """Result of registering a spec."""
+
+    name: str
+    version: int
+    content_hash: str
+    created: bool
+
+
+class SpecSummary(BaseModel):
+    """A stored spec version without its content."""
+
+    name: str
+    version: int
+    content_hash: str
+    submitted_by: str | None
+    created_at: datetime
+
+
+class SpecDetail(SpecSummary):
+    """A stored spec version with its content."""
+
+    content: dict[str, Any]
+
+
+class OriginsOut(Page[datetime]):
+    """Period starts of a spec's grid."""
+
+
+class RuleTimes(BaseModel):
+    """Due instants (UTC) of one run rule."""
+
+    name: str
+    kind: str
+    times: list[datetime]
+    truncated: bool = False
+
+
+class ScheduleEntry(BaseModel):
+    """A scheduler-neutral cron entry; ``tick`` entries are fired every minute."""
+
+    spec: str
+    name: str
+    cron: str
+    timezone: str
+    steps: list[str]
+    tick: bool
+    kind: str = Field(description="'run' or 'retrain'")
+
+
+def _issues(items: Sequence[ValidationIssue]) -> list[IssueOut]:
+    return [IssueOut(layer=i.layer, path=i.path, message=i.message) for i in items]
+
+
+def _report_out(report: ValidationReport) -> ValidationOut:
+    return ValidationOut(
+        valid=report.ok, errors=_issues(report.issues), warnings=_issues(report.warnings)
+    )
+
+
+def _structure_issues(exc: ValidationError) -> list[IssueOut]:
+    return [
+        IssueOut(layer=1, path=".".join(str(p) for p in e["loc"]), message=e["msg"])
+        for e in exc.errors()
+    ]
+
+
+def _invalid(errors: list[IssueOut], warnings: list[IssueOut] | None = None) -> JSONResponse:
+    body = {
+        "detail": "spec is invalid",
+        "reasons": [f"{e.path}: {e.message}" for e in errors],
+        "errors": [e.model_dump() for e in errors],
+        "warnings": [w.model_dump() for w in warnings or []],
+    }
+    return JSONResponse(status_code=422, content=body)
+
+
+async def spec_document(request: Request) -> dict[str, Any]:
+    """The request body as a mapping: YAML for ``Content-Type: *yaml*``, otherwise JSON."""
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    ctype = request.headers.get("content-type", "")
+    try:
+        loaded = parse_spec_yaml(raw) if "yaml" in ctype else json.loads(raw)
+    except (yaml.YAMLError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=f"body is not valid spec text: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise HTTPException(status_code=422, detail="spec body must be a mapping")
+    return loaded
+
+
+def _to_summary(v: SpecVersion) -> SpecSummary:
+    return SpecSummary(
+        name=v.name,
+        version=v.version,
+        content_hash=v.content_hash.hex(),
+        submitted_by=v.submitted_by,
+        created_at=v.created_at,
+    )
+
+
+def _to_detail(v: SpecVersion) -> SpecDetail:
+    return SpecDetail(**_to_summary(v).model_dump(), content=v.content)
+
+
+def _get(conn: psycopg.Connection[Any], name: str, version: int | None = None) -> SpecVersion:
+    try:
+        found = _STORE.get(conn, name, version)
+    except SpecNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    conn.rollback()
+    return found
+
+
+def _grid_of(conn: psycopg.Connection[Any], spec: ForecastSpec) -> TimeGrid:
+    try:
+        grid = build_grid(spec.time.grid, spec.time.timezone, PostgresCalendarSource(conn))
+    except (GridError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"spec grid cannot be built: {exc}") from exc
+    conn.rollback()
+    return grid
+
+
+def _window(start: datetime, end: datetime, limit: timedelta) -> tuple[datetime, datetime]:
+    try:
+        require_aware(start, end)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail="start and end must carry a UTC offset"
+        ) from exc
+    start, end = to_utc(start), to_utc(end)
+    if end <= start:
+        raise HTTPException(status_code=422, detail="end must be after start")
+    if end - start > limit:
+        raise HTTPException(status_code=422, detail=f"window is limited to {limit.days} days")
+    return start, end
+
+
+@router.post("/specs:validate", response_model=ValidationOut)
+def validate_only(
+    document: dict[str, Any] = Depends(spec_document),
+    _: Principal = Depends(require_role(MODELER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> ValidationOut:
+    """Dry run of all validation layers; nothing is written."""
+    try:
+        spec = ForecastSpec.model_validate(document)
+    except ValidationError as exc:
+        return ValidationOut(valid=False, errors=_structure_issues(exc), warnings=[])
+    report = validate_spec(spec, plugins=discover_plugins(), calendars=PostgresCalendarSource(conn))
+    conn.rollback()
+    return _report_out(report)
+
+
+@router.post("/specs", response_model=Registered, status_code=201)
+def register(
+    document: dict[str, Any] = Depends(spec_document),
+    principal: Principal = Depends(require_role(MODELER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> Registered | JSONResponse:
+    """Register a spec: 201 for a new version, 200 when identical content already exists."""
+    try:
+        spec = ForecastSpec.model_validate(document)
+    except ValidationError as exc:
+        return _invalid(_structure_issues(exc))
+    plugins = discover_plugins()
+    calendars = PostgresCalendarSource(conn)
+    try:
+        report = validate_spec(spec, plugins=plugins, calendars=calendars)
+        if not report.ok:
+            raise SpecInvalid(report)
+        version = _STORE.register(
+            conn, spec, submitted_by=principal.name, plugins=plugins, calendars=calendars
+        )
+        # Created iff the version was written just now (idempotent hits return an older row).
+        created = version.created_at >= _transaction_start(conn)
+        conn.commit()
+    except SpecInvalid as exc:
+        conn.rollback()
+        return _invalid(_issues(exc.report.issues), _issues(exc.report.warnings))
+    out = Registered(
+        name=version.name,
+        version=version.version,
+        content_hash=version.content_hash.hex(),
+        created=created,
+    )
+    if created:
+        return out
+    return JSONResponse(status_code=200, content=out.model_dump())
+
+
+def _transaction_start(conn: psycopg.Connection[Any]) -> datetime:
+    row = conn.execute("SELECT transaction_timestamp()").fetchone()
+    assert row is not None
+    started: datetime = row[0]
+    return started
+
+
+@router.get("/specs", response_model=Page[SpecSummary])
+def list_specs(
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = DEFAULT_PAGE,
+    cursor: str | None = None,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> Page[SpecSummary]:
+    """Latest version of every spec, by name, keyset-paged on the name."""
+    everything = _STORE.list(conn)
+    conn.rollback()
+    rest = [v for v in everything if cursor is None or v.name > cursor]
+    page = rest[:limit]
+    more = len(rest) > limit
+    return Page(items=[_to_summary(v) for v in page], next_cursor=page[-1].name if more else None)
+
+
+@router.get("/specs/{name}", response_model=SpecDetail)
+def get_spec(
+    name: str,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> SpecDetail:
+    """The latest version of a spec."""
+    return _to_detail(_get(conn, name))
+
+
+@router.get("/specs/{name}/versions/{version}", response_model=SpecDetail)
+def get_spec_version(
+    name: str,
+    version: int,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> SpecDetail:
+    """One stored version of a spec."""
+    return _to_detail(_get(conn, name, version))
+
+
+@router.get("/specs/{name}/origins", response_model=OriginsOut)
+def origins(
+    name: str,
+    start: datetime,
+    end: datetime,
+    cursor: datetime | None = None,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> OriginsOut:
+    """Period starts of the spec's grid in ``[start, end)``, at most 1000 per page."""
+    start, end = _window(start, end, MAX_ORIGIN_WINDOW)
+    spec = _get(conn, name).to_spec()
+    grid = _grid_of(conn, spec)
+    first = to_utc(cursor) if cursor is not None else start
+    starts = [p.start for p in grid.periods(first, end) if first <= p.start < end]
+    page = starts[:MAX_ORIGINS]
+    more = len(starts) > MAX_ORIGINS
+    return OriginsOut(items=page, next_cursor=starts[MAX_ORIGINS].isoformat() if more else None)
+
+
+def _rule_times(
+    spec: ForecastSpec, grid: TimeGrid, start: datetime, end: datetime
+) -> list[RuleTimes]:
+    out: list[RuleTimes] = []
+    for rule in spec.time.runs:
+        if rule.cron is not None:
+            times = cron_times(rule.cron, spec.time.timezone, start, end, limit=MAX_RUN_TIMES + 1)
+            kind = "cron"
+        else:
+            times = run_times(grid, spec.time.data_lag, start, end)
+            kind = "period"
+        out.append(
+            RuleTimes(
+                name=rule.name,
+                kind=kind,
+                times=list(times[:MAX_RUN_TIMES]),
+                truncated=len(times) > MAX_RUN_TIMES,
+            )
+        )
+    return out
+
+
+@router.get("/specs/{name}/run_times", response_model=list[RuleTimes])
+def spec_run_times(
+    name: str,
+    start: datetime,
+    end: datetime,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> list[RuleTimes]:
+    """Due instants (UTC) of every run rule in ``[start, end)``; window at most 31 days."""
+    start, end = _window(start, end, MAX_RUN_WINDOW)
+    spec = _get(conn, name).to_spec()
+    grid = _grid_of(conn, spec)
+    return _rule_times(spec, grid, start, end)
+
+
+def _schedule_entries(spec: ForecastSpec) -> list[ScheduleEntry]:
+    name = spec.metadata.name
+    entries: list[ScheduleEntry] = []
+    for rule in spec.time.runs:
+        tick = rule.cron is None  # on: period -> the scheduler ticks every minute
+        entries.append(
+            ScheduleEntry(
+                spec=name,
+                name=rule.name,
+                cron=TICK_CRON if rule.cron is None else rule.cron,
+                timezone=TICK_TIMEZONE if tick else spec.time.timezone,
+                steps=list(rule.steps),
+                tick=tick,
+                kind="run",
+            )
+        )
+    for retrain in spec.retrain or []:
+        if retrain.cron is None:  # decay triggers are fired by monitoring, not a scheduler
+            continue
+        entries.append(
+            ScheduleEntry(
+                spec=name,
+                name=retrain.name,
+                cron=retrain.cron,
+                timezone=spec.time.timezone,
+                steps=["retrain"],
+                tick=False,
+                kind="retrain",
+            )
+        )
+    return entries
+
+
+@router.get("/schedules", response_model=list[ScheduleEntry])
+def schedules(
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> list[ScheduleEntry]:
+    """Run and retrain cron rules of every spec's latest version, in a scheduler-neutral form."""
+    latest = _STORE.list(conn)
+    conn.rollback()
+    return [e for v in latest for e in _schedule_entries(v.to_spec())]

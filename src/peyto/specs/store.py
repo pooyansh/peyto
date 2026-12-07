@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,7 @@ __all__ = [
     "canonical_json",
     "content_hash",
     "load_spec_yaml",
+    "parse_spec_yaml",
 ]
 
 SUB_DAILY_AHEAD = timedelta(days=7)
@@ -71,7 +73,10 @@ class SpecVersion:
 
 
 def _content(spec: ForecastSpec) -> dict[str, Any]:
-    return spec.model_dump(mode="json", by_alias=True)
+    # Unset optional blocks are omitted so adding a new optional field never changes the
+    # hash (and so the version) of specs registered before it existed.
+    exclude = {"retrain"} if spec.retrain is None else None
+    return spec.model_dump(mode="json", by_alias=True, exclude=exclude)
 
 
 def canonical_json(spec: ForecastSpec) -> str:
@@ -84,6 +89,24 @@ def content_hash(spec: ForecastSpec) -> bytes:
     return hashlib.sha256(canonical_json(spec).encode("utf-8")).digest()
 
 
+class _SpecYamlLoader(yaml.SafeLoader):
+    """YAML 1.2-style booleans: only true/false, so the spec key ``on`` stays a string."""
+
+
+_SpecYamlLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_SpecYamlLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF")
+)
+
+
+def parse_spec_yaml(text: str) -> Any:
+    """Parse spec YAML (``on:`` stays the string key ``on``, not a boolean)."""
+    return yaml.load(text, Loader=_SpecYamlLoader)
+
+
 def load_spec_yaml(text: str) -> ForecastSpec:
     """Parse spec YAML into a model.
 
@@ -91,7 +114,7 @@ def load_spec_yaml(text: str) -> ForecastSpec:
         ValueError: If the YAML is not a mapping or fails model validation (pydantic's
             ValidationError is a ValueError).
     """
-    loaded = yaml.safe_load(text)
+    loaded = parse_spec_yaml(text)
     if not isinstance(loaded, dict):
         raise ValueError("spec YAML must be a mapping")
     return ForecastSpec.model_validate(loaded)

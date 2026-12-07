@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import timedelta
 from typing import Any
 
@@ -168,3 +169,66 @@ def test_events_adjustment_accepted(doc_dict: dict[str, Any]) -> None:
 def test_lags_source_store_accepted(doc_dict: dict[str, Any]) -> None:
     _set(doc_dict, "data.features.lags.source", "store")
     assert ForecastSpec.model_validate(doc_dict).data.features.lags.source == "store"
+
+
+# --- retrain rules -----------------------------------------------------------------------
+
+
+def _with_retrain(spec_dict: dict[str, Any], *rules: dict[str, Any]) -> dict[str, Any]:
+    d = copy.deepcopy(spec_dict)
+    d["retrain"] = list(rules)
+    return d
+
+
+def test_retrain_doc_example_validates(spec_dict: dict[str, Any]) -> None:
+    d = _with_retrain(
+        spec_dict,
+        {
+            "name": "refresh",
+            "strategy": "incremental",
+            "cron": "0 2 * * *",
+            "budget": {"epochs": 3},
+            "replay": 0.2,
+            "promotion": "auto",
+        },
+        {"name": "rebuild", "strategy": "full", "cron": "0 3 * * 0", "window": "all"},
+        {
+            "name": "on_decay",
+            "strategy": "full",
+            "window": "730d",
+            "promotion": "approve",
+            "on": {"skill_below": 0.0, "for_origins": 3},
+        },
+    )
+    spec = ForecastSpec.model_validate(d)
+    assert [r.name for r in spec.retrain or []] == ["refresh", "rebuild", "on_decay"]
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"name": "r", "strategy": "full"},  # no cron and no trigger
+        {"name": "r", "strategy": "full", "cron": "0 3 * * 0", "budget": {"epochs": 1}},
+        {"name": "r", "strategy": "full", "cron": "0 3 * * 0", "replay": 0.1},
+        {"name": "r", "strategy": "incremental", "cron": "0 3 * * 0", "window": "all"},
+        {"name": "r", "strategy": "incremental", "cron": "0 3 * * 0", "replay": 1.5},
+        {"name": "r", "strategy": "partial", "cron": "0 3 * * 0"},
+        {"name": "r", "strategy": "full", "on": {"skill_below": 0.0, "for_origins": 0}},
+        {"name": "r", "strategy": "full", "cron": "0 3 * * 0", "extra": 1},
+    ],
+)
+def test_retrain_rule_rejects_invalid(spec_dict: dict[str, Any], rule: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        ForecastSpec.model_validate(_with_retrain(spec_dict, rule))
+
+
+def test_retrain_names_must_be_unique(spec_dict: dict[str, Any]) -> None:
+    rule = {"name": "r", "strategy": "full", "cron": "0 3 * * 0"}
+    with pytest.raises(ValueError, match="unique"):
+        ForecastSpec.model_validate(_with_retrain(spec_dict, rule, rule))
+
+
+def test_spec_without_retrain_hashes_as_before(spec_dict: dict[str, Any]) -> None:
+    from peyto.specs.store import canonical_json
+
+    assert "retrain" not in canonical_json(ForecastSpec.model_validate(spec_dict))

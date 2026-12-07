@@ -377,3 +377,56 @@ def test_issue_is_frozen() -> None:
 def test_report_ok_property() -> None:
     assert ValidationReport(issues=()).ok
     assert not ValidationReport(issues=(ValidationIssue(1, "p", "m"),)).ok
+
+
+# --- retrain rules and cron syntax --------------------------------------------------------
+
+
+def _retrain(spec_dict: dict[str, Any], **rule: Any) -> dict[str, Any]:
+    d = {**spec_dict, "retrain": [{"name": "refresh", "strategy": "incremental", **rule}]}
+    return d
+
+
+def test_incremental_rule_on_full_only_plugin_is_a_warning(
+    check: Check, spec_dict: dict[str, Any]
+) -> None:
+    report = check(_retrain(spec_dict, cron="0 2 * * *"))
+    assert report.ok
+    assert [(w.path, w.message) for w in report.warnings] == [
+        (
+            "retrain[0].strategy",
+            "plugin seasonal_naive supports only full retraining; "
+            "rule 'refresh' will run as a full retrain",
+        )
+    ]
+
+
+def test_full_rule_on_full_only_plugin_has_no_warning(
+    check: Check, spec_dict: dict[str, Any]
+) -> None:
+    d = {**spec_dict, "retrain": [{"name": "r", "strategy": "full", "cron": "0 2 * * *"}]}
+    report = check(d)
+    assert report.ok and not report.warnings
+
+
+def test_incremental_rule_on_incremental_plugin_has_no_warning(
+    check: Check, spec_dict: dict[str, Any], plugins: dict[str, type[Forecaster]]
+) -> None:
+    class Inc(SeasonalNaive):
+        retrain_strategies: ClassVar[tuple[str, ...]] = ("full", "incremental")
+
+    report = check(
+        _retrain(spec_dict, cron="0 2 * * *"), plugins={**plugins, "seasonal_naive": Inc}
+    )
+    assert report.ok and not report.warnings
+
+
+def test_invalid_retrain_cron_is_a_layer1_error(check: Check, spec_dict: dict[str, Any]) -> None:
+    report = check(_retrain(spec_dict, cron="0 2 * *"))
+    assert [(i.layer, i.path) for i in report.issues] == [(1, "retrain[0].cron")]
+
+
+def test_invalid_run_rule_cron_is_a_layer1_error(check: Check, spec_dict: dict[str, Any]) -> None:
+    spec_dict["time"]["runs"][1]["cron"] = "99 * * * *"
+    report = check(spec_dict)
+    assert [(i.layer, i.path) for i in report.issues] == [(1, "time.runs[1].cron")]
