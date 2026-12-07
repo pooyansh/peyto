@@ -41,6 +41,8 @@ class Job:
     model_version: int | None
     pin_as_of: bool
     not_before: datetime | None
+    spec_version: int | None = None
+    submitted_by: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Job:
@@ -61,6 +63,8 @@ class Job:
             model_version=row["model_version"],
             pin_as_of=row["pin_as_of"],
             not_before=row["not_before"],
+            spec_version=row.get("spec_version"),
+            submitted_by=row.get("submitted_by"),
         )
 
 

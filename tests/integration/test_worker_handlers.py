@@ -1,0 +1,216 @@
+"""backtest, train and predict handlers against a real queue, registry and publish path."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from api_job_support import AT, register_model, spec_content
+from psycopg.rows import dict_row
+from testcontainers.community.postgres import PostgresContainer
+
+from peyto.features import InMemoryFeatureSource
+from peyto.plugins.discovery import discover_plugins
+from peyto.registry import FilesystemRegistry
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecStore
+from peyto.testing.synthetic import make_inputs
+from peyto.timegrid import FixedGrid, last_complete
+from peyto.worker.context import WorkerContext
+from peyto.worker.loop import run_once
+
+pytestmark = pytest.mark.integration
+
+Db = dict[str, psycopg.Connection[Any]]
+APP_DB = "forecast_app"
+DATASET = "target_daily"
+GRID = FixedGrid(timedelta(minutes=10), "UTC")
+DATA_LAG = timedelta(hours=1)
+ORIGIN = last_complete(GRID, AT, DATA_LAG).start
+LOADED = datetime(2020, 1, 1, tzinfo=UTC)  # before any real claim, so as_of always sees it
+N_SERIES = 2
+HORIZON = 10
+N_ORIGINS = 6
+N_CELLS = N_ORIGINS * N_SERIES * HORIZON
+
+
+@dataclass
+class Env:
+    db: Db
+    container: PostgresContainer
+    tmp_path: Path
+    spec: str
+    registry_root: Path
+    features: InMemoryFeatureSource
+    insert_job: Callable[..., UUID]
+
+    def ctx(self, user: str, worker_id: str = "w1") -> WorkerContext:
+        container = self.container
+
+        def connect() -> psycopg.Connection[Any]:
+            return psycopg.connect(
+                host=container.get_container_host_ip(),
+                port=int(container.get_exposed_port(5432)),
+                user=user,
+                dbname=APP_DB,
+                autocommit=True,
+            )
+
+        return WorkerContext(
+            connect=connect,
+            features=self.features,
+            registry=FilesystemRegistry(self.registry_root),
+            image_tag="img:test",
+            workdir=self.tmp_path / "work",
+            worker_id=worker_id,
+        )
+
+    def job(self, db_key: str = "api", **overrides: Any) -> UUID:
+        values: dict[str, Any] = {"spec_name": self.spec, "spec_version": 1, "origin": ORIGIN}
+        values.update(overrides)
+        return self.insert_job(self.db[db_key], **values)
+
+    def run(self, queue: str, user: str) -> bool:
+        return run_once(self.ctx(user), queue)
+
+    def row(self, job_id: UUID) -> dict[str, Any]:
+        with self.db["super"].cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT * FROM core.jobs WHERE id = %s", (job_id,))
+            found = cur.fetchone()
+        assert found is not None
+        return found
+
+    def scalar(self, query: str, *params: Any) -> Any:
+        found = self.db["super"].execute(query, params).fetchone()
+        assert found is not None
+        return found[0]
+
+    def backtest(self) -> UUID:
+        job_id = self.job(kind="backtest", queue="experiment")
+        assert self.run("experiment", "exp_role")
+        assert self.row(job_id)["state"] == "SUCCEEDED", self.row(job_id)["error"]
+        return job_id
+
+    def train(self, **payload: Any) -> UUID:
+        job_id = self.job(
+            kind="train", queue="experiment", payload=psycopg.types.json.Jsonb(payload)
+        )
+        assert self.run("experiment", "exp_role")
+        return job_id
+
+
+def _history(*, stale_series: str | None = None) -> Any:
+    table = make_inputs(GRID, n_series=N_SERIES, n_periods=200, at=AT, data_lag=DATA_LAG).history
+    if stale_series is None:
+        return table
+    keep = [
+        not (s == stale_series and ds >= ORIGIN)
+        for s, ds in zip(table["series_id"].to_pylist(), table["ds"].to_pylist(), strict=True)
+    ]
+    return table.filter(keep)
+
+
+def _make_env(
+    db: Db,
+    container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+    *,
+    content_edit: Callable[[dict[str, Any]], None] | None = None,
+    stale_series: str | None = None,
+) -> Env:
+    name = f"w_{uuid4().hex[:10]}"
+    content = spec_content(name)
+    if content_edit is not None:
+        content_edit(content)
+    SpecStore().register(
+        db["api"],
+        ForecastSpec.model_validate(content),
+        submitted_by="alice",
+        plugins=discover_plugins(),
+        at=AT,
+    )
+    features = InMemoryFeatureSource()
+    features.add(DATASET, _history(stale_series=stale_series), LOADED)
+    return Env(db, container, tmp_path, name, tmp_path / "reg", features, insert_job)
+
+
+@pytest.fixture
+def env(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+) -> Env:
+    return _make_env(db, postgres_container, tmp_path, insert_job)
+
+
+# -- backtest ---------------------------------------------------------------------------------
+
+
+def test_backtest_writes_cells_and_summary_and_succeeds(env: Env) -> None:
+    job_id = env.backtest()
+    cells = env.scalar(
+        "SELECT count(*) FROM forecast.backtest_cells WHERE job_id = %s AND scored = 'candidate'",
+        job_id,
+    )
+    bench = env.scalar(
+        "SELECT count(*) FROM forecast.backtest_cells WHERE job_id = %s AND scored = 'benchmark'",
+        job_id,
+    )
+    assert (cells, bench) == (N_CELLS, N_CELLS)
+    with env.db["super"].cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM forecast.backtests WHERE job_id = %s", (job_id,))
+        summary = cur.fetchone()
+    assert summary is not None
+    assert summary["spec"] == env.spec
+    assert summary["spec_version"] == 1
+    assert summary["plugin"] == "seasonal_naive"
+    assert len(summary["origins"]) == N_ORIGINS
+    assert summary["origins"][-1] == ORIGIN - (HORIZON) * timedelta(minutes=10)
+    assert {"wape", "skill_vs_snaive", "coverage80", "mae"} <= set(summary["metrics"])
+    assert summary["champion_version"] is None
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert manifest["backtest"]["origins"] == N_ORIGINS
+
+
+def test_backtest_scores_the_current_champion_without_refitting(env: Env, tmp_path: Path) -> None:
+    version = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    job_id = env.backtest()
+    champ = env.scalar(
+        "SELECT count(*) FROM forecast.backtest_cells WHERE job_id = %s AND scored = 'champion'",
+        job_id,
+    )
+    assert champ == N_CELLS
+    row = (
+        env.db["super"]
+        .execute(
+            "SELECT champion_version, champion_metrics FROM forecast.backtests WHERE job_id = %s",
+            (job_id,),
+        )
+        .fetchone()
+    )
+    assert row is not None
+    assert row[0] == version
+    assert "wape" in row[1]
+
+
+def test_backtest_without_history_fails_with_message(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+) -> None:
+    env = _make_env(db, postgres_container, tmp_path, insert_job)
+    env.features = InMemoryFeatureSource()
+    job_id = env.job(kind="backtest", queue="experiment")
+    env.run("experiment", "exp_role")
+    row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert "no observations" in row["error"]
