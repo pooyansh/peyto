@@ -340,3 +340,145 @@ def test_train_failed_incremental_is_retried_as_full(
     tags = _tags(env, 2)
     assert tags["retrain_strategy"] == "full"
     assert tags["fallback_reason"] == "incremental_failed: RuntimeError"
+
+
+# -- predict ----------------------------------------------------------------------------------
+
+
+def _trained(env: Env) -> int:
+    env.backtest()
+    env.train()
+    return 1
+
+
+def _predict(env: Env, **overrides: Any) -> UUID:
+    job_id = env.job(kind="predict", queue="inference", model_version=1, **overrides)
+    assert env.run("inference", "inf_role")
+    return job_id
+
+
+def test_predict_official_publishes_horizon_times_series_and_ledger_row(env: Env) -> None:
+    _trained(env)
+    job_id = _predict(env)
+    assert env.row(job_id)["state"] == "SUCCEEDED", env.row(job_id)["error"]
+    n_rows = env.scalar("SELECT count(*) FROM forecast.forecasts WHERE spec = %s", env.spec)
+    assert n_rows == HORIZON * N_SERIES
+    ledger = (
+        env.db["super"]
+        .execute(
+            "SELECT job_id, model_version, n_rows FROM forecast.published"
+            " WHERE spec = %s AND origin = %s",
+            (env.spec, ORIGIN),
+        )
+        .fetchall()
+    )
+    assert ledger == [(job_id, 1, HORIZON * N_SERIES)]
+    row = (
+        env.db["super"]
+        .execute(
+            "SELECT min(h), max(h), count(q10), count(q90) FROM forecast.forecasts WHERE spec = %s",
+            (env.spec,),
+        )
+        .fetchone()
+    )
+    assert row == (1, HORIZON, HORIZON * N_SERIES, HORIZON * N_SERIES)
+
+
+def test_predict_official_twice_fails_already_published(env: Env) -> None:
+    _trained(env)
+    _predict(env)
+    second = _predict(env)
+    row = env.row(second)
+    assert row["state"] == "FAILED"
+    assert "already published" in row["error"]
+    assert env.scalar("SELECT count(*) FROM forecast.forecasts WHERE spec = %s", env.spec) == (
+        HORIZON * N_SERIES
+    )
+
+
+def test_predict_adhoc_writes_adhoc_forecasts_only(env: Env) -> None:
+    _trained(env)
+    job_id = _predict(env, purpose="adhoc")
+    assert env.row(job_id)["state"] == "SUCCEEDED", env.row(job_id)["error"]
+    assert (
+        env.scalar(
+            "SELECT count(*) FROM forecast.adhoc_forecasts WHERE job_id = %s AND purpose = 'adhoc'",
+            job_id,
+        )
+        == HORIZON * N_SERIES
+    )
+    assert env.scalar("SELECT count(*) FROM forecast.forecasts WHERE spec = %s", env.spec) == 0
+
+
+def test_predict_without_pinned_version_fails(env: Env) -> None:
+    job_id = env.job(kind="predict", queue="inference")
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert (row["state"], row["error"]) == ("FAILED", "no model version pinned")
+
+
+def test_predict_unknown_version_fails_with_reason(env: Env) -> None:
+    job_id = env.job(kind="predict", queue="inference", model_version=7)
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert "version 7" in row["error"]
+
+
+def _stale_env(
+    db: Db, container: PostgresContainer, tmp_path: Path, insert_job: Callable[..., UUID]
+) -> Env:
+    def long_deadline(content: dict[str, Any]) -> None:
+        content["time"]["runs"][0]["deadline"] = "3650d"  # keeps the defer window open
+
+    return _make_env(
+        db, container, tmp_path, insert_job, content_edit=long_deadline, stale_series="s1"
+    )
+
+
+def test_predict_stale_history_defers_while_deadline_allows(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+) -> None:
+    env = _stale_env(db, postgres_container, tmp_path, insert_job)
+    job_id = env.job(kind="predict", queue="inference", model_version=1)
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert row["state"] == "PENDING"
+    assert row["deferrals"] == 1
+    assert row["not_before"] is not None
+    assert row["error"] == "stale history"
+    assert env.scalar("SELECT count(*) FROM forecast.forecasts WHERE spec = %s", env.spec) == 0
+
+
+def test_predict_stale_history_with_pinned_as_of_fails(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+) -> None:
+    env = _stale_env(db, postgres_container, tmp_path, insert_job)
+    job_id = env.job(kind="predict", queue="inference", model_version=1, pin_as_of=True, as_of=AT)
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert row["error"] == "stale history: s1"
+
+
+def test_predict_stale_history_after_deadline_fails(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+) -> None:
+    # An origin a month back has no history and a deadline long past: defer is refused.
+    env = _make_env(db, postgres_container, tmp_path, insert_job)
+    old = ORIGIN - timedelta(days=30)
+    job_id = env.job(kind="predict", queue="inference", model_version=1, origin=old)
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert row["error"].startswith("stale history")
+    assert row["deferrals"] == 0
