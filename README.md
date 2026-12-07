@@ -103,7 +103,7 @@ peyto is in **early development**: the foundations are built and the end-to-end 
 | ✅ | Postgres job queue with fenced leases, chains and tick collapse | M2 |
 | ✅ | Exactly-once publishing with a (spec, origin) ledger | M3 |
 | ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
-| 🚧 | Spec validation and the HTTP control-plane API | M4 |
+| ✅ | Specs with validation and retrain rules, and the HTTP control-plane API (API keys and roles) | M4 |
 | ✅ | Lightweight read-only web console | |
 | 📋 | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
 | 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
