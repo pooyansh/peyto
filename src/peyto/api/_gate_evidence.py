@@ -1,21 +1,24 @@
 """Assemble promotion-gate evidence for a registered model version (private to the API).
 
-This module is the single seam M6 replaces. Today nothing records backtest results as a
-platform run, so the evidence is read from what registration leaves on the version:
+This module is the single seam between the gate and the evidence a version carries. The
+train worker (``peyto.worker.handlers.train``) records the backtest evidence as version
+metrics and tags, copied from the successful ``forecast.backtests`` row it links to:
 
-Placeholder sources (until M6 workers record backtest evidence)
+Sources recorded by the train handler
     * Backtest scores come from the version's registry *metrics* (filesystem ``version.json``
       ``metrics``; MLflow run metrics): ``skill_vs_snaive``, ``wape`` and optionally
       ``event_window_error`` and ``coverage80``.
     * Backtest identity comes from version *tags*: ``backtest_state`` (must be ``SUCCEEDED``;
       absent means no backtest), ``backtest_spec_version`` and ``backtest_config_hash``
-      (default to the version's own ``spec_version`` / ``spec_hash`` tags).
+      (default to the version's own ``spec_version`` / ``spec_hash`` tags). The train handler
+      sets ``spec_hash`` to the backtest config hash so the two match by construction.
     * Conformance comes from the ``conformance`` tag (``passed`` is the only passing value);
       it is never run per request.
     * The author is the ``submitted_by`` tag, else the spec version's ``submitted_by``.
     * The champion is re-scored from its own recorded metrics (``wape``,
       ``event_window_error``), not re-run on the challenger's origins; a champion without a
       recorded ``wape`` gets ``nan`` so the comparison fails instead of passing silently.
+      (A champion registered by the train handler carries its own backtest metrics.)
 
 Genuine sources: plugin installation (:func:`peyto.registry.runnable` against the installed
 plugins), manifest tags, and the gate config / events / quantiles from the stored spec.

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Self
 from uuid import UUID, uuid4
 
 import psycopg
@@ -15,8 +15,11 @@ from api_job_support import AT, register_model, spec_content
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
+from peyto.api._gate_evidence import assemble_evidence
 from peyto.features import InMemoryFeatureSource
 from peyto.plugins.discovery import discover_plugins
+from peyto.plugins.seasonal_naive import SeasonalNaive
+from peyto.promotion.gate import evaluate as gate_evaluate
 from peyto.registry import FilesystemRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
@@ -214,3 +217,126 @@ def test_backtest_without_history_fails_with_message(
     row = env.row(job_id)
     assert row["state"] == "FAILED"
     assert "no observations" in row["error"]
+
+
+# -- train ------------------------------------------------------------------------------------
+
+
+def _tags(env: Env, version: int) -> dict[str, str]:
+    return dict(FilesystemRegistry(env.registry_root).get_version(env.spec, version).tags)
+
+
+def test_train_registers_v1_with_gate_tags_and_metrics(env: Env) -> None:
+    backtest_id = env.backtest()
+    train_id = env.job(
+        kind="train",
+        queue="experiment",
+        submitted_by="alice",
+        depends_on=[backtest_id],
+    )
+    env.run("experiment", "exp_role")
+    assert env.row(train_id)["state"] == "SUCCEEDED", env.row(train_id)["error"]
+
+    registry = FilesystemRegistry(env.registry_root)
+    assert [v.number for v in registry.list_versions(env.spec)] == [1]
+    tags = _tags(env, 1)
+    assert tags["backtest_state"] == "SUCCEEDED"
+    assert tags["backtest_spec_version"] == "1"
+    assert tags["backtest_config_hash"] == tags["spec_hash"]
+    assert tags["conformance"] == "passed"
+    assert tags["submitted_by"] == "alice"
+    assert tags["retrain_strategy"] == "full"
+    assert tags["backtest_run_id"] == str(backtest_id)
+    assert tags["platform_run_id"] == str(
+        env.scalar("SELECT id FROM core.runs WHERE job_id = %s", train_id)
+    )
+    assert tags["image_tag"] == "img:test"
+    assert {"skill_vs_snaive", "wape"} <= set(registry.metrics(env.spec, 1))
+
+
+def test_train_version_passes_gate_backtest_exists_and_loadable(env: Env) -> None:
+    env.backtest()
+    env.train()
+    config, evidence = assemble_evidence(
+        env.db["api"], FilesystemRegistry(env.registry_root), env.spec, 1
+    )
+    result = gate_evaluate(config, evidence, approver=None)
+    status = {c.name: c.status for c in result.checks}
+    assert status["backtest_exists"] == "passed"
+    assert status["loadable_here"] == "passed"
+
+
+def test_train_without_backtest_registers_but_fails_backtest_exists(env: Env) -> None:
+    train_id = env.train()
+    assert env.row(train_id)["state"] == "SUCCEEDED"
+    tags = _tags(env, 1)
+    assert "backtest_state" not in tags
+    registry = FilesystemRegistry(env.registry_root)
+    assert dict(registry.metrics(env.spec, 1)) == {}
+    config, evidence = assemble_evidence(env.db["api"], registry, env.spec, 1)
+    result = gate_evaluate(config, evidence, approver=None)
+    assert {c.name: c.status for c in result.checks}["backtest_exists"] == "failed"
+
+
+def test_train_incremental_on_full_only_plugin_falls_back_to_full(env: Env, tmp_path: Path) -> None:
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)  # a champion exists
+    env.backtest()
+    env.train(strategy="incremental")
+    tags = _tags(env, 2)
+    assert tags["retrain_strategy"] == "full"
+    assert tags["fallback_reason"] == "plugin does not support incremental"
+    assert "parent_version" not in tags
+    assert tags["champion_wape"]
+
+
+def test_train_unknown_strategy_fails_the_job(env: Env) -> None:
+    train_id = env.train(strategy="sideways")
+    row = env.row(train_id)
+    assert row["state"] == "FAILED"
+    assert "unknown retrain strategy" in row["error"]
+
+
+class _Incremental(SeasonalNaive):
+    retrain_strategies: ClassVar[tuple[str, ...]] = ("full", "incremental")
+    calls: ClassVar[list[tuple[int, dict[str, float]]]] = []
+    fail: ClassVar[bool] = False
+
+    def fit_incremental(self, inputs: Any, *, budget: dict[str, float], seed: int | None) -> Self:
+        if type(self).fail:
+            raise RuntimeError("diverged")
+        type(self).calls.append((inputs.history.num_rows, dict(budget)))
+        return self
+
+
+@pytest.fixture
+def incremental_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Incremental]:
+    _Incremental.calls = []
+    _Incremental.fail = False
+    plugins = {"seasonal_naive": _Incremental}
+    monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
+    return _Incremental
+
+
+def test_train_incremental_continues_from_the_champion(
+    env: Env, tmp_path: Path, incremental_plugin: type[_Incremental]
+) -> None:
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    env.backtest()
+    env.train(strategy="incremental", budget={"epochs": 3})
+    tags = _tags(env, 2)
+    assert tags["retrain_strategy"] == "incremental"
+    assert tags["parent_version"] == "1"
+    assert "fallback_reason" not in tags
+    assert incremental_plugin.calls == [(incremental_plugin.calls[0][0], {"epochs": 3})]
+
+
+def test_train_failed_incremental_is_retried_as_full(
+    env: Env, tmp_path: Path, incremental_plugin: type[_Incremental]
+) -> None:
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    incremental_plugin.fail = True
+    env.train(strategy="incremental")
+    tags = _tags(env, 2)
+    assert tags["retrain_strategy"] == "full"
+    assert tags["fallback_reason"] == "incremental_failed: RuntimeError"

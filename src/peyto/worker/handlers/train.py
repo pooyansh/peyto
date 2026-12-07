@@ -1,0 +1,240 @@
+"""train handler: fit, save, register a version and attach the backtest evidence."""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+
+import psycopg
+import pyarrow as pa
+import pyarrow.compute as pc
+from psycopg.rows import dict_row
+
+from peyto.conformance import run_conformance
+from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
+from peyto.jobqueue.client import Lease
+from peyto.jobqueue.lease import LeaseKeeper
+from peyto.registry import RegistrationManifest
+from peyto.retrain import StrategyChoice, choose_strategy
+from peyto.specs.model import ForecastSpec
+from peyto.timegrid import TimeGrid
+from peyto.worker.context import WorkerContext, record_manifest
+from peyto.worker.handlers._util import end_job
+from peyto.worker.inputs import build_inputs
+from peyto.worker.specs import backtest_config_hash, build_plugin, load_job_spec, plugin_class
+
+__all__ = ["handle_train"]
+
+log = logging.getLogger(__name__)
+
+CHAMPION_ALIAS = "champion"
+FEAST_REPO_SHA_NONE = "none"
+DEV_IMAGE_TAG = "dev"
+STRATEGIES = ("full", "incremental")
+_conformance_cache: dict[tuple[str, str], bool] = {}
+
+_EVIDENCE_SQL = (
+    "SELECT b.job_id, b.metrics, b.champion_metrics FROM forecast.backtests b"
+    " JOIN core.jobs j ON j.id = b.job_id AND j.state = 'SUCCEEDED'"
+    " WHERE b.spec = %s AND b.spec_version = %s AND b.config_hash = %s"
+    " {extra} ORDER BY b.created_at DESC LIMIT 1"
+)
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    job_id: Any
+    metrics: dict[str, float]
+    champion_metrics: dict[str, float] | None
+
+
+def _conformance_passed(cls: type[Forecaster]) -> bool:
+    """Run CMP-1 once per plugin class and version in this process."""
+    key = (cls.name, cls.version)
+    if key not in _conformance_cache:
+        _conformance_cache[key] = run_conformance(cls).ok
+    return _conformance_cache[key]
+
+
+def _find_evidence(
+    conn: psycopg.Connection[Any], lease: Lease, spec: ForecastSpec, spec_version: int
+) -> _Evidence | None:
+    """Newest successful backtest of this spec version and config.
+
+    Preference: ``payload.backtest_job_id`` (no fallback when given), then a ``depends_on``
+    job, then the latest.
+    """
+    job = lease.job
+    base = (spec.metadata.name, spec_version, backtest_config_hash(spec))
+    explicit = job.payload.get("backtest_job_id")
+    tiers: list[tuple[str, tuple[Any, ...]]] = []
+    if explicit:
+        tiers.append(("AND b.job_id = %s::uuid", (str(explicit),)))
+    else:
+        if job.depends_on:
+            tiers.append(("AND b.job_id = ANY(%s::uuid[])", (list(job.depends_on),)))
+        tiers.append(("", ()))
+    with conn.cursor(row_factory=dict_row) as cur:
+        for extra, params in tiers:
+            cur.execute(_EVIDENCE_SQL.format(extra=extra), (*base, *params))
+            row = cur.fetchone()
+            if row is not None:
+                return _Evidence(row["job_id"], row["metrics"], row["champion_metrics"])
+    return None
+
+
+def _training_inputs(
+    ctx: WorkerContext, spec: ForecastSpec, grid: TimeGrid, lease: Lease
+) -> ForecastInputs:
+    window = spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
+    assert lease.job.origin is not None
+    return build_inputs(
+        spec,
+        grid,
+        ctx.features,
+        origin=lease.job.origin,
+        as_of=lease.as_of,
+        window=window,
+        require_fresh=False,
+    )
+
+
+def _fit_full(cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs) -> Forecaster:
+    model = build_plugin(cls, spec.model.params)
+    return model.fit(inputs, seed=spec.model.seed) if cls.capabilities.requires_fit else model
+
+
+def _fit_incremental(
+    ctx: WorkerContext,
+    spec: ForecastSpec,
+    inputs: ForecastInputs,
+    parent_version: int,
+    budget: dict[str, float],
+) -> Forecaster:
+    """Continue the parent from the data since its training origin."""
+    name = spec.metadata.name
+    parent: Any = ctx.registry.load(name, parent_version).forecaster
+    cutoff = ctx.registry.get_version(name, parent_version).tags.get("train_origin")
+    if cutoff is not None:
+        keep = pc.greater(inputs.history["ds"], pa.scalar(datetime.fromisoformat(cutoff), TS_UTC))
+        inputs = dataclasses.replace(inputs, history=inputs.history.filter(keep))
+    fitted: Forecaster = parent.fit_incremental(inputs, budget=budget, seed=spec.model.seed)
+    return fitted
+
+
+def _fit(
+    ctx: WorkerContext,
+    spec: ForecastSpec,
+    cls: type[Forecaster],
+    inputs: ForecastInputs,
+    choice: StrategyChoice,
+    budget: dict[str, float],
+) -> tuple[Forecaster, StrategyChoice]:
+    """Fit per the chosen strategy; a failed incremental run is retried once as full."""
+    if choice.strategy == "incremental":
+        assert choice.parent_version is not None
+        try:
+            return _fit_incremental(ctx, spec, inputs, choice.parent_version, budget), choice
+        except Exception as exc:
+            # Never silent: the reason is tagged on the version (RET-3).
+            log.exception("incremental fit failed, retrying as full")
+            choice = StrategyChoice("full", None, f"incremental_failed: {type(exc).__name__}")
+    return _fit_full(cls, spec, inputs), choice
+
+
+def _run_id(conn: psycopg.Connection[Any], lease: Lease) -> str:
+    row = conn.execute(
+        "SELECT id FROM core.runs WHERE job_id = %s AND attempt = %s",
+        (lease.job.id, lease.attempt),
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"no run row for job {lease.job.id} attempt {lease.attempt}")
+    return str(row[0])
+
+
+def _tags(
+    cls: type[Forecaster],
+    lease: Lease,
+    spec_version: int,
+    config_hash: str,
+    evidence: _Evidence | None,
+    choice: StrategyChoice,
+) -> dict[str, str]:
+    tags = {
+        "conformance": "passed" if _conformance_passed(cls) else "failed",
+        "retrain_strategy": choice.strategy,
+        "train_origin": lease.job.origin.isoformat() if lease.job.origin else "",
+    }
+    if evidence is not None:
+        tags["backtest_state"] = "SUCCEEDED"
+        tags["backtest_spec_version"] = str(spec_version)
+        tags["backtest_config_hash"] = config_hash
+        champion_wape = (evidence.champion_metrics or {}).get("wape")
+        if champion_wape is not None:
+            tags["champion_wape"] = str(champion_wape)
+    if lease.job.submitted_by:
+        tags["submitted_by"] = lease.job.submitted_by
+    if choice.parent_version is not None:
+        tags["parent_version"] = str(choice.parent_version)
+    if choice.fallback_reason:
+        tags["fallback_reason"] = choice.fallback_reason
+    return tags
+
+
+def _requested_strategy(payload: dict[str, Any]) -> Literal["full", "incremental"]:
+    requested = payload.get("strategy", "full")
+    if requested not in STRATEGIES:
+        raise ValueError(f"unknown retrain strategy {requested!r}")
+    return requested  # type: ignore[no-any-return]
+
+
+def handle_train(
+    ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
+) -> None:
+    """Fit the spec's model, register it as a new version and tag it with its evidence.
+
+    Without a matching successful backtest the version is still registered, but carries no
+    ``backtest_*`` tags and no metrics, so the promotion gate fails ``backtest_exists``.
+    """
+    spec, grid, spec_version = load_job_spec(conn, lease.job)
+    cls = plugin_class(spec)
+    name = spec.metadata.name
+    payload = lease.job.payload
+    choice = choose_strategy(
+        _requested_strategy(payload), cls, ctx.registry.resolve(name, CHAMPION_ALIAS)
+    )
+    inputs = _training_inputs(ctx, spec, grid, lease)
+    keeper.check()
+    model, choice = _fit(ctx, spec, cls, inputs, choice, dict(payload.get("budget") or {}))
+
+    out_dir = ctx.workdir / str(lease.job.id) / str(lease.attempt)
+    artifact = model.save(str(out_dir))
+    evidence = _find_evidence(conn, lease, spec, spec_version)
+    config_hash = backtest_config_hash(spec)
+    registration = RegistrationManifest(
+        run_id=_run_id(conn, lease),
+        spec_name=name,
+        spec_version=spec_version,
+        spec_hash=config_hash,  # the gate compares it with the backtest's config hash
+        plugin=cls.name,
+        plugin_version=cls.version,
+        feast_repo_sha=FEAST_REPO_SHA_NONE,
+        image_tag=ctx.image_tag or DEV_IMAGE_TAG,
+        params=spec.model.params,
+        backtest_run_id=str(evidence.job_id) if evidence else "",
+    )
+    keeper.check()
+    metrics = evidence.metrics if evidence else {}
+    version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
+    tags = _tags(cls, lease, spec_version, config_hash, evidence, choice)
+    for key, value in tags.items():
+        ctx.registry.set_tag(name, version, key, value)
+    record_manifest(
+        conn,
+        lease,
+        {"train": {"model_version": version, "strategy": choice.strategy, "tags": tags}},
+    )
+    end_job(conn, lease, "SUCCEEDED")
