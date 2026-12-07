@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from psycopg.rows import dict_row
 from pydantic import AwareDatetime, BaseModel
 
-from peyto.api._specs_access import decode_cursor, encode_cursor
+from peyto.api._specs_access import decode_forecast_cursor, encode_cursor
 from peyto.api.deps import VIEWER, Principal, get_conn, require_role
 
 __all__ = ["router"]
@@ -65,7 +65,7 @@ def get_forecasts(
             where.append("series_id = %s")
             params.append(series_id)
         if cursor is not None:
-            last_series, last_h = decode_cursor(cursor, 2)
+            last_series, last_h = decode_forecast_cursor(cursor)
             where.append("(series_id, h) > (%s, %s)")
             params += [last_series, last_h]
         cur.execute(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -190,3 +191,24 @@ def test_get_chain_needs_key_and_404_for_unknown(api_client: ApiClientFactory) -
     unknown = "00000000-0000-0000-0000-000000000000"
     assert api_client(roles=None).get(f"/v1/chains/{unknown}").status_code == 401
     assert api_client().get(f"/v1/chains/{unknown}").status_code == 404
+
+
+def test_spec_whose_grid_cannot_be_rebuilt_is_422(api_client: ApiClientFactory, db: Db) -> None:
+    name = new_spec(db)
+    row = (
+        db["super"]
+        .execute("SELECT content FROM core.spec_versions WHERE spec_name = %s", (name,))
+        .fetchone()
+    )
+    assert row is not None
+    content = row[0]
+    content["time"]["grid"] = {"kind": "fixed", "every": "0m"}
+    db["super"].execute(
+        "UPDATE core.spec_versions SET content = %s::jsonb WHERE spec_name = %s",
+        (json.dumps(content), name),
+    )
+    r = api_client(roles=("service",)).post(
+        "/v1/chains", json={"spec": name, "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    assert r.status_code == 422
+    assert "cannot build grid" in r.json()["detail"]

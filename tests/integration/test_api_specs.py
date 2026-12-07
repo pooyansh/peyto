@@ -344,3 +344,38 @@ def test_invalid_retrain_cron_is_rejected(api_client: ApiClientFactory, name: st
     resp = api_client(("modeler",)).post("/v1/specs", json=body)
     assert resp.status_code == 422
     assert resp.json()["errors"][0]["path"] == "retrain[0].cron"
+
+
+def test_fixed_grid_registration_reports_created_then_not(
+    api_client: ApiClientFactory, name: str
+) -> None:
+    client = api_client(("modeler",), principal="alice")
+    body = _spec(name, {"kind": "fixed", "every": "10m"})
+    first = client.post("/v1/specs", json=body)
+    assert (first.status_code, first.json()["created"]) == (201, True)
+    again = client.post("/v1/specs", json=body)
+    assert (again.status_code, again.json()["created"]) == (200, False)
+
+
+def test_origins_cursor_without_timezone_is_422(api_client: ApiClientFactory, name: str) -> None:
+    client = api_client(("modeler",))
+    assert client.post("/v1/specs", json=_spec(name)).status_code == 201
+    r = client.get(
+        f"/v1/specs/{name}/origins",
+        params={
+            "start": "2026-03-02T00:00:00Z",
+            "end": "2026-03-09T00:00:00Z",
+            "cursor": "2026-03-03T00:00:00",
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_cron_with_non_ascii_digit_is_a_validation_issue(
+    api_client: ApiClientFactory, name: str
+) -> None:
+    body = _spec(name)
+    body["retrain"] = [{"name": "r", "strategy": "full", "cron": "0 \u00b2 * * *"}]
+    resp = api_client(("modeler",)).post("/v1/specs", json=body)
+    assert resp.status_code == 422
+    assert resp.json()["errors"][0]["path"] == "retrain[0].cron"

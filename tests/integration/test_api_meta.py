@@ -11,7 +11,7 @@ from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # 
 from contract import make_manifest, save_model
 from fastapi.testclient import TestClient
 
-from peyto.api.app import create_app
+from peyto.api.app import create_app, main
 from peyto.api.settings import ApiSettings
 from peyto.registry import FilesystemRegistry
 
@@ -82,3 +82,36 @@ def test_startup_reconcile_closes_pending_promotion(
         pass
     row = db["super"].execute("SELECT state FROM core.promotions WHERE model_name='rm'").fetchone()
     assert row is not None and row[0] == "DONE"
+
+
+class _ExplodingRegistry(FilesystemRegistry):
+    def resolve(self, name: str, alias: str) -> int | None:
+        raise RuntimeError("registry blew up")
+
+
+def test_startup_survives_a_registry_error_during_reconcile(
+    db: Db, api_settings: ApiSettings, tmp_path: Path
+) -> None:
+    db["super"].execute("TRUNCATE core.promotions")
+    db["super"].execute(
+        "INSERT INTO core.promotions (model_name, to_version, kind, actor) "
+        "VALUES ('rm', 1, 'promote', 'x')"
+    )
+    with TestClient(create_app(api_settings, _ExplodingRegistry(tmp_path / "reg3"))) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 503
+    row = db["super"].execute("SELECT state FROM core.promotions WHERE model_name='rm'").fetchone()
+    assert row is not None and row[0] == "PENDING"
+
+
+def test_main_exits_2_with_a_clean_message_when_registry_settings_are_incomplete(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PEYTO_API_DSN", "postgresql://api_role@127.0.0.1:1/x")
+    monkeypatch.delenv("PEYTO_REGISTRY_ROOT", raising=False)
+    monkeypatch.delenv("PEYTO_REGISTRY", raising=False)
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("must not start serving"))
+    with pytest.raises(SystemExit) as info:
+        main([])
+    assert info.value.code == 2
+    assert "PEYTO_REGISTRY_ROOT" in capsys.readouterr().err

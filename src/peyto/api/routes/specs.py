@@ -231,31 +231,23 @@ def register(
         report = validate_spec(spec, plugins=plugins, calendars=calendars)
         if not report.ok:
             raise SpecInvalid(report)
-        version = _STORE.register(
+        result = _STORE.register(
             conn, spec, submitted_by=principal.name, plugins=plugins, calendars=calendars
         )
-        # Created iff the version was written just now (idempotent hits return an older row).
-        created = version.created_at >= _transaction_start(conn)
         conn.commit()
     except SpecInvalid as exc:
         conn.rollback()
         return _invalid(_issues(exc.report.issues), _issues(exc.report.warnings))
+    version = result.version
     out = Registered(
         name=version.name,
         version=version.version,
         content_hash=version.content_hash.hex(),
-        created=created,
+        created=result.created,
     )
-    if created:
+    if result.created:
         return out
     return JSONResponse(status_code=200, content=out.model_dump())
-
-
-def _transaction_start(conn: psycopg.Connection[Any]) -> datetime:
-    row = conn.execute("SELECT transaction_timestamp()").fetchone()
-    assert row is not None
-    started: datetime = row[0]
-    return started
 
 
 @router.get("/specs", response_model=Page[SpecSummary])
@@ -308,7 +300,10 @@ def origins(
     start, end = _window(start, end, MAX_ORIGIN_WINDOW)
     spec = _get(conn, name).to_spec()
     grid = _grid_of(conn, spec)
-    first = to_utc(cursor) if cursor is not None else start
+    try:
+        first = to_utc(cursor) if cursor is not None else start
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"cursor: {exc}") from exc
     starts = [p.start for p in grid.periods(first, end) if first <= p.start < end]
     page = starts[:MAX_ORIGINS]
     more = len(starts) > MAX_ORIGINS

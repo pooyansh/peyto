@@ -13,9 +13,10 @@ import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
 from contract import make_manifest, save_model
 
+from peyto.api._gate_evidence import assemble_evidence
 from peyto.api.settings import ApiSettings
 from peyto.plugins.discovery import discover_plugins
-from peyto.registry import FilesystemRegistry
+from peyto.registry import FilesystemRegistry, ReadOnlyRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
 
@@ -97,7 +98,7 @@ def make_env(db: Db, api_settings: ApiSettings, tmp_path: Path) -> Callable[...,
         stored = SpecStore().register(
             db["api"], spec, submitted_by="alice", plugins=discover_plugins()
         )
-        assert stored.version == 1
+        assert stored.version.version == 1
         return Env(name, FilesystemRegistry(api_settings.registry_root or ""), tmp_path)
 
     return factory
@@ -171,6 +172,28 @@ def test_gate_dry_run_fails_with_reasons_for_weak_or_unrecorded_evidence(
     g2 = client.get(f"/v1/models/{env.name}/versions/{bare}/gate").json()
     assert g2["ready_for_approval"] is False
     assert g2["reasons"]
+
+
+def test_gate_evidence_sees_metrics_through_a_read_only_registry(
+    make_env: Callable[..., Env], db: Db
+) -> None:
+    env = make_env()
+    v = env.version(GOOD)
+    _, evidence = assemble_evidence(db["api"], ReadOnlyRegistry(env.registry), env.name, v)
+    assert evidence.backtest is not None
+    assert evidence.backtest.wape == GOOD["wape"]
+
+
+def test_non_numeric_backtest_spec_version_fails_backtest_exists_without_500(
+    make_env: Callable[..., Env], api_client: ApiClientFactory
+) -> None:
+    env = make_env()
+    v = env.version(GOOD, backtest_spec_version="latest")
+    r = api_client().get(f"/v1/models/{env.name}/versions/{v}/gate")
+    assert r.status_code == 200
+    checks = {c["name"]: c for c in r.json()["checks"]}
+    assert checks["backtest_exists"]["status"] == "failed"
+    assert r.json()["ready_for_approval"] is False
 
 
 def test_promote_happy_path_moves_aliases_and_audits(

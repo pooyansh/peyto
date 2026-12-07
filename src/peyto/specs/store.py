@@ -27,6 +27,7 @@ from peyto.specs.validation import FeatureCatalog, ValidationReport, validate_sp
 from peyto.timegrid import CalendarSource, build_grid
 
 __all__ = [
+    "RegisterResult",
     "SpecInvalid",
     "SpecNotFound",
     "SpecStore",
@@ -131,6 +132,14 @@ def _row(row: tuple[Any, ...]) -> SpecVersion:
     )
 
 
+@dataclass(frozen=True)
+class RegisterResult:
+    """Outcome of :meth:`SpecStore.register`: the stored version and whether it is new."""
+
+    version: SpecVersion
+    created: bool
+
+
 class SpecStore:
     """Stateless operations on spec storage; every call takes the connection to use."""
 
@@ -144,7 +153,7 @@ class SpecStore:
         calendars: CalendarSource | None = None,
         features: FeatureCatalog | None = None,
         at: datetime | None = None,
-    ) -> SpecVersion:
+    ) -> RegisterResult:
         """Validate and store ``spec``; idempotent on identical content.
 
         ``at`` anchors the initial partition window (default: now, UTC).
@@ -165,7 +174,7 @@ class SpecStore:
                 (name, digest),
             ).fetchone()
             if existing is not None:
-                return _row(existing)
+                return RegisterResult(_row(existing), created=False)
             row = conn.execute(
                 "UPDATE core.specs SET latest_version = latest_version + 1 WHERE name = %s"
                 " RETURNING latest_version",
@@ -181,7 +190,7 @@ class SpecStore:
             assert stored is not None
             if created:
                 self._create_partitions(conn, spec, calendars, at)
-            return _row(stored)
+            return RegisterResult(_row(stored), created=True)
 
     @staticmethod
     def _lock_spec(conn: psycopg.Connection[Any], name: str) -> bool:

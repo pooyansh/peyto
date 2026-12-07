@@ -10,6 +10,8 @@ import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
 
+from peyto.api._specs_access import encode_cursor
+
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
@@ -103,3 +105,17 @@ def test_cancel_roles_and_unknown(
     assert api_client(roles=("service",)).post(f"/v1/jobs/{official}:cancel").status_code == 200
     assert api_client(roles=("admin",)).post(f"/v1/jobs/{adhoc}:cancel").status_code == 200
     assert api_client(roles=None).post(f"/v1/jobs/{adhoc}:cancel").status_code == 401
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["nope", UNKNOWN],
+        ["2026-12-07T12:00:00", UNKNOWN],
+        ["2026-12-07T12:00:00Z", "not-a-uuid"],
+        [1, 2],
+    ],
+)
+def test_tampered_jobs_cursor_is_422(api_client: ApiClientFactory, parts: list[Any]) -> None:
+    r = api_client().get("/v1/jobs", params={"cursor": encode_cursor(*parts)})
+    assert r.status_code == 422

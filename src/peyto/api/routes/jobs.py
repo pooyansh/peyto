@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-from peyto.api._specs_access import decode_cursor, encode_cursor, require_any
+from peyto.api._specs_access import decode_jobs_cursor, encode_cursor, require_any
 from peyto.api.deps import (
     ADMIN,
     MODELER,
@@ -105,7 +105,7 @@ def list_jobs(
         where.append("state = %s")
         params.append(state)
     if cursor is not None:
-        created, last_id = decode_cursor(cursor, 2)
+        created, last_id = decode_jobs_cursor(cursor)
         where.append("(created_at, id) < (%s::timestamptz, %s::uuid)")
         params += [created, last_id]
     clause = f" WHERE {' AND '.join(where)}" if where else ""

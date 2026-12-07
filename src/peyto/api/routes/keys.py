@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
 
 import psycopg
@@ -13,7 +14,7 @@ from peyto.api.deps import ADMIN, Principal, get_conn, require_role
 __all__ = ["router"]
 
 Role = Literal["viewer", "modeler", "approver", "admin", "service"]
-SHA256_HEX_LEN = 64
+_KEY_ID = re.compile(r"[0-9a-fA-F]{64}")
 
 router = APIRouter()
 
@@ -55,12 +56,9 @@ def revoke_key(
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> Response:
     """Revoke a key by the hex sha256 of its plaintext; 404 if unknown or already revoked."""
-    try:
-        digest = bytes.fromhex(key_sha256_hex)
-    except ValueError:
-        digest = b""
-    if len(key_sha256_hex) != SHA256_HEX_LEN or not digest:
+    if not _KEY_ID.fullmatch(key_sha256_hex):
         raise HTTPException(status_code=422, detail="key id must be 64 hex characters")
+    digest = bytes.fromhex(key_sha256_hex)
     row = conn.execute("SELECT core.revoke_api_key(%s)", (digest,)).fetchone()
     conn.commit()
     if row is None or not row[0]:

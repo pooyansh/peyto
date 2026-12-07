@@ -7,6 +7,8 @@ import binascii
 import json
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfoNotFoundError
 
 import psycopg
 from fastapi import HTTPException
@@ -19,6 +21,8 @@ from peyto.timegrid import GridError, TimeGrid, build_grid, last_complete, to_ut
 
 __all__ = [
     "decode_cursor",
+    "decode_forecast_cursor",
+    "decode_jobs_cursor",
     "encode_cursor",
     "ensure_origin_partition",
     "load_spec",
@@ -54,7 +58,8 @@ def spec_grid(conn: psycopg.Connection[Any], spec: ForecastSpec) -> TimeGrid:
     """The spec's time grid, with named calendars read from Postgres; 422 if it cannot be built."""
     try:
         return build_grid(spec.time.grid, spec.time.timezone, PostgresCalendarSource(conn))
-    except GridError as exc:
+    except (GridError, ValueError, ZoneInfoNotFoundError) as exc:
+        # ZoneInfoNotFoundError is a KeyError; ValueError covers bad zone keys and grid params.
         raise HTTPException(status_code=422, detail=f"cannot build grid: {exc}") from exc
 
 
@@ -112,3 +117,25 @@ def decode_cursor(cursor: str, size: int) -> list[Any]:
     if not isinstance(parts, list) or len(parts) != size:
         raise HTTPException(status_code=422, detail="invalid cursor")
     return parts
+
+
+def decode_jobs_cursor(cursor: str) -> tuple[datetime, UUID]:
+    """``(created_at, id)`` of a jobs cursor; 422 unless an aware timestamp and a UUID."""
+    created, last_id = decode_cursor(cursor, 2)
+    try:
+        if not isinstance(created, str) or not isinstance(last_id, str):
+            raise ValueError("cursor parts must be strings")
+        moment = datetime.fromisoformat(created)
+        if moment.tzinfo is None:
+            raise ValueError("cursor timestamp must carry a timezone")
+        return moment, UUID(last_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid cursor") from exc
+
+
+def decode_forecast_cursor(cursor: str) -> tuple[str, int]:
+    """``(series_id, h)`` of a forecasts cursor; 422 unless a string and an integer."""
+    series, horizon = decode_cursor(cursor, 2)
+    if not isinstance(series, str) or type(horizon) is not int:
+        raise HTTPException(status_code=422, detail="invalid cursor")
+    return series, horizon

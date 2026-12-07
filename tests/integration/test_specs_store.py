@@ -15,7 +15,7 @@ import pytest
 from peyto.plugins.discovery import discover_plugins
 from peyto.specs.calendars import PostgresCalendarSource
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import SpecInvalid, SpecNotFound, SpecStore
+from peyto.specs.store import RegisterResult, SpecInvalid, SpecNotFound, SpecStore
 from peyto.timegrid import GridError
 
 pytestmark = pytest.mark.integration
@@ -90,6 +90,10 @@ def _spec(name: str, grid: dict[str, Any] | None = None) -> ForecastSpec:
 
 
 def _register(db: Db, spec: ForecastSpec) -> Any:
+    return _register_result(db, spec).version
+
+
+def _register_result(db: Db, spec: ForecastSpec) -> RegisterResult:
     return SpecStore().register(
         db["api"],
         spec,

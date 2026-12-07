@@ -34,8 +34,19 @@ def test_viewer_can_read_but_not_admin_route(api_client: ApiClientFactory) -> No
     assert _create(client, ["viewer"]).status_code == 403
 
 
-def test_non_viewer_role_without_viewer_is_403_on_reads(api_client: ApiClientFactory) -> None:
-    assert api_client(roles=("modeler",)).get("/v1/plugins").status_code == 403
+@pytest.mark.parametrize("role", ["viewer", "modeler", "approver", "service", "admin"])
+def test_any_authenticated_role_can_read(api_client: ApiClientFactory, role: str) -> None:
+    client = api_client(roles=(role,))
+    assert client.get("/v1/plugins").status_code == 200
+    assert client.get("/v1/specs").status_code == 200
+
+
+def test_write_roles_are_not_implied_by_other_roles(api_client: ApiClientFactory) -> None:
+    body = {"principal": "p", "roles": ["viewer"]}
+    for role in ("viewer", "modeler", "approver", "service"):
+        assert api_client(roles=(role,)).post("/v1/keys", json=body).status_code == 403
+    assert api_client(roles=("viewer",)).post("/v1/specs", json={}).status_code == 403
+    assert api_client(roles=("approver",)).post("/v1/specs", json={}).status_code == 403
 
 
 def test_admin_satisfies_every_role(api_client: ApiClientFactory) -> None:
@@ -65,3 +76,5 @@ def test_key_validation_errors_are_422(api_client: ApiClientFactory) -> None:
     assert _create(admin, ["root"]).status_code == 422
     assert _create(admin, []).status_code == 422
     assert admin.delete("/v1/keys/zz").status_code == 422
+    assert admin.delete(f"/v1/keys/{' ' * 64}").status_code == 422
+    assert admin.delete(f"/v1/keys/{'aa' * 15}  {'bb' * 16}").status_code == 422

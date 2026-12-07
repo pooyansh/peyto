@@ -11,6 +11,8 @@ import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
 from api_job_support import AT, new_spec
 
+from peyto.api._specs_access import encode_cursor
+
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
@@ -103,3 +105,10 @@ def test_validation_and_auth(api_client: ApiClientFactory, published: str) -> No
     assert _get(viewer, published, limit=0).status_code == 422
     assert _get(viewer, published, cursor="@@").status_code == 422
     assert _get(api_client(roles=None), published).status_code == 401
+
+
+@pytest.mark.parametrize("parts", [[1, 2], ["a", "b"], ["a", True], ["a", None]])
+def test_tampered_forecast_cursor_is_422(
+    api_client: ApiClientFactory, published: str, parts: list[Any]
+) -> None:
+    assert _get(api_client(), published, cursor=encode_cursor(*parts)).status_code == 422

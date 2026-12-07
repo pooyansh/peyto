@@ -60,7 +60,7 @@ class CronSchedule:
 
 
 def _parse_int(text: str, name: str) -> int:
-    if not text.isdigit():
+    if not (text.isascii() and text.isdigit()):
         raise CronError(f"invalid {name} value {text!r}")
     return int(text)
 

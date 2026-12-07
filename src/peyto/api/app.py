@@ -19,12 +19,25 @@ from peyto.api.settings import ApiSettings
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import FilesystemRegistry, ModelRegistry
 
-__all__ = ["build_registry", "create_app", "main"]
+__all__ = ["build_registry", "check_registry_settings", "create_app", "main"]
 
 _LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 API_PREFIX = "/v1"
+
+
+def check_registry_settings(settings: ApiSettings) -> None:
+    """Check that the settings for the chosen registry are complete.
+
+    Raises:
+        ValueError: If a required registry setting is missing.
+    """
+    if settings.registry == "filesystem":
+        if not settings.registry_root:
+            raise ValueError("PEYTO_REGISTRY_ROOT is required for the filesystem registry")
+    elif not settings.mlflow_tracking_uri:
+        raise ValueError("MLFLOW_TRACKING_URI is required for the mlflow registry")
 
 
 def build_registry(settings: ApiSettings) -> ModelRegistry:
@@ -33,14 +46,12 @@ def build_registry(settings: ApiSettings) -> ModelRegistry:
     Raises:
         ValueError: If the settings for the chosen registry are incomplete.
     """
+    check_registry_settings(settings)
     if settings.registry == "filesystem":
-        if not settings.registry_root:
-            raise ValueError("PEYTO_REGISTRY_ROOT is required for the filesystem registry")
-        return FilesystemRegistry(settings.registry_root)
-    if not settings.mlflow_tracking_uri:
-        raise ValueError("MLFLOW_TRACKING_URI is required for the mlflow registry")
+        return FilesystemRegistry(settings.registry_root or "")
     from peyto.registry import MlflowRegistry
 
+    assert settings.mlflow_tracking_uri is not None
     return MlflowRegistry(
         settings.mlflow_tracking_uri,
         settings.mlflow_registry_uri,
@@ -56,6 +67,8 @@ def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
         _LOG.info("startup reconcile closed %d pending promotion(s)", len(fixed))
     except (psycopg.Error, OSError) as exc:
         _LOG.error("startup reconcile skipped: %s", exc)
+    except Exception:
+        _LOG.exception("startup reconcile skipped: registry error (see /readyz)")
 
 
 def create_app(
@@ -127,7 +140,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     import uvicorn
 
     try:
-        app = create_app()
+        settings = ApiSettings.from_env()
+        check_registry_settings(settings)
+        app = create_app(settings)
     except ValueError as exc:
         print(f"peyto-api: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

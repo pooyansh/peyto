@@ -34,6 +34,12 @@ APPROVER = "approver"
 ADMIN = "admin"
 SERVICE = "service"
 
+# Roles that satisfy a required role. ``viewer`` (read access) is implied by every role;
+# write roles are satisfied only by themselves (and admin, handled in Principal.has_any).
+_SATISFIED_BY: dict[str, frozenset[str]] = {
+    VIEWER: frozenset({VIEWER, MODELER, APPROVER, SERVICE, ADMIN}),
+}
+
 API_KEY_HEADER = "X-API-Key"
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 10_000
@@ -47,8 +53,11 @@ class Principal:
     roles: frozenset[str]
 
     def has_any(self, roles: tuple[str, ...]) -> bool:
-        """True if the principal is admin or holds at least one of ``roles``."""
-        return ADMIN in self.roles or not self.roles.isdisjoint(roles)
+        """True if the principal is admin or holds one of ``roles`` (or a role implying it)."""
+        if ADMIN in self.roles:
+            return True
+        held = self.roles
+        return any(not held.isdisjoint(_SATISFIED_BY.get(role, (role,))) for role in roles)
 
 
 def hash_key(key: str) -> bytes:

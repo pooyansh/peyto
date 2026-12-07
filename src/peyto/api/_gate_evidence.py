@@ -23,10 +23,8 @@ plugins), manifest tags, and the gate config / events / quantiles from the store
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -66,25 +64,6 @@ class GateSetupError(Exception):
     """The gate cannot be configured (spec or its gate block is missing or invalid)."""
 
 
-def _metrics(registry: ModelRegistry, version: ModelVersion) -> Mapping[str, float]:
-    """Recorded metrics of a version; empty when the registry does not expose them."""
-    version_dir = getattr(registry, "_version_dir", None)
-    if callable(version_dir):  # FilesystemRegistry
-        path = Path(version_dir(version.name, version.number)) / "version.json"
-        data = json.loads(path.read_text("utf-8"))
-        return {k: float(v) for k, v in data.get("metrics", {}).items()}
-    client = getattr(registry, "_client", None)  # MlflowRegistry
-    if client is not None and version.run_id:
-        mlflow_run = client.get_run(_mlflow_run_id(client, version))
-        return {k: float(v) for k, v in mlflow_run.data.metrics.items()}
-    return {}
-
-
-def _mlflow_run_id(client: Any, version: ModelVersion) -> str:
-    mv = client.get_model_version(version.name, str(version.number))
-    return str(mv.run_id)
-
-
 def version_problems(version: ModelVersion, horizon: int) -> list[str]:
     """Reasons ``version`` cannot run in this image (empty when it can)."""
     tags = version.tags
@@ -102,9 +81,13 @@ def _backtest(version: ModelVersion, metrics: Mapping[str, float]) -> BacktestEv
     state = tags.get(BACKTEST_OK_TAG)
     if not state or "skill_vs_snaive" not in metrics or "wape" not in metrics:
         return None
+    try:
+        spec_version = int(tags.get("backtest_spec_version", tags.get("spec_version", "0")))
+    except ValueError:
+        return None  # unparseable backtest identity counts as no usable backtest evidence
     return BacktestEvidence(
         state=state,
-        spec_version=int(tags.get("backtest_spec_version", tags.get("spec_version", "0"))),
+        spec_version=spec_version,
         config_hash=tags.get("backtest_config_hash", tags.get("spec_hash", "")),
         skill=metrics["skill_vs_snaive"],
         wape=metrics["wape"],
@@ -118,7 +101,7 @@ def _champion(registry: ModelRegistry, name: str, candidate: int) -> ChampionEvi
     if number is None or number == candidate:
         return None
     version = registry.get_version(name, number)
-    metrics = _metrics(registry, version)
+    metrics = registry.metrics(version.name, version.number)
     return ChampionEvidence(
         version=number,
         wape=metrics.get("wape", math.nan),
@@ -160,7 +143,7 @@ def assemble_evidence(
     except ValueError as exc:
         raise GateSetupError(f"spec promotion.gate is invalid: {exc}") from exc
     tags = version.tags
-    metrics = _metrics(registry, version)
+    metrics = registry.metrics(version.name, version.number)
     missing = tuple(k for k in REQUIRED_TAGS if not tags.get(k))
     problems = version_problems(version, DEFAULT_HORIZON)
     evidence = Evidence(

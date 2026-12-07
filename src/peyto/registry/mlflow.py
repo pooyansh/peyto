@@ -272,6 +272,18 @@ class MlflowRegistry:
         mv = self._get_mv(name, version)
         return self._to_version(mv, self._alias_map(name))
 
+    def metrics(self, name: str, version: int) -> Mapping[str, float]:
+        """Metrics logged on the version's source run (empty when it has no run).
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        mv = self._get_mv(name, version)
+        if not mv.run_id:
+            return {}
+        run = self._client.get_run(str(mv.run_id))
+        return {str(k): float(v) for k, v in run.data.metrics.items()}
+
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """All versions ascending.
 
