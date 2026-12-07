@@ -1,0 +1,22 @@
+{% macro chip(state) %}<span class="chip {{ state }}">{{ state }}</span>{% endmacro %}
+{% macro id(value) %}<span class="mono">{{ value }}</span>{% endmacro %}
+{% macro when(value) %}<span class="mono" title="{{ value|ts }}">{{ value|ago }}</span>{% endmacro %}
+{% macro job_link(job_id) %}<a class="mono" href="/runs?job={{ job_id }}">{{ job_id|string|truncate(8, True, "") }}</a>{% endmacro %}
+{% macro chain_table(chains) %}
+{% if chains %}
+<table>
+  <tr><th>Chain</th><th>Spec</th><th>Origin</th><th>Purpose</th><th>Status</th><th>Steps</th><th>Created</th></tr>
+  {% for c in chains %}
+  <tr>
+    <td><a class="mono" href="/chains/{{ c.id }}">{{ c.id|string|truncate(8, True, "") }}</a></td>
+    <td>{{ c.spec_name }}</td>
+    <td class="mono">{{ c.origin|ts }}</td>
+    <td>{{ c.purpose }}</td>
+    <td>{{ chip(c.status) }}</td>
+    <td>{% for j in c.jobs %}<span title="{{ j.kind }}: {{ j.state }}">{{ chip(j.state) }}</span> {% endfor %}</td>
+    <td>{{ when(c.created_at) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No chains.</div>{% endif %}
+{% endmacro %}

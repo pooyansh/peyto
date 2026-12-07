@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Time grid preview</h1>
+<form class="inline" method="get" action="/time">
+  <label>Grid
+    <select name="kind">
+      <option value="fixed"{% if form.kind == "fixed" %} selected{% endif %}>fixed</option>
+      <option value="calendar"{% if form.kind == "calendar" %} selected{% endif %}>calendar (weekdays)</option>
+    </select></label>
+  <label>Every (fixed) <input name="every" value="{{ form.every }}" placeholder="10m"></label>
+  <label>Time zone <input name="tz" value="{{ form.tz }}" placeholder="America/Toronto"></label>
+  <label>Data lag <input name="lag" value="{{ form.lag }}" placeholder="2m"></label>
+  <label>At (local, blank = now) <input name="at" value="{{ form.at }}" placeholder="2026-12-01T10:23"></label>
+  <label>Horizon <input name="horizon" value="{{ form.horizon }}"></label>
+  <label>Gap <input name="gap" value="{{ form.gap }}"></label>
+  <label>Run window <input name="window" value="{{ form.window }}" placeholder="1h"></label>
+  <label>First day (calendar) <input name="first" value="{{ form.first }}"></label>
+  <label>Last day (calendar) <input name="last" value="{{ form.last }}"></label>
+  <label>Holidays (calendar) <input name="holidays" value="{{ form.holidays }}" placeholder="2026-12-25, 2026-12-28"></label>
+  <button type="submit">Preview</button>
+</form>
+{% if error %}<div class="banner" role="alert" style="margin-top:16px">{{ error }}</div>{% endif %}
+{% if result %}
+<h2>Origin</h2>
+<table><tr><th>Period start</th><th>Period end</th></tr>
+  <tr><td class="mono">{{ result.origin.start.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z") }}</td>
+      <td class="mono">{{ result.origin.end.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z") }}</td></tr></table>
+<p class="note">The last period that is complete, plus the data lag, at the chosen instant.</p>
+<h2>Targets</h2>
+<table><tr><th class="num">h</th><th>Period start</th><th>Period end</th><th>UTC start</th></tr>
+  {% for p in result.targets %}
+  <tr><td class="num">{{ form.gap|int + loop.index }}</td>
+    <td class="mono">{{ p.start.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z") }}</td>
+    <td class="mono">{{ p.end.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z") }}</td>
+    <td class="mono">{{ p.start|ts }}</td></tr>
+  {% endfor %}
+</table>
+<h2>Run times (on: period) in the next {{ form.window }}</h2>
+{% if shown_runs %}
+<table><tr><th>Due ({{ form.tz }})</th><th>UTC</th></tr>
+  {% for t in shown_runs %}
+  <tr><td class="mono">{{ t.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z") }}</td><td class="mono">{{ t|ts }}</td></tr>
+  {% endfor %}
+</table>
+{% if result.run_times|length > shown_runs|length %}<p class="note">Showing the first {{ shown_runs|length }} of {{ result.run_times|length }}.</p>{% endif %}
+{% else %}<div class="empty">No runs fall in this window.</div>{% endif %}
+{% endif %}
+{% endblock %}

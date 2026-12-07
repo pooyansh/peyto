@@ -63,5 +63,5 @@ def test_invalid_input_raises_value_error(cfg: dict[str, str], tz: str, lag: str
 
 
 def test_window_with_too_many_periods_is_rejected() -> None:
-    with pytest.raises(ValueError, match="too many|more than"):
+    with pytest.raises(ValueError, match="more than"):
         preview({"kind": "fixed", "every": "1s"}, "UTC", "1s", AT, 1, 0, timedelta(days=1))

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% from "_macros.html" import chip, when, id %}
+{% block content %}
+{% if chain %}
+<h1>Chain <span class="mono">{{ chain.id }}</span> {{ chip(chain.status) }}</h1>
+<div class="cards">
+  <div class="card"><div class="v">{{ chain.spec_name }}</div><div class="k">spec</div></div>
+  <div class="card"><div class="v mono" style="font-size:14px">{{ chain.origin|ts }}</div><div class="k">origin</div></div>
+  <div class="card"><div class="v">{{ chain.purpose }}</div><div class="k">purpose</div></div>
+  <div class="card"><div class="v">{{ chain.created_at|ago }}</div><div class="k">created by {{ chain.submitted_by or "-" }}</div></div>
+</div>
+<h2>Steps</h2>
+<table>
+  <tr><th class="num">#</th><th>Job</th><th>Kind</th><th>Queue</th><th>State</th><th class="num">Attempts</th><th class="num">Deferrals</th><th>Worker</th><th>Started</th><th>Finished</th><th>Error</th></tr>
+  {% for j in chain.jobs %}
+  <tr><td class="num">{{ j.step }}</td>
+    <td><a class="mono" href="/runs?job={{ j.id }}">{{ j.id|string|truncate(8, True, "") }}</a></td>
+    <td>{{ j.kind }}</td><td>{{ j.queue }}</td><td>{{ chip(j.state) }}</td>
+    <td class="num">{{ j.attempts }}</td><td class="num">{{ j.deferrals }}</td>
+    <td class="mono">{{ j.worker_id or "-" }}</td>
+    <td>{{ when(j.started_at) }}</td><td>{{ when(j.finished_at) }}</td>
+    <td class="err">{{ j.error or "" }}</td></tr>
+  {% endfor %}
+</table>
+<h2>Attempts</h2>
+{% if runs %}
+<table>
+  <tr><th>Job</th><th class="num">Attempt</th><th>Worker</th><th>as_of</th><th>Started</th><th class="num">Duration</th><th>Outcome</th></tr>
+  {% for r in runs %}
+  <tr><td class="mono">{{ r.job_id|string|truncate(8, True, "") }}</td><td class="num">{{ r.attempt }}</td>
+    <td class="mono">{{ r.worker_id }}</td><td class="mono">{{ r.as_of|ts }}</td>
+    <td>{{ when(r.started_at) }}</td><td class="num">{{ r.duration_s|dur }}</td>
+    <td>{% if r.outcome %}{{ r.outcome }}{% else %}<span class="muted">running</span>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No attempts yet.</div>{% endif %}
+{% else %}
+<h1>Chain</h1><div class="empty">Chain unavailable.</div>
+{% endif %}
+{% endblock %}

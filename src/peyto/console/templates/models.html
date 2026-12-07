@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "_macros.html" import chip, when %}
+{% block content %}
+<h1>Models{% if model %} <span class="muted">/ {{ model }}</span>{% endif %}</h1>
+<h2>Champions</h2>
+{% if champions %}
+<table>
+  <tr><th>Model</th><th class="num">Champion</th><th class="num">Previous</th><th>Since</th></tr>
+  {% for c in champions %}
+  <tr><td><a href="/models?model={{ c.model_name|urlencode }}">{{ c.model_name }}</a></td>
+    <td class="num">v{{ c.champion }}</td>
+    <td class="num">{% if c.previous is not none %}v{{ c.previous }}{% else %}-{% endif %}</td>
+    <td>{{ when(c.since) }}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No completed promotions.</div>{% endif %}
+<p class="note">Derived from completed promotion rows. The model registry is the source of truth.</p>
+<h2>Promotion history</h2>
+{% if promotions %}
+<table>
+  <tr><th>Model</th><th>Kind</th><th class="num">From</th><th class="num">To</th><th>State</th><th>Gate</th><th>Actor</th><th>Reason</th><th>Created</th></tr>
+  {% for p in promotions %}
+  <tr><td>{{ p.model_name }}</td><td>{{ p.kind }}</td>
+    <td class="num">{% if p.from_version is not none %}v{{ p.from_version }}{% else %}-{% endif %}</td>
+    <td class="num">v{{ p.to_version }}</td><td>{{ chip(p.state) }}</td>
+    <td>{% if p.gate_passed is none %}-{% elif p.gate_passed %}passed{% else %}failed{% endif %}</td>
+    <td>{{ p.actor }}</td><td>{{ p.reason }}</td><td>{{ when(p.created_at) }}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No promotions.</div>{% endif %}
+{% endblock %}

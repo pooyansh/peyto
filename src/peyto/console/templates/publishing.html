@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Publishing ledger{% if spec %} <span class="muted">/ {{ spec }}</span>{% endif %}</h1>
+<form class="inline" method="get" action="/publishing">
+  <label>Spec <input name="spec" value="{{ spec or '' }}" placeholder="all"></label>
+  <button type="submit">Filter</button>
+</form>
+<p></p>
+{% if pubs %}
+<table>
+  <tr><th>Spec</th><th>Origin</th><th class="num">Model</th><th class="num">Rows</th><th>Job</th><th class="num">Attempt</th><th>Published</th></tr>
+  {% for p in pubs %}
+  <tr><td>{{ p.spec }}</td>
+    <td><a class="mono" href="{{ origin_path(p.spec, p.origin) }}">{{ p.origin|ts }}</a></td>
+    <td class="num">v{{ p.model_version }}</td><td class="num">{{ p.n_rows }}</td>
+    <td><a class="mono" href="/runs?job={{ p.job_id }}">{{ p.job_id|string|truncate(8, True, "") }}</a></td>
+    <td class="num">{{ p.attempt }}</td>
+    <td><span class="mono" title="{{ p.published_at|ts }}">{{ p.published_at|ago }}</span></td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">Nothing published.</div>{% endif %}
+{% endblock %}

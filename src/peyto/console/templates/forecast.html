@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Forecast preview <span class="muted">/ {{ spec }} / <span class="mono">{{ origin|ts }}</span></span></h1>
+{% if pub %}
+<p>Published {{ pub.published_at|ago }} by job <a class="mono" href="/runs?job={{ pub.job_id }}">{{ pub.job_id }}</a>,
+attempt {{ pub.attempt }}, model v{{ pub.model_version }}, {{ pub.n_rows }} rows.</p>
+{% elif not banner %}<div class="banner">No ledger row for this spec and origin.</div>{% endif %}
+{% if rows %}
+<table>
+  <tr><th>Series</th><th>Target period</th><th class="num">h</th><th class="num">Model</th><th class="num">yhat</th><th class="num">q10</th><th class="num">q50</th><th class="num">q90</th></tr>
+  {% for r in rows %}
+  <tr><td class="mono">{{ r.series_id }}</td><td class="mono">{{ r.ds|ts }}</td><td class="num">{{ r.h }}</td>
+    <td class="num">v{{ r.model_version }}</td>
+    {% for v in [r.yhat, r.q10, r.q50, r.q90] %}<td class="num">{{ "%.4g"|format(v) if v is not none else "-" }}</td>{% endfor %}</tr>
+  {% endfor %}
+</table>
+<p class="note">First rows by series and horizon only.</p>
+{% else %}<div class="empty">No forecast rows.</div>{% endif %}
+<p><a href="/publishing?spec={{ spec|urlencode }}">Back to ledger</a></p>
+{% endblock %}
