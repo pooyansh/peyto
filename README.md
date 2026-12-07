@@ -45,52 +45,15 @@ promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
 - **Publishing:** each (spec, origin) is published exactly once.
 - **Promotion:** a new model version reaches production only by passing a promotion gate. Every change is audited and can be rolled back.
 
-## Questions you'd ask before using it
+## Highlights
 
-### Will it scale?
-
-Yes, by adding processes and storage nodes, not by redesigning:
-
-- **More work → more workers.** The API keeps no state, and workers claim jobs with `FOR UPDATE SKIP LOCKED`, so you can run as many as you like per queue without two of them taking the same job.
-- **More data → more databases.** Every component gets its own connection string, so the platform database and the feature store can move to separate servers. Forecasts can be sharded by spec and old partitions moved to Parquet, with no code changes.
-- **The feature store is kept apart** from the job queue, because heavy point-in-time joins would otherwise slow every claim and heartbeat.
-- **The forecast table stays small enough to manage at any cadence.** It is partitioned by spec, then by day or month, so a 10-minute forecast creates about 365 partitions a year, not 52,000.
-- **The first limit you'd reach** is the single Postgres queue (not yet benchmarked). The worker sits behind an executor port for that reason, so Kubernetes Jobs, Ray or Databricks can replace the polling worker without changing anything else.
-
-### Can I trust the numbers?
-
-- **No look-ahead.** Every model input is read from the feature store *as of* a point in time, so a backtest at an old origin only sees what was known then. A backtest that leaks the future looks great and fails in production; this rules that out.
-- **Training and serving read the same features**, through the same feature definition, so a model never meets inputs in production that differ from those it learned on.
-- **Reruns reproduce exactly.** Values are stamped with when they became known, and corrections are added as new rows, never written over. Rerunning a past forecast reads the original inputs, which makes "why did it say that?" answerable.
-
-### What happens when something breaks?
-
-- **A worker crashes or stalls:** its lease expires and another worker picks the job up within about two minutes. The stalled worker can no longer publish: every write is fenced by its lease, so a zombie can't overwrite a live result.
-- **Data arrives late:** the run waits and retries with backoff until its deadline, without using up an attempt, then fails loudly and raises an alert. It never quietly forecasts from stale history.
-- **Two runs race for the same forecast:** exactly one is published. A ledger keyed on (spec, origin) enforces this in the database, not in application code.
-- **A batch fails halfway:** nothing is visible. Results are staged and published in one transaction.
-
-### Can I bring my own model?
-
-Yes. A model is a small class (fit, predict, save, load, with Arrow tables in and out) plus a package entry point. The reason it can stay that small: the platform owns everything else (time, data, runs, publishing). Before a model can be registered it must pass a **conformance gate**: no peeking past the origin, correct output shape, sorted quantiles, a lossless save/load. Plugin bugs are caught at registration, not by a bad forecast in production.
-
-### How does a new model reach production, and how do I undo it?
-
-- **It must earn it.** A new version is backtested and must beat a seasonal-naive benchmark and be no worse than the current champion on the same origins. Then an approver signs off. A model that only looks good on average, or misses every event day, is stopped.
-- **Undo is one call.** Rollback moves the champion back, and every promotion and rollback is recorded with who, when and why.
-- **Nothing is deleted**, so any past forecast's model can still be loaded and rerun.
-
-### Does it fit my cadence?
-
-Every 10 minutes, daily, market days with holidays, market-hour bars, or your own calendar. You describe the time grid once, and the platform derives everything else from it: which period is the latest complete one, which periods to forecast, when a run is due and when it is late. That's why there is no per-cadence code to get wrong, and a holiday or a DST change is handled in one place.
-
-### Why Postgres and no message broker?
-
-Fewer moving parts. Jobs, results and the audit trail change in the same transactions, so a job can never say "done" while its forecast is missing. There is one system to back up and monitor. A broker can be added behind the same queue interface if a deployment ever needs one.
-
-### What isn't there yet?
-
-The workers that tie it all together, the Feast integration, online serving, monitoring and the scheduler are still being built (see [Status](#status)). Quantile levels are currently fixed at 10/50/90.
+- 🗄️ **Feature-store first.** Every model input comes from one feature store, read as of a point in time. *Why:* a backtest can't peek at the future, training and serving see the same features, and any past forecast can be rebuilt from exactly what was known then.
+- 🕒 **Time you define.** Every 10 minutes, daily, market days, session bars or your own calendar; origins, targets and deadlines all follow from that one grid. *Why:* holidays, DST and late data are handled in one place instead of in every job.
+- 🧩 **Any model.** A small `Forecaster` protocol plus an entry point; a conformance gate checks each plugin before it can be registered. *Why:* plugin bugs (leakage, wrong shape, crossed quantiles) are caught at registration, not in a production forecast.
+- 🛡️ **Runs you can trust.** Fenced leases, retries that wait for late data, and exactly-once publishing through a (spec, origin) ledger. *Why:* a crashed or stalled worker can't publish a stale result, and no forecast is ever half-written or duplicated.
+- 🚦 **Safe promotion.** A new model must beat a seasonal-naive benchmark and the current champion, then an approver signs off; rollback is one call. *Why:* production only changes on evidence, and every change can be undone and audited.
+- 📈 **Scales out, not up.** Stateless API, add workers per queue, and every component has its own connection string, so databases split, replicate or shard by spec through configuration. *Why:* growth means adding processes and servers, not a redesign, and the feature store's heavy joins never slow the job queue.
+- 🧱 **Few moving parts.** Postgres for state and queues, no message broker. *Why:* jobs and their results change in the same transaction, and there is one system to back up and monitor.
 
 ## Architecture
 
@@ -100,16 +63,18 @@ The workers that tie it all together, the Feast integration, online serving, mon
 
 The platform Postgres holds specs, jobs, forecasts and the model registry's backend. The feature store runs on its own Postgres server, so heavy point-in-time joins never slow the job queue. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
 
-## Why feature-store first
+## Feature-store first
 
-No model, worker or notebook reads source tables directly; every input comes through the feature store ([Feast](https://feast.dev)). It is a deliberate constraint, because most forecast failures in production are data failures, not model failures:
+No model, worker or notebook reads source tables directly. Every input goes through the feature store ([Feast](https://feast.dev)), and that single rule is what makes forecasts trustworthy:
 
-- **Leakage** (a backtest that accidentally sees the future) is prevented by point-in-time reads.
-- **Training/serving skew** (the model sees different inputs live than in training) is prevented because one feature definition feeds both, and a skew check compares the online and offline stores after each refresh.
-- **Unexplainable forecasts** are prevented because every read is as of a recorded moment, so any forecast can be rebuilt from exactly what was known then.
-- **Breaking old models** is prevented because feature sets in use are never edited; changes ship as a new version (`_v2`).
-
-The feature store has its own Postgres server, and its offline store can move to Parquet or a warehouse, and its online store to Redis, by configuration.
+| | |
+|---|---|
+| **Defined once** | A spec names a feature service, and the same definition feeds training, backtests, batch prediction and online serving, so nothing can drift. |
+| **Point-in-time correct** | Every read is as of a moment. A backtest at an old origin sees only what was known then: no leakage from the future. |
+| **Online = offline** | Batch reads the offline store, online serving reads the online store, both through the same feature service. A skew check compares the two after every refresh. |
+| **Reproducible** | Values are stamped with when they became known, and corrections are new rows, so a rerun reads exactly the original inputs. |
+| **Versioned** | Feature services in use are never edited. Changes ship as `_v2`, so old models keep running. |
+| **Own storage, swappable** | The feature store runs on its own Postgres. Its offline store can move to Parquet or a warehouse, and its online store to Redis, by configuration. |
 
 ## Status
 
