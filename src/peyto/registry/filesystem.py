@@ -185,6 +185,15 @@ class FilesystemRegistry:
             created_at=datetime.fromisoformat(data["created_at"]),
         )
 
+    def metrics(self, name: str, version: int) -> Mapping[str, float]:
+        """Metrics recorded at registration.
+
+        Raises:
+            VersionNotFound: If unknown.
+        """
+        data = _read_json(self._require(name, version) / _VERSION)
+        return {str(k): float(v) for k, v in data.get("metrics", {}).items()}
+
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """All versions ascending.
 

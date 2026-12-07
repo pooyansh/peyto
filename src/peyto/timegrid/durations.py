@@ -6,7 +6,7 @@ import re
 from datetime import timedelta
 from typing import Annotated, Any
 
-from pydantic import BeforeValidator
+from pydantic import BeforeValidator, PlainSerializer
 
 __all__ = ["Duration", "format_duration", "parse_duration"]
 
@@ -56,4 +56,9 @@ def _to_timedelta(v: Any) -> Any:
 
 
 # Parsed from "10m"-style strings at validation time; stored as a timedelta.
-Duration = Annotated[timedelta, BeforeValidator(_to_timedelta)]
+# Serialised back to the same "10m" form so a dumped spec re-validates (content hashing/storage).
+Duration = Annotated[
+    timedelta,
+    BeforeValidator(_to_timedelta),
+    PlainSerializer(format_duration, return_type=str),
+]

@@ -96,6 +96,20 @@ class RegistryContract:
         assert registry.get_version(NAME, 1).aliases == ()
         assert registry.get_version(NAME, 2).aliases == ("challenger",)
 
+    def test_metrics_returns_recorded_metrics_directly_and_read_only(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        reg()
+        assert dict(registry.metrics(NAME, 1)) == {"rmse": 1.5}
+        assert dict(ReadOnlyRegistry(registry).metrics(NAME, 1)) == {"rmse": 1.5}
+
+    def test_metrics_of_unknown_version_raises(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        reg()
+        with pytest.raises(VersionNotFound):
+            registry.metrics(NAME, 9)
+
     def test_alias_set_resolve_delete(
         self, registry: ModelRegistry, reg: Callable[..., int]
     ) -> None:

@@ -149,6 +149,14 @@ class ModelRegistry(Protocol):
         """
         ...
 
+    def metrics(self, name: str, version: int) -> Mapping[str, float]:
+        """Metrics recorded when the version was registered (read-only).
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        ...
+
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """All versions, ascending by number.
 
@@ -174,7 +182,7 @@ _WRITE_METHODS = frozenset({"register", "set_alias", "delete_alias", "set_tag"})
 
 
 class ReadOnlyRegistry:
-    """Inference-side view: only resolve, get_version, list_versions and load."""
+    """Inference-side view: only resolve, get_version, metrics, list_versions and load."""
 
     def __init__(self, inner: ModelRegistry) -> None:
         self._inner = inner
@@ -186,6 +194,10 @@ class ReadOnlyRegistry:
     def get_version(self, name: str, version: int) -> ModelVersion:
         """See :meth:`ModelRegistry.get_version`."""
         return self._inner.get_version(name, version)
+
+    def metrics(self, name: str, version: int) -> Mapping[str, float]:
+        """See :meth:`ModelRegistry.metrics`."""
+        return self._inner.metrics(name, version)
 
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """See :meth:`ModelRegistry.list_versions`."""

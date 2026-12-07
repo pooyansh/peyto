@@ -1,0 +1,214 @@
+"""POST/GET /v1/chains: tick collapse, origin rules, pinning, cross-queue status, roles."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+import pytest
+from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
+from api_job_support import new_spec
+
+pytestmark = pytest.mark.integration
+
+Db = dict[str, psycopg.Connection[Any]]
+# With a 10-minute grid and a 1h lag, ticks in [13:00, 13:10) all derive the origin 11:50.
+TICK = datetime(2026, 12, 7, 13, 0, tzinfo=UTC)
+TICK_ORIGIN = datetime(2026, 12, 7, 11, 50, tzinfo=UTC)
+ORIGIN = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def spec(db: Db) -> str:
+    return new_spec(db)
+
+
+def test_ten_ticks_in_one_period_collapse_onto_one_chain(
+    api_client: ApiClientFactory, spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    responses = [
+        client.post(
+            "/v1/chains",
+            json={
+                "spec": spec,
+                "steps": ["predict"],
+                "scheduled_at": (TICK + timedelta(seconds=50 * i)).isoformat(),
+            },
+        )
+        for i in range(10)
+    ]
+    assert [r.status_code for r in responses] == [201] + [200] * 9
+    assert [r.json()["created"] for r in responses] == [True] + [False] * 9
+    assert len({r.json()["chain_id"] for r in responses}) == 1
+    assert datetime.fromisoformat(responses[0].json()["origin"]) == TICK_ORIGIN
+
+
+def test_origin_that_is_not_a_period_start_is_422(api_client: ApiClientFactory, spec: str) -> None:
+    r = api_client(roles=("service",)).post(
+        "/v1/chains",
+        json={"spec": spec, "steps": ["predict"], "origin": "2026-12-07T12:03:00Z"},
+    )
+    assert r.status_code == 422
+    assert "period start" in r.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"steps": ["bogus"], "origin": "2026-12-07T12:00:00Z"},
+        {"steps": [], "origin": "2026-12-07T12:00:00Z"},
+        {"steps": ["predict"]},
+        {
+            "steps": ["predict"],
+            "origin": "2026-12-07T12:00:00Z",
+            "scheduled_at": "2026-12-07T13:00:00Z",
+        },
+        {"steps": ["materialize"], "origin": "2026-12-07T12:00:00Z"},
+    ],
+)
+def test_bad_chain_requests_are_422(
+    api_client: ApiClientFactory, spec: str, extra: dict[str, Any]
+) -> None:
+    r = api_client(roles=("service",)).post("/v1/chains", json={"spec": spec, **extra})
+    assert r.status_code == 422
+
+
+def test_unknown_spec_is_404(api_client: ApiClientFactory) -> None:
+    r = api_client(roles=("admin",)).post(
+        "/v1/chains", json={"spec": "nope", "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    assert r.status_code == 404
+
+
+def test_chain_status_spans_queues(api_client: ApiClientFactory, db: Db, spec: str) -> None:
+    created = api_client(roles=("service",)).post(
+        "/v1/chains",
+        json={
+            "spec": spec,
+            "steps": ["train", "predict", "evaluate"],
+            "origin": ORIGIN.isoformat(),
+        },
+    )
+    chain_id = created.json()["chain_id"]
+    viewer = api_client()
+    body = viewer.get(f"/v1/chains/{chain_id}").json()
+    assert body["status"] == "PENDING" and body["spec"] == spec
+    assert [(s["kind"], s["queue"], s["state"]) for s in body["steps"]] == [
+        ("train", "experiment", "PENDING"),
+        ("predict", "inference", "PENDING"),
+        ("evaluate", "monitoring", "PENDING"),
+    ]
+    job_ids = [s["job_id"] for s in body["steps"]]
+    db["super"].execute("UPDATE core.jobs SET state = 'SUCCEEDED' WHERE id = %s", (job_ids[0],))
+    db["super"].execute(
+        "UPDATE core.jobs SET state = 'FAILED', error = 'boom', attempts = 3 WHERE id = %s",
+        (job_ids[1],),
+    )
+    body = viewer.get(f"/v1/chains/{chain_id}").json()
+    assert body["status"] == "FAILED"
+    assert [s["state"] for s in body["steps"]] == ["SUCCEEDED", "FAILED", "PENDING"]
+    assert (body["steps"][1]["error"], body["steps"][1]["attempts"]) == ("boom", 3)
+
+
+def test_backfill_pins_as_of_to_period_end_plus_lag(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    client.post(
+        "/v1/chains", json={"spec": spec, "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    row = db["super"].execute("SELECT as_of, pin_as_of FROM core.jobs").fetchone()
+    assert row == (ORIGIN + timedelta(minutes=10) + timedelta(hours=1), True)
+
+
+def test_scheduled_tick_and_at_run_backfill_do_not_pin(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    client.post(
+        "/v1/chains", json={"spec": spec, "steps": ["predict"], "scheduled_at": TICK.isoformat()}
+    )
+    client.post(
+        "/v1/chains",
+        json={
+            "spec": spec,
+            "steps": ["predict"],
+            "origin": (ORIGIN - timedelta(hours=1)).isoformat(),
+            "as_of": "at_run",
+        },
+    )
+    rows = db["super"].execute("SELECT as_of, pin_as_of FROM core.jobs").fetchall()
+    assert rows == [(None, False), (None, False)]
+
+
+def test_explicit_as_of_is_pinned(api_client: ApiClientFactory, db: Db, spec: str) -> None:
+    as_of = datetime(2026, 12, 7, 20, tzinfo=UTC)
+    api_client(roles=("admin",)).post(
+        "/v1/chains",
+        json={
+            "spec": spec,
+            "steps": ["predict"],
+            "origin": ORIGIN.isoformat(),
+            "as_of": as_of.isoformat(),
+        },
+    )
+    assert db["super"].execute("SELECT as_of, pin_as_of FROM core.jobs").fetchone() == (
+        as_of,
+        True,
+    )
+
+
+def test_chain_creation_creates_the_origin_partition(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    api_client(roles=("service",)).post(
+        "/v1/chains", json={"spec": spec, "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    row = (
+        db["super"]
+        .execute(
+            "SELECT count(*) FROM pg_class WHERE relname = %s", (f"forecasts_{spec}_20261207",)
+        )
+        .fetchone()
+    )
+    assert row == (1,)
+
+
+@pytest.mark.parametrize("roles", [("viewer",), ("modeler",), ("approver",)])
+def test_only_service_or_admin_create_chains(
+    api_client: ApiClientFactory, spec: str, roles: tuple[str, ...]
+) -> None:
+    r = api_client(roles=roles).post(
+        "/v1/chains", json={"spec": spec, "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    assert r.status_code == 403
+
+
+def test_get_chain_needs_key_and_404_for_unknown(api_client: ApiClientFactory) -> None:
+    unknown = "00000000-0000-0000-0000-000000000000"
+    assert api_client(roles=None).get(f"/v1/chains/{unknown}").status_code == 401
+    assert api_client().get(f"/v1/chains/{unknown}").status_code == 404
+
+
+def test_spec_whose_grid_cannot_be_rebuilt_is_422(api_client: ApiClientFactory, db: Db) -> None:
+    name = new_spec(db)
+    row = (
+        db["super"]
+        .execute("SELECT content FROM core.spec_versions WHERE spec_name = %s", (name,))
+        .fetchone()
+    )
+    assert row is not None
+    content = row[0]
+    content["time"]["grid"] = {"kind": "fixed", "every": "0m"}
+    db["super"].execute(
+        "UPDATE core.spec_versions SET content = %s::jsonb WHERE spec_name = %s",
+        (json.dumps(content), name),
+    )
+    r = api_client(roles=("service",)).post(
+        "/v1/chains", json={"spec": name, "steps": ["predict"], "origin": ORIGIN.isoformat()}
+    )
+    assert r.status_code == 422
+    assert "cannot build grid" in r.json()["detail"]
