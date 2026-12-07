@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "_macros.html" import chain_table %}
+{% block content %}
+<h1>Chains{% if spec %} <span class="muted">/ {{ spec }}</span>{% endif %}</h1>
+<form class="inline" method="get" action="/chains">
+  <label>Spec <input name="spec" value="{{ spec or '' }}" placeholder="all"></label>
+  <button type="submit">Filter</button>
+</form>
+<p></p>
+{{ chain_table(chains) }}
+{% endblock %}

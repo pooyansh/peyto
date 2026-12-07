@@ -104,7 +104,7 @@ peyto is in **early development**: the foundations are built and the end-to-end 
 | ✅ | Exactly-once publishing with a (spec, origin) ledger | M3 |
 | ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
 | 🚧 | Spec validation and the HTTP control-plane API | M4 |
-| 🚧 | Lightweight read-only web console | |
+| ✅ | Lightweight read-only web console | |
 | 📋 | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
 | 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
 
@@ -123,18 +123,41 @@ uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow o
 uv run ruff check . && uv run mypy src
 ```
 
+### Watch it work: the web console
+
+A small read-only console shows the system live. Pages:
+- **Queue:** depth by queue and state, runnable versus blocked work, live leases with heartbeat ages.
+- **Chains** and their steps.
+- **Run attempts.**
+- **Publishing ledger**, with a forecast preview.
+- **Models:** champions and promotion history.
+- **Time playground:** try any grid and see the origin, targets and run times.
+
+```bash
+uv sync --extra console
+uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app   # http://127.0.0.1:8002
+```
+
+The time playground works without a database. See [docs/console.md](docs/console.md).
+
 ### Write a model plugin
 
 ```python
 from peyto.contracts import Capabilities, ForecastInputs, ForecastOutput
 
+
 class MyModel:
-    name = "my_model"                      # must match the entry-point name
+    name = "my_model"  # must match the entry-point name
     version = "0.1.0"
-    capabilities = Capabilities(requires_fit=True, global_model=True, past_covariates=False,
-                                future_covariates=False, static_covariates=False,
-                                output="quantile")
-    params_schema = MyParams               # a pydantic model
+    capabilities = Capabilities(
+        requires_fit=True,
+        global_model=True,
+        past_covariates=False,
+        future_covariates=False,
+        static_covariates=False,
+        output="quantile",
+    )
+    params_schema = MyParams  # a pydantic model
 
     def fit(self, inputs: ForecastInputs, *, seed=None): ...
     def predict(self, inputs: ForecastInputs, *, quantiles=(0.5,)) -> ForecastOutput: ...

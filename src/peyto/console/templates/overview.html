@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "_macros.html" import chip, chain_table, when, id %}
+{% block content %}
+<h1>Overview</h1>
+{% if summary %}
+<div class="cards">
+  <div class="card"><div class="v">{{ leases|length }}</div><div class="k">running now</div></div>
+  <div class="card" title="Oldest runnable PENDING job: not deferred, all dependencies SUCCEEDED. Measured from creation, or from the end of the last attempt for retried jobs."><div class="v">{{ summary.oldest_pending_age_s|age }}</div><div class="k">oldest runnable pending</div></div>
+  <div class="card" title="Oldest PENDING job still waiting for a dependency to SUCCEED."><div class="v">{{ summary.oldest_blocked_age_s|age }}</div><div class="k">oldest blocked</div></div>
+  <div class="card"><div class="v">{{ summary.deferred }}</div><div class="k">deferred (not_before)</div></div>
+</div>
+<h2>Queues</h2>
+<table>
+  <tr><th>Queue</th>{% for s in STATES %}<th class="num">{{ s }}</th>{% endfor %}<th class="num" title="Oldest runnable PENDING job (not deferred, dependencies SUCCEEDED)">Oldest runnable</th><th class="num" title="Oldest PENDING job waiting on a dependency">Oldest blocked</th><th class="num">Deferred</th></tr>
+  {% for q in summary.queues %}
+  <tr><td>{{ q.queue }}</td>
+    {% for s in STATES %}<td class="num">{{ q.count(s) }}</td>{% endfor %}
+    <td class="num">{{ q.oldest_pending_age_s|age }}</td><td class="num">{{ q.oldest_blocked_age_s|age }}</td><td class="num">{{ q.deferred }}</td></tr>
+  {% endfor %}
+</table>
+
+<h2>Live leases</h2>
+{% if leases %}
+<table>
+  <tr><th>Job</th><th>Kind</th><th>Spec</th><th>Origin</th><th>Worker</th><th class="num">Attempt</th><th class="num">Heartbeat</th><th class="num">Lease expires</th></tr>
+  {% for l in leases %}
+  <tr><td><a class="mono" href="/runs?job={{ l.job_id }}">{{ l.job_id|string|truncate(8, True, "") }}</a></td>
+    <td>{{ l.kind }}</td><td>{{ l.spec_name or "-" }}</td><td class="mono">{{ l.origin|ts }}</td>
+    <td class="mono">{{ l.worker_id }}</td><td class="num">{{ l.attempt }}</td>
+    <td class="num">{{ l.heartbeat_age_s|age }} ago</td>
+    <td class="num">{% if l.expires_in_s is none %}-{% elif l.expires_in_s < 0 %}<span class="err">overdue {{ (-l.expires_in_s)|age }}</span>{% else %}in {{ l.expires_in_s|age }}{% endif %}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No running jobs.</div>{% endif %}
+
+<h2>Latest chains</h2>
+{{ chain_table(chains) }}
+<p class="note"><a href="/chains">All chains</a></p>
+{% else %}
+{% if has_dsn %}<div class="empty">Queue data unavailable.</div>
+{% else %}<div class="empty">No data. Configure a database to see the queue.</div>{% endif %}
+{% endif %}
+{% endblock %}

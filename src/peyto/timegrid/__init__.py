@@ -2,6 +2,7 @@
 
 from peyto.timegrid.calendar import CalendarGrid, CalendarSource, InMemoryCalendarSource
 from peyto.timegrid.config import RunRule, TimeConfig
+from peyto.timegrid.days import weekdays
 from peyto.timegrid.durations import Duration, format_duration, parse_duration
 from peyto.timegrid.fixed import FixedGrid
 from peyto.timegrid.lags import DurationLag, Lag, LagSpec, max_resolved_lag, resolve_lag
@@ -57,4 +58,5 @@ __all__ = [
     "target_periods",
     "to_utc",
     "validate_tz",
+    "weekdays",
 ]

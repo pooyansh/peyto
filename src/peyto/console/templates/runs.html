@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Run attempts{% if job %} <span class="muted">/ job <span class="mono">{{ job }}</span></span>{% endif %}</h1>
+{% if runs %}
+<table>
+  <tr><th>Job</th><th>Kind</th><th>Spec</th><th class="num">Attempt</th><th>Worker</th><th>as_of</th><th>Started</th><th class="num">Duration</th><th>Outcome</th></tr>
+  {% for r in runs %}
+  <tr><td><a class="mono" href="/runs?job={{ r.job_id }}">{{ r.job_id|string|truncate(8, True, "") }}</a></td>
+    <td>{{ r.kind or "-" }}</td><td>{{ r.spec_name or "-" }}</td><td class="num">{{ r.attempt }}</td>
+    <td class="mono">{{ r.worker_id }}</td><td class="mono">{{ r.as_of|ts }}</td>
+    <td><span class="mono" title="{{ r.started_at|ts }}">{{ r.started_at|ago }}</span></td>
+    <td class="num">{{ r.duration_s|dur }}</td>
+    <td>{% if r.outcome %}{{ r.outcome }}{% else %}<span class="muted">running</span>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">No attempts.</div>{% endif %}
+<p class="note">as_of is the point-in-time every feature read of that attempt used.</p>
+{% endblock %}
