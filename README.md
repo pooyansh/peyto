@@ -47,6 +47,10 @@ promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
 
 ## Highlights
 
+- 🗄️ **Feature-store first.**
+  - Every model input comes from the feature store, defined once and used for training, backtests, batch and online prediction alike.
+  - Reads are point-in-time correct, so a backtest never sees data from its future.
+  - Online and offline serve the same features. Reruns reproduce exactly, and feature sets are versioned.
 - 🕒 **Time you define.**
   - Fixed grids (every 10 minutes, every day), calendar grids (market days, business days, session bars) or a custom grid plugin.
   - Origins, targets, deadlines and maturity all follow from the grid.
@@ -63,7 +67,10 @@ promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
 - 🚦 **Safe promotion.**
   - A model registry (MLflow, or plain files), a seven-check promotion gate and an audited promote/rollback history.
   - Experimentation and inference never share a write path.
-- 🧱 **Small footprint.** One Postgres, no message broker, one `docker compose up` (planned).
+- 🧱 **Small to start, room to grow.**
+  - Postgres and no message broker; one `docker compose up` (planned).
+  - The feature store has its own Postgres server.
+  - Every component takes its own connection string, so storage scales out by configuration: read replicas, a server per component, forecasts sharded by spec, and a warehouse or Redis behind the feature store.
 
 ## Architecture
 
@@ -71,7 +78,20 @@ promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
   <img src="docs/architecture.svg" alt="peyto v0 architecture" width="100%">
 </p>
 
-One Postgres instance holds specs, jobs, forecasts, the model registry's backend and the feature store's registry. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
+The platform Postgres holds specs, jobs, forecasts and the model registry's backend. The feature store runs on its own Postgres server, so heavy point-in-time joins never slow the job queue. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
+
+## Feature-store first
+
+No model, worker or notebook reads source tables directly. Every input goes through the feature store ([Feast](https://feast.dev)), and that single rule is what makes forecasts trustworthy:
+
+| | |
+|---|---|
+| **Defined once** | A spec names a feature service, and the same definition feeds training, backtests, batch prediction and online serving, so nothing can drift. |
+| **Point-in-time correct** | Every read is as of a moment. A backtest at an old origin sees only what was known then: no leakage from the future. |
+| **Online = offline** | Batch reads the offline store, online serving reads the online store, both through the same feature service. A skew check compares the two after every refresh. |
+| **Reproducible** | Values are stamped with when they became known, and corrections are new rows, so a rerun reads exactly the original inputs. |
+| **Versioned** | Feature services in use are never edited. Changes ship as `_v2`, so old models keep running. |
+| **Own storage, swappable** | The feature store runs on its own Postgres. Its offline store can move to Parquet or a warehouse, and its online store to Redis, by configuration. |
 
 ## Status
 

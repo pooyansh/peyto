@@ -71,7 +71,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <div role="tabpanel" id="p-overview" aria-labelledby="t-overview" data-tab="overview">
 <header class="band hero"><div class="wrap">
 <h1>Forecast platform v0: one Postgres, three queues, no broker</h1>
-<p class="lede">FastAPI is the only entry point. Every piece of state lives in one Postgres instance: specs, jobs, forecasts, monitoring metrics, the MLflow backend and the Feast registry. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. Time is user-defined per spec: a grid of periods (every 10 minutes, every day, market days, market-hour bars, or a plugin), a data lag, and run rules. Origins and forecast targets are period starts, so the same platform runs a 10-minute and a daily forecast. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
+<p class="lede">FastAPI is the only entry point. State lives in Postgres, split by workload: the platform database holds specs, jobs, forecasts, monitoring metrics and the MLflow backend, and the <b>feature store has its own Postgres service</b> (registry, offline and online stores), so heavy point-in-time joins never compete with the job queue. Every component takes its own connection string, so storage scales out by configuration: read replicas, one component per instance, forecasts sharded by spec. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. Time is user-defined per spec: a grid of periods (every 10 minutes, every day, market days, market-hour bars, or a plugin), a data lag, and run rules. Origins and forecast targets are period starts, so the same platform runs a 10-minute and a daily forecast. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
 
 <figure class="map">
 <div class="scroll">
@@ -85,7 +85,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <rect class="sec" x="944" y="20" width="276" height="150" rx="14"/><text class="sl" x="958" y="42">Lineage</text>
 <rect class="sec" x="944" y="210" width="276" height="400" rx="14"/><text class="sl" x="958" y="232">Feature store</text>
 <rect class="sec" x="20" y="360" width="150" height="250" rx="14"/><text class="sl" x="34" y="382">Monitoring</text>
-<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — Postgres (local Docker now, VM later)</text>
+<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — platform Postgres + separate feature-store Postgres (local Docker now, scale out by config)</text>
 <rect class="sec" x="20" y="20" width="400" height="110" rx="14"/><text class="sl" x="34" y="42">Scheduler — optional profile (Prefect), or cron</text>
 <rect class="bx" x="35" y="52" width="140" height="66" rx="10" style="stroke-dasharray:5 4"/>
 <text class="t" x="105" y="79" text-anchor="middle">prefect-server</text>
@@ -156,7 +156,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <text class="t" x="952" y="722" text-anchor="middle">marquez</text>
 <text class="s" x="952" y="746" text-anchor="middle">optional</text>
 <rect class="db" x="1024" y="690" width="156" height="90" rx="10"/>
-<text class="t" x="1102" y="722" text-anchor="middle">feast DB</text>
+<text class="t" x="1102" y="722" text-anchor="middle">feast-db</text>
 <text class="s" x="1102" y="746" text-anchor="middle">registry · offline</text>
 <text class="s" x="1102" y="766" text-anchor="middle">+ online tables</text>
 <line class="ln" x1="160" y1="240" x2="203" y2="240" marker-end="url(#ah)"/>
@@ -193,8 +193,8 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 </figure>
 
 <div class="figs">
-<div><b>7</b><span>core containers; Prefect (2) and Marquez (2) are optional profiles</span></div>
-<div><b>1</b><span>stateful service: Postgres with 3 core databases; prefect and marquez come with optional profiles</span></div>
+<div><b>8</b><span>core containers; Prefect (2) and Marquez (2) are optional profiles</span></div>
+<div><b>2</b><span>stateful services: the platform Postgres (<code>forecast_app</code>, <code>mlflow</code>; prefect and marquez with their profiles) and the feature-store Postgres</span></div>
 <div><b>3</b><span>job queues: experiment, inference, monitoring</span></div>
 <div><b>0</b><span>message brokers or cloud dependencies</span></div>
 </div>
@@ -237,7 +237,8 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>FS-5</td><td>Feature store</td><td>Known-future events served point-in-time offline and materialized ahead online</td><td>A backtest from before an announcement doesn't see the event. An announced event is online for all its future target periods within one materialize run.</td></tr>
 <tr><td>FS-6</td><td>Feature store</td><td>scheduled_at gives origin (TIME-2); each attempt reads at its own as_of (claim time); history must end exactly at origin</td><td>Daily market grid: at 06:15 Tuesday, origin is Monday and h = 1 is Tuesday. 10-minute grid: at 10:23, origin is the 10:10 bar and h = 1 is 10:20. A late build heals on a deferred retry with a fresh as_of. Past the deadline the job fails and alerts. Tested.</td></tr>
 <tr><td>FS-7</td><td>Feature store</td><td>Event moves and cancellations leave no ghost; late-loaded revisions aren't skipped</td><td>The old period shows no event after the revision. A revision loaded late is expanded. Tested.</td></tr>
-<tr><td>STO-1</td><td>Storage</td><td>All state in one Postgres: <code>forecast_app</code>, <code>mlflow</code>, <code>feast</code>, plus <code>prefect</code> and <code>marquez</code> when those profiles are on</td><td>Stopping every container except Postgres and the artifact volume loses nothing.</td></tr>
+<tr><td>STO-1</td><td>Storage</td><td>All state in Postgres, split by workload: the platform Postgres (<code>forecast_app</code>, <code>mlflow</code>, plus <code>prefect</code> and <code>marquez</code> when those profiles are on) and a separate feature-store Postgres (Feast registry, offline and online stores)</td><td>Stopping every container except the two Postgres services and the artifact volume loses nothing. A backtest's point-in-time join on the feature store doesn't change queue claim latency.</td></tr>
+<tr><td>STO-3</td><td>Storage</td><td>Every component takes its own connection string (platform DSN, feature-store config, MLflow tracking URI, console DSN); no code assumes a shared connection or queries across databases</td><td>Moving any one database to its own instance, or pointing read-only roles at a replica, is a configuration change. Tested by running the suite with the platform and feature-store databases on different servers.</td></tr>
 <tr><td>STO-2</td><td>Storage</td><td>Published forecasts are immutable, with exactly one official forecast per spec and origin, at any cadence</td><td>A second official publish for the same spec and origin hits the <code>forecast.published</code> primary key and its job ends <code>FAILED</code> (already published). Re-runs write to <code>adhoc_forecasts</code>. Replacing an official forecast is a separate, approver-only operation that supersedes the ledger row and its rows in one transaction. Partition count stays bounded at a 10-minute cadence. Tested.</td></tr>
 <tr><td>SCH-1</td><td>Scheduler</td><td>Create runs from each spec's run rules (<code>on: period</code> or <code>cron</code>) and on events, sending the scheduled instant as <code>scheduled_at</code></td><td>A late or retried trigger sends the same scheduled_at, gets the same origin and resolves to the same jobs. Ticks inside one period collapse to one chain. as_of is never set by the scheduler.</td></tr>
 <tr><td>SCH-2</td><td>Scheduler</td><td>Run steps in order and stop on failure</td><td>Enforced by the job queue: <code>predict</code> isn't claimable until <code>materialize</code> SUCCEEDED, and a failure marks downstream jobs <code>UPSTREAM_FAILED</code>. Holds for any scheduler.</td></tr>
@@ -264,7 +265,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>Performance</td><td>Control plane stays responsive. Jobs start promptly.</td><td>Control endpoints p95 under 200 ms. Job pickup within 10 s (5 s poll). Online forecast for up to 100 series with CPU models p95 under 500 ms. On a 10-minute grid, claim → publish of one predict completes well within one period. Proposed targets, to confirm with load.</td></tr>
 <tr><td>Schedule reliability</td><td>Scheduled work runs on time</td><td>Each deadline is met or alerted. Late runs are visible in the scheduler UI.</td></tr>
 <tr><td>Feature freshness</td><td>Online features are current enough to forecast from</td><td>Online store at most one period plus <code>data_lag</code> behind the offline store (e.g. 26 h for daily sources, 12 minutes for a 10-minute grid; set per spec). Online/offline skew sample: zero mismatches.</td></tr>
-<tr><td>Scalability</td><td>Scale by adding processes, not redesigning</td><td>API stateless. Workers added per queue. <code>SKIP LOCKED</code> prevents double claims.</td></tr>
+<tr><td>Scalability</td><td>Scale by adding processes and storage nodes, not redesigning</td><td>API stateless. Workers added per queue. <code>SKIP LOCKED</code> prevents double claims. Storage follows the scale-out path on the Components tab: read replicas, one component per instance, forecasts sharded by spec, old partitions tiered to Parquet; feature-store offline and online stores swap by Feast config.</td></tr>
 <tr><td>Observability</td><td>Every log line and metric ties to a run</td><td>Structured JSON logs carry <code>run_id</code> and <code>job_id</code>. <code>/healthz</code> and <code>/readyz</code> exist.</td></tr>
 <tr><td>Security</td><td>Least privilege and no secrets in specs</td><td>Secrets from env only. API keys map to a principal and roles (viewer, modeler, approver, admin, service), and promotion requires approver ≠ author. Per-service DB roles (<code>exp_role</code>, <code>inf_role</code>, <code>serve_role</code>; publishing only through definer functions). Pinned images. No runtime <code>pip install</code>.</td></tr>
 <tr><td>Maintainability</td><td>Dependencies swappable and upgrades safe</td><td>Feast, MLflow and OpenLineage client pinned, each behind a port, each with an upgrade test.</td></tr>
@@ -275,10 +276,11 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 </div>
 <div role="tabpanel" id="p-components" aria-labelledby="t-components" data-tab="components" hidden>
 <section class="band" id="s-deploy"><div class="wrap">
-<h2>Seven core containers, two optional profiles, one image for all the platform services</h2>
+<h2>Eight core containers, two optional profiles, one image for all the platform services</h2>
 <p>The <code>api</code>, both workers, <code>serve</code> and <code>monitor</code> are the same Python package with different entrypoints. That keeps the model plugins, the Feast SDK and the metric library identical everywhere a forecast is produced or scored.</p>
 <table class="stack"><thead><tr><th>Container</th><th>Runs</th><th>Talks to</th><th>State</th></tr></thead><tbody>
-<tr><td><code>postgres</code></td><td>Postgres 16 with databases <code>forecast_app</code>, <code>mlflow</code>, <code>feast</code></td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>postgres</code></td><td>Platform Postgres 16 with databases <code>forecast_app</code> and <code>mlflow</code> (plus <code>prefect</code>, <code>marquez</code> with their profiles)</td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>feast-db</code></td><td>Feature-store Postgres 16: Feast SQL registry, offline source tables (<code>features.*</code>) and online store (<code>online.*</code>)</td><td>—</td><td>Named volume</td></tr>
 <tr><td><code>mlflow</code></td><td><code>mlflow server</code>, tracking + model registry</td><td>Postgres (<code>mlflow</code> DB), artifact volume</td><td>Artifacts on a volume (MinIO/S3 later)</td></tr>
 <tr><td><code>api</code></td><td>FastAPI on Uvicorn. Validates, records, dispatches. Never trains or predicts in-request.</td><td>Postgres, MLflow (read and alias moves)</td><td>None</td></tr>
 <tr><td><code>worker-exp</code></td><td>Backtest, train, register</td><td>Postgres, Feast, MLflow (read/write)</td><td>None</td></tr>
@@ -293,8 +295,13 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
   postgres:
     image: postgres:16
     environment: { POSTGRES_PASSWORD: ${PG_PASSWORD} }
-    volumes: [pgdata:/var/lib/postgresql/data, ./db/init:/docker-entrypoint-initdb.d]  # creates 3 DBs + roles
+    volumes: [pgdata:/var/lib/postgresql/data, ./db/init:/docker-entrypoint-initdb.d]  # forecast_app, mlflow + roles
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 5s }
+  feast-db:                                 # feature store on its own server: heavy point-in-time joins
+    image: postgres:16                      # never compete with the job queue; swap for a warehouse /
+    environment: { POSTGRES_DB: feast, POSTGRES_USER: feast, POSTGRES_PASSWORD: ${FEAST_PW} }
+    volumes: [feastdata:/var/lib/postgresql/data]   # Redis online store later, by Feast config only
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U feast"], interval: 5s }
   mlflow:
     image: forecast/mlflow:local            # mlflow + psycopg2, pinned
     command: >
@@ -353,7 +360,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
     profiles: [lineage]
     environment: { MARQUEZ_HOST: marquez, MARQUEZ_PORT: 5000 }
     ports: ["3000:3000"]
-volumes: { pgdata: {}, mlartifacts: {} }
+volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
 
 # .env (shared): OPENLINEAGE_NAMESPACE=forecast-platform
 #   with Marquez:    OPENLINEAGE_URL=http://marquez:5000
@@ -393,7 +400,7 @@ volumes: { pgdata: {}, mlartifacts: {} }
 <p class="note">MLflow OSS has no per-role write permissions unless you enable its auth app. In v0 the read-only rule is enforced by the adapter: the inference build of <code>ModelRegistry</code> exposes only <code>resolve</code> and <code>load</code>.</p>
 </div></section>
 <section class="band" id="s-postgres"><div class="wrap">
-<h2>Three core databases, plus two for optional profiles, so any one can move off this instance later</h2>
+<h2>Each workload has its own database, so storage scales out by configuration</h2>
 <h3>Database roles (<code>forecast_app</code>)</h3>
 <table class="stack"><thead><tr><th>Role</th><th>Used by</th><th>Can</th></tr></thead><tbody>
 <tr><td><code>queue_owner</code> (no login)</td><td>—</td><td>Owns <code>core.*</code>, <code>monitoring.*</code> and the queue functions</td></tr>
@@ -409,9 +416,19 @@ volumes: { pgdata: {}, mlartifacts: {} }
 <tr><td><code>forecast_app.forecast</code></td><td><code>forecasts</code> (spec, origin, job_id, attempt, model_version, series_id, ds, h, yhat, q10, q50, q90): <code>LIST (spec)</code> then <code>RANGE (origin)</code> by day (sub-daily grids) or month (daily and coarser), official runs only, owned by <code>forecast_publisher</code>. <code>published</code>: the ledger, one row per (spec, origin). <code>spec_storage</code>: each spec's partition granularity. <code>online_requests</code>, written by <code>serve</code>. Schema <code>forecast_stage</code> holds per-attempt staging tables. <code>adhoc_forecasts</code> (same columns plus purpose), for explicit-version runs and reruns; <code>backtest_metrics</code> (actuals live only in Feast's <code>target_daily</code>)</td><td>worker-inf, worker-exp, loaders</td></tr>
 <tr><td><code>forecast_app.monitoring</code></td><td><code>data_checks</code>, <code>accuracy</code>, <code>alerts</code></td><td>monitor, worker-inf (pre-predict checks)</td></tr>
 <tr><td><code>mlflow</code></td><td>MLflow backend store</td><td>mlflow server</td></tr>
-<tr><td><code>feast</code></td><td>Feast SQL registry, <code>features.*</code> source tables (offline store), <code>online.*</code> tables (online store)</td><td><code>feast apply</code>, feature loaders, <code>materialize</code> jobs</td></tr>
+<tr><td><code>feast</code> (on the separate <code>feast-db</code> server)</td><td>Feast SQL registry, <code>features.*</code> source tables (offline store), <code>online.*</code> tables (online store)</td><td><code>feast apply</code>, feature loaders, <code>materialize</code> jobs</td></tr>
 <tr><td><code>prefect</code> (with the scheduler profile)</td><td>Prefect's own state: deployments, schedules, flow runs, logs</td><td><code>prefect-server</code></td></tr>
 <tr><td><code>marquez</code> (optional)</td><td>Lineage graph: jobs, runs, datasets, versions</td><td>Marquez, from OpenLineage events</td></tr>
+</tbody></table>
+<h3>Scaling storage out</h3>
+<p>No component shares a connection with another or queries across databases, and every key is scoped by spec with UUID ids, so storage grows in steps, each a configuration change rather than a redesign:</p>
+<table class="stack"><thead><tr><th>Step</th><th>When</th><th>How</th></tr></thead><tbody>
+<tr><td>Read replicas</td><td>Console, monitoring and API reads grow</td><td>Postgres streaming replication; <code>console_role</code>, <code>monitor_role</code> and read-only API paths point at the replica</td></tr>
+<tr><td>One component per instance</td><td>Queue, registry backend and forecasts compete for one server</td><td>Give <code>forecast_app</code>, <code>mlflow</code> (and <code>prefect</code>, <code>marquez</code>) their own servers by changing their connection strings. The feature store already runs on its own.</td></tr>
+<tr><td>Shard forecasts by spec</td><td>Many specs or long histories</td><td><code>forecast.forecasts</code> is already partitioned <code>LIST (spec)</code> → <code>RANGE (origin)</code>, so <code>spec</code> is a natural distribution key (e.g. Citus); the <code>published</code> ledger and queue stay on the coordinator</td></tr>
+<tr><td>Tier old forecasts</td><td>History outgrows hot storage</td><td>Detach old origin partitions and archive them to Parquet in object storage; the ledger stays as the index</td></tr>
+<tr><td>Feature store</td><td>Point-in-time joins or online lookups get heavy</td><td>Offline store to DuckDB/Parquet or a warehouse (BigQuery, Snowflake, Spark); online store to Redis or DynamoDB. Feast config changes only; feature definitions stay the same.</td></tr>
+<tr><td>Job queue</td><td>Rarely needed</td><td>Stays on one primary: claims need strict row locking, and its load is one row per run, not per forecast value</td></tr>
 </tbody></table>
 <p>Forecasts are published atomically. The worker writes into a staging table named for its own attempt (<code>stage_&lt;job id&gt;_a&lt;attempt&gt;</code>) and runs sanity checks (non-negative values, monotone quantiles, expected series count, a jump test against the previous origin). It then calls <code>core.publish_forecast</code>, which, in one fenced transaction, inserts the ledger row <code>forecast.published (spec, origin)</code>, copies the staged rows into <code>forecast.forecasts</code> and finishes the job. The ledger's primary key guarantees one official forecast per spec and origin, at a 10-minute cadence as much as a daily one. The job row is locked only if this worker still holds the lease. Replacing an official forecast (approver only) moves the old ledger row and rows to <code>forecast.superseded</code> and publishes the new ones in one transaction. A failed batch never leaves a half-written origin, and a worker that lost its lease never publishes.</p>
 </div></section>
@@ -1279,16 +1296,26 @@ job.payload |= choice.as_payload()                    # pinned; the worker never
 
 <div role="tabpanel" id="p-features" aria-labelledby="t-features" data-tab="features" hidden>
 <section class="band" id="s-feast"><div class="wrap">
-<h2>Feast serves the same feature definitions two ways: point-in-time offline, latest values online</h2>
+<h2>Feature-store first: features are defined once and served the same way everywhere</h2>
+<p>Every model input comes from the feature store; no model, worker or notebook reads source tables directly. That one rule is what makes forecasts trustworthy:</p>
+<table class="stack"><thead><tr><th>Property</th><th>What it guarantees</th></tr></thead><tbody>
+<tr><td><b>Defined once</b></td><td>A feature view and the feature service a spec names are the single definition, used by training, backtests, batch prediction and online serving. No copy of the logic in a model plugin can drift.</td></tr>
+<tr><td><b>Point-in-time correct</b></td><td>Every read is as of a moment (a run's <code>as_of</code>): a backtest at an old origin sees only what was known then, so no future data leaks into training or evaluation.</td></tr>
+<tr><td><b>Offline and online parity</b></td><td>Batch reads the offline store, <code>serve</code> reads the online store, both through the same feature service and the same frame builder; a skew check compares samples of the two after each materialize.</td></tr>
+<tr><td><b>Reproducible</b></td><td>Values are stamped with when they became known and corrections are new rows, so a <code>:rerun</code> at the recorded <code>as_of</code> reads exactly the inputs of the original run.</td></tr>
+<tr><td><b>Versioned</b></td><td>A feature service used by a registered model version is never edited; changes ship as <code>_v2</code>, so old models stay runnable and comparable.</td></tr>
+<tr><td><b>Its own storage</b></td><td>The feature store runs on its own Postgres server, and its offline and online stores can each be swapped (warehouse, Parquet, Redis) by configuration as it grows.</td></tr>
+</tbody></table>
+<h3>Feast serves the same feature definitions two ways: point-in-time offline, latest values online</h3>
 <p>Training, backtests and batch predictions read the <b>offline store</b>: historical, point-in-time-correct joins, as of any origin. Online forecast requests read the <b>online store</b>: the latest value of each feature for a key, in milliseconds. A scheduled <b>materialize</b> job copies the newest offline values into the online store. Both read the same feature views and the same feature service, so a model sees identically defined inputs in batch and online.</p>
 
 <div class="two">
 <div>
 <h3>v0 configuration</h3>
 <ul>
-<li>SQL registry in the <code>feast</code> database.</li>
+<li>SQL registry in the <code>feast</code> database on the <b>separate feature-store server</b> (<code>feast-db</code>), not the platform Postgres.</li>
 <li>Offline store: Postgres, reading source tables in <code>feast.features</code>.</li>
-<li>Online store: Postgres, in its own schema in the <code>feast</code> database. Nothing new to run. Redis is a config change later, if latency or load needs it.</li>
+<li>Online store: Postgres, in its own schema in the <code>feast</code> database on <code>feast-db</code>. Redis is a config change later, if latency or load needs it.</li>
 <li>Materialization: a <code>materialize</code> job on the inference queue, started by the scheduler after each source load and before the online cut-off. Incremental, from the last materialized timestamp to now.</li>
 <li>The feature repo lives in git. Its commit SHA and the <code>feature_service</code> name are recorded in every run manifest.</li>
 <li>Pin the Feast version. Its Postgres offline and online stores are community-maintained, so each upgrade gets an adapter test against both.</li>
@@ -1363,7 +1390,7 @@ def online_frames(spec, series_ids, overrides=None):
 </div></section>
 <section class="band" id="s-repo"><div class="wrap">
 <h2>The feature repo declares what Feast serves; deriving features happens upstream</h2>
-<p>Feast has a <b>registry</b>: the catalogue of entities, data sources, feature views and feature services, stored here in the <code>feast</code> database and written by <code>feast apply</code>. Feast does only light <b>feature derivation</b>: row-level on-demand transformations, plus batch and stream transformations on some compute engines. In this design, features are derived upstream by SQL jobs that write append-only tables in <code>features.*</code>. Target lags for recursive models are computed in the plugin. Feast stores, versions and serves the results.</p>
+<p>Feast has a <b>registry</b>: the catalogue of entities, data sources, feature views and feature services, stored here in the <code>feast</code> database on the feature-store server and written by <code>feast apply</code>. Feast does only light <b>feature derivation</b>: row-level on-demand transformations, plus batch and stream transformations on some compute engines. In this design, features are derived upstream by SQL jobs that write append-only tables in <code>features.*</code>. Target lags for recursive models are computed in the plugin. Feast stores, versions and serves the results.</p>
 <table class="stack"><thead><tr><th>Capability</th><th>In Feast?</th><th>In this design</th></tr></thead><tbody>
 <tr><td>Registry (entities, sources, views, services)</td><td>Yes</td><td>SQL registry in the <code>feast</code> DB, from the repo below via <code>feast apply</code> in CI</td></tr>
 <tr><td>Point-in-time offline retrieval</td><td>Yes</td><td><code>get_historical_features</code> for training, backtests, batch</td></tr>
@@ -1373,7 +1400,7 @@ def online_frames(spec, series_ids, overrides=None):
 <div class="two">
 <div><h3>Repo layout</h3>
 <div class="pre"><button class="cp" type="button">Copy</button><pre><code>feature_repo/
-  feature_store.yaml            registry, offline and online store (env: PG_HOST, FEAST_PW)
+  feature_store.yaml            registry, offline and online store on feast-db (env: PG_HOST, FEAST_PW)
   entities.py                   entity (entity_id), target_ts (ISO-8601 UTC start of the target period)
   sources.py                    one PostgreSQLSource per table in schema features
   views.py                      target_daily, target_recent, target_lags, entity_static, event_calendar
