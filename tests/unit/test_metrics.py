@@ -93,3 +93,11 @@ def test_skill_uses_only_intersection_of_cells() -> None:
     # benchmark misses D[2]; on shared cells model wape 0.1, bench wape 0.2
     bench = score_forecasts(_fc([12.0, 12.0], D[:2]), _act([10.0, 10.0], D[:2]))
     assert summarize(cells, bench)["skill_vs_snaive"] == pytest.approx(0.5)
+
+
+def test_score_forecasts_output_sorted_regardless_of_input_order() -> None:
+    fc = pa.concat_tables([_fc([3.0, 2.0, 1.0], sid="b"), _fc([1.0, 2.0, 3.0], sid="a")])
+    act = pa.concat_tables([_act([1.0, 2.0, 3.0], sid="b"), _act([1.0, 2.0, 3.0], sid="a")])
+    out = score_forecasts(fc.take([5, 0, 3, 1, 4, 2]), act)
+    assert out["series_id"].to_pylist() == ["a"] * 3 + ["b"] * 3
+    assert out["ds"].to_pylist() == D + D

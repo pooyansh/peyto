@@ -76,23 +76,16 @@ def skill(model_err: float, bench_err: float) -> float:
 
 
 def _join(left: pa.Table, right: pa.Table, keys: list[str]) -> pa.Table:
-    """Inner join on ``keys`` (right keys unique), keeping left order.
+    """Native Arrow inner join on ``keys``; row order is unspecified (callers sort).
 
-    Implemented with an index lookup because ``pyarrow.Table.join`` fails on some
-    multi-key inputs (``key_cmp and keys must have the same size``).
+    Raises:
+        ValueError: If a non-key column name appears on both sides, which Arrow would
+            silently suffix or reject.
     """
-    right_keys = zip(*(right[k].to_pylist() for k in keys), strict=True)
-    index = {key: i for i, key in enumerate(right_keys)}
-    left_keys = zip(*(left[k].to_pylist() for k in keys), strict=True)
-    pairs = [(i, index[key]) for i, key in enumerate(left_keys) if key in index]
-    left_idx = pa.array([p[0] for p in pairs], type=pa.int64())
-    right_idx = pa.array([p[1] for p in pairs], type=pa.int64())
-    out = left.take(left_idx)
-    right_taken = right.take(right_idx)
-    for name in right.column_names:
-        if name not in keys:
-            out = out.append_column(name, right_taken[name])
-    return out
+    clash = (set(left.column_names) & set(right.column_names)) - set(keys)
+    if clash:
+        raise ValueError(f"non-key columns present on both sides: {sorted(clash)}")
+    return left.join(right, keys=keys, join_type="inner")
 
 
 def score_forecasts(forecast: pa.Table, actuals: pa.Table) -> pa.Table:
