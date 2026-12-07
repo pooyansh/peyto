@@ -1,98 +1,150 @@
-# peyto
+<p align="center">
+  <img src="docs/Peyto%20Lake.webp" alt="Peyto Lake" width="100%">
+</p>
 
-A model-agnostic forecasting platform: any cadence, pluggable models, controlled runs.
+<h1 align="center">peyto</h1>
 
-Register a **spec**. It holds your series, a time grid (every 10 minutes, daily, market days, session bars, or your own plugin), a data lag and run rules. peyto derives origins, targets, deadlines and schedules from it. Models are plugins that must pass a behavioural conformance gate. A Postgres job queue with fenced leases runs them. Forecasts publish exactly once per (spec, origin). A model reaches production only by promotion through a gate.
+<p align="center">
+  <b>A model-agnostic forecasting platform: any cadence, pluggable models, controlled runs.</b>
+</p>
 
-> **Status: early development.** The foundations are built:
-> - time model and model contracts
-> - job queue
-> - exactly-once publishing
-> - model registry and promotion
-> - recursive forecasting
->
-> The spec and HTTP API layer is in progress. Workers, the feature store, online serving, monitoring and scheduling come next. Nothing is production-ready yet.
+<p align="center">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-3776AB">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
+  <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange">
+</p>
+
+---
+
+Most forecasting code starts as a notebook and ends up as a tangle of cron jobs, ad-hoc tables and "which model is live?" questions. **peyto** is the platform layer underneath: you describe *what* to forecast and *when*, plug in *any* model, and the platform takes care of the time logic, runs, retries, publishing and safe promotion to production.
+
+## How it works
+
+**1. Describe a forecast once, as a spec.**
+
+```yaml
+kind: ForecastSpec
+metadata: { name: demand_10min }
+time:
+  timezone: America/Toronto
+  grid: { kind: fixed, every: 10m }        # or daily, market days, session bars, your own grid
+  data_lag: 2m                              # a period's data is complete 2 minutes after it ends
+  runs:
+    - { name: live, on: period, steps: [predict], deadline: 5m }
+horizon: { steps: 12, gap: 0 }
+model:
+  plugin: seasonal_naive                    # any registered model plugin
+  quantiles: [0.1, 0.5, 0.9]
+promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
+```
+
+**2. The platform derives the rest.** It works out which period is the latest complete one (the *origin*), which periods to forecast, when each run is due and when it's late. It does this the same way for 10-minute bars and for market days with holidays.
+
+**3. Runs are executed, published once, and promoted safely.**
+- **Running:** jobs run from a Postgres queue with fenced leases, so a stalled worker can never publish.
+- **Publishing:** each (spec, origin) is published exactly once.
+- **Promotion:** a new model version reaches production only by passing a promotion gate. Every change is audited and can be rolled back.
+
+## Highlights
+
+- 🕒 **Time you define.**
+  - Fixed grids (every 10 minutes, every day), calendar grids (market days, business days, session bars) or a custom grid plugin.
+  - Origins, targets, deadlines and maturity all follow from the grid.
+  - Forecast gaps and wall-clock lags (`{every: 1d}`) are first-class.
+- 🧩 **Any model.**
+  - A small `Forecaster` protocol (fit / predict / save / load, Arrow in and out) and an entry point.
+  - Every plugin must pass a behavioural conformance gate: no leakage, correct shape, monotone quantiles, reproducible save/load, gap consistency, and more.
+  - Recursive models get a shared in-memory roll-through base.
+- 🛡️ **Controlled runs.**
+  - Fenced leases, heartbeats and reaping.
+  - Retries that back off when data is late.
+  - Dependencies across queues.
+  - Exactly-once publishing through a ledger.
+- 🚦 **Safe promotion.**
+  - A model registry (MLflow, or plain files), a seven-check promotion gate and an audited promote/rollback history.
+  - Experimentation and inference never share a write path.
+- 🧱 **Small footprint.** One Postgres, no message broker, one `docker compose up` (planned).
 
 ## Architecture
 
-![v0 architecture](docs/architecture.svg)
+<p align="center">
+  <img src="docs/architecture.svg" alt="peyto v0 architecture" width="100%">
+</p>
 
-One Postgres, three queues, no broker. Experimentation (train/backtest) and inference (predict/serve) never share a write path. The only bridge between them is promoting a model version to `@champion` through the gate. Full design: [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
-
-## Core ideas
-
-- **Time is user-defined.**
-  - A `TimeGrid` of half-open periods decides origins (`end + data_lag ≤ scheduled_at`), targets, deadlines and maturity. The same rules work for 10-minute bars and market days.
-  - Scheduler ticks collapse per origin.
-  - A forecast gap (`horizon: {steps, gap}`) is rolled through but not published.
-- **Models are plugins.**
-  - Any class satisfying the `Forecaster` protocol (fit / predict / save / load, Arrow in/out) registers through the `peyto.models` entry point.
-  - It must pass the conformance gate: seven behavioural checks, sized from the plugin's declared capabilities.
-  - `seasonal_naive` is the benchmark. `ar_recursive` is the reference recursive model, built on a shared in-memory roll-through base.
-- **Runs are controlled.**
-  - Fenced leases (`worker_id`, `attempt`), heartbeats and reaping.
-  - Retries with deferrals, and dependency ordering across queues.
-  - Exactly-once publishing through a `(spec, origin)` ledger.
-- **Promotion is gated and audited.**
-  - Versions live in a swappable registry: MLflow, or the filesystem for tests.
-  - A seven-check gate covers evidence, benchmark skill, comparison with the champion, event windows, calibration, loadability and approval.
-  - Every alias move is audited in Postgres, with crash recovery and one-step rollback.
-- **Isolation is per spec.** Two models forecasting the same series never conflict: keys, partitions, feature tables and champion aliases are all spec-scoped.
+One Postgres instance holds specs, jobs, forecasts, the model registry's backend and the feature store's registry. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
 
 ## Status
 
-| Milestone | Scope | State |
+peyto is in **early development**: the foundations are built and the end-to-end pipeline is being assembled.
+
+| | Milestone | |
 |---|---|---|
-| M0 | Scaffold: Python 3.12, uv, strict typing and linting | ✅ done |
-| M1 | Time grid, model contracts, `seasonal_naive`, plugin discovery, conformance gate | ✅ done |
-| M2 | Postgres job queue: fenced leases, chains, tick collapse, deferrals | ✅ done |
-| M3 | Exactly-once publishing: ledger, range partitions, publisher functions | ✅ done |
-| M5 | Model registry (filesystem + MLflow), promotion gate, promotion/rollback audit | ✅ done |
-| — | Recursive strategy: roll-through base, `ar_recursive`, gap-consistency check | ✅ done |
-| M4 | Specs (validation, time block) and the HTTP control-plane API | 🚧 in progress |
-| M6 | Workers and the first end-to-end slice: backtest → train → promote → predict → publish | 📋 next |
-| M7 | Feature store: point-in-time offline reads, online store, materialization, events | 📋 planned |
-| M8 | Online serving: champion hot-swap, origin rule, stale-history handling | 📋 planned |
-| M9 | Monitoring and health: relative deadlines, accuracy on matured periods, alerts | 📋 planned |
-| M10 | Scheduler (cron tick or Prefect) and OpenLineage, end-to-end CI on `docker compose up` | 📋 planned |
+| ✅ | Time model, model contracts, conformance gate, `seasonal_naive` and `ar_recursive` | M1 |
+| ✅ | Postgres job queue with fenced leases, chains and tick collapse | M2 |
+| ✅ | Exactly-once publishing with a (spec, origin) ledger | M3 |
+| ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
+| 🚧 | Spec validation and the HTTP control-plane API | M4 |
+| 🚧 | Lightweight read-only web console | |
+| 📋 | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
+| 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
 
-### Open design decisions
+Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
 
-- **Quantile model.** Support any quantile level, not only whole percents, so a 95% interval (2.5 % / 97.5 %) works. Plugins would declare which levels they can produce and whether they need them at training time. Point-only models would get intervals through a residual/conformal wrapper. Published forecasts would store any number of levels.
-- **Health tooling.** Which monitoring stack collects and alerts on the health signals (see the design doc's Health tab).
+## Getting started
 
-## Development
-
-Python 3.12 + [uv](https://docs.astral.sh/uv/). Docker is needed for integration tests only.
+You need Python 3.12 and [uv](https://docs.astral.sh/uv/). Docker is only needed for the integration tests.
 
 ```bash
+git clone git@github.com:pooyansh/peyto.git && cd peyto
 uv sync
-uv run pytest -m "not integration"   # unit suite, no Docker needed
-uv run pytest -m integration         # Postgres 16 via testcontainers, MLflow on SQLite
-uv run ruff check . && uv run ruff format --check . && uv run mypy src
+
+uv run pytest -m "not integration"   # fast unit suite, no Docker
+uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow on SQLite
+uv run ruff check . && uv run mypy src
 ```
 
-MLflow is an optional extra: `uv sync --extra mlflow` (it is already in the dev group).
+### Write a model plugin
 
-## Layout
+```python
+from peyto.contracts import Capabilities, ForecastInputs, ForecastOutput
+
+class MyModel:
+    name = "my_model"                      # must match the entry-point name
+    version = "0.1.0"
+    capabilities = Capabilities(requires_fit=True, global_model=True, past_covariates=False,
+                                future_covariates=False, static_covariates=False,
+                                output="quantile")
+    params_schema = MyParams               # a pydantic model
+
+    def fit(self, inputs: ForecastInputs, *, seed=None): ...
+    def predict(self, inputs: ForecastInputs, *, quantiles=(0.5,)) -> ForecastOutput: ...
+    def save(self, directory): ...
+    @classmethod
+    def load(cls, directory, manifest): ...
+```
+
+Register it under the `peyto.models` entry point. `run_conformance(MyModel)` then tells you whether it is ready.
+
+## Project layout
 
 ```
-src/peyto/timegrid/       periods, grids (fixed / calendar / plugin), origin, run and lag rules
-src/peyto/contracts.py    Forecaster protocol, ForecastInputs/Output, capabilities
-src/peyto/plugins/        seasonal_naive, recursive base, ar_recursive, entry-point discovery
-src/peyto/conformance.py  registration gate (seven behavioural checks)
-src/peyto/jobqueue/       keys, client, leases, chains
-src/peyto/publish.py      fenced, exactly-once publishing
-src/peyto/partitions.py   partition granularity and rolling-window maintenance
-src/peyto/registry/       registry port, filesystem and MLflow adapters, generic loader
-src/peyto/promotion/      promotion gate and promotion/rollback service
-src/peyto/testing/        synthetic inputs and calendar builders for tests
-db/migrations/            Postgres roles, queue, publishing and promotion schemas
-docs/                     design doc, decisions log, architecture diagram
+src/peyto/timegrid/     periods, grids, origin, run and lag rules
+src/peyto/contracts.py  the Forecaster protocol and its data types
+src/peyto/plugins/      seasonal_naive, ar_recursive, recursive base, discovery
+src/peyto/conformance.py  the registration gate
+src/peyto/jobqueue/     queue client, leases, chains
+src/peyto/publish.py    exactly-once publishing
+src/peyto/registry/     model registry port and adapters
+src/peyto/promotion/    promotion gate and promote/rollback service
+db/migrations/          Postgres schema, roles and fenced functions
+docs/                   design document, decisions log, architecture diagram
 ```
 
-Decisions and deviations: [docs/decisions.md](docs/decisions.md).
+## Documentation
+
+- [Design document](docs/forecast_platform_v0.html): the full v0 design, requirements and rationale.
+- [Decisions log](docs/decisions.md): choices made on top of the design, with reasons.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE)
