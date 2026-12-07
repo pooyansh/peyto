@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 peyto-console = "peyto.console.app:main"
+peyto-api = "peyto.api.app:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -78,6 +79,13 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "peyto.api.deps.require_role"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest fixtures imported from api_fixtures are "redefined" by test arguments.
+"tests/integration/test_api_*.py" = ["F811"]
 
 [tool.mypy]
 python_version = "3.12"

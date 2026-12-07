@@ -1,0 +1,84 @@
+"""Meta routes, health/readiness and startup reconcile."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
+from contract import make_manifest, save_model
+from fastapi.testclient import TestClient
+
+from peyto.api.app import create_app
+from peyto.api.settings import ApiSettings
+from peyto.registry import FilesystemRegistry
+
+pytestmark = pytest.mark.integration
+
+Db = dict[str, psycopg.Connection[Any]]
+
+
+def test_plugins_list_has_capabilities_and_params_schema(api_client: ApiClientFactory) -> None:
+    items = {p["name"]: p for p in api_client().get("/v1/plugins").json()}
+    assert {"seasonal_naive", "ar_recursive"} <= set(items)
+    sn = items["seasonal_naive"]
+    assert sn["version"]
+    assert isinstance(sn["capabilities"]["requires_fit"], bool)
+    assert sn["capabilities"]["output"] in {"point", "quantile", "samples"}
+    assert sn["params_schema"]["type"] == "object"
+
+
+def test_plugin_detail_and_unknown_404(api_client: ApiClientFactory) -> None:
+    client = api_client()
+    assert client.get("/v1/plugins/ar_recursive").json()["name"] == "ar_recursive"
+    assert client.get("/v1/plugins/nope").status_code == 404
+
+
+def test_grids_include_fixed_and_calendar(api_client: ApiClientFactory) -> None:
+    kinds = {g["kind"] for g in api_client().get("/v1/grids").json()}
+    assert {"fixed", "calendar"} <= kinds
+
+
+def test_healthz_needs_no_db_or_key() -> None:
+    settings = ApiSettings(dsn="postgresql://api_role@127.0.0.1:1/x", registry_root="/nonexistent")
+    with TestClient(create_app(settings, FilesystemRegistry("/tmp/unused-peyto"))) as client:
+        for path in ("/healthz", "/v1/healthz"):
+            assert client.get(path).json() == {"status": "ok"}
+
+
+def test_readyz_ok_with_db(api_client: ApiClientFactory) -> None:
+    r = api_client(roles=None).get("/readyz")
+    assert r.status_code == 200, r.json()
+
+
+def test_readyz_503_with_bad_dsn(tmp_path: Path) -> None:
+    settings = ApiSettings(
+        dsn="postgresql://api_role@127.0.0.1:1/x", registry_root=str(tmp_path / "reg")
+    )
+    with TestClient(create_app(settings)) as client:  # startup must survive the dead DB
+        r = client.get("/readyz")
+    assert r.status_code == 503
+    assert any("postgres" in reason for reason in r.json()["reasons"])
+
+
+def test_startup_reconcile_closes_pending_promotion(
+    db: Db, api_settings: ApiSettings, tmp_path: Path
+) -> None:
+    reg = FilesystemRegistry(tmp_path / "reg2")
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    _, artifact = save_model(model_dir)
+    version = reg.register("rm", str(model_dir), artifact, make_manifest("run-0"), {"m": 1.0})
+    reg.set_alias("rm", "champion", version)
+    db["super"].execute("TRUNCATE core.promotions")
+    db["super"].execute(
+        "INSERT INTO core.promotions (model_name, to_version, kind, actor) "
+        "VALUES ('rm', %s, 'promote', 'x')",
+        (version,),
+    )
+    with TestClient(create_app(api_settings, reg)):
+        pass
+    row = db["super"].execute("SELECT state FROM core.promotions WHERE model_name='rm'").fetchone()
+    assert row is not None and row[0] == "DONE"
