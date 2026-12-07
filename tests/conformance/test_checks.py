@@ -126,7 +126,9 @@ class _JitteredNaive(SeasonalNaive):
     ) -> ForecastOutput:  # type: ignore[override]
         out = super().predict(inputs, quantiles=quantiles)
         type(self)._calls += 1
-        shift = pa.scalar(1e-9 * type(self)._calls)
+        # 1e-12 * calls stays well within rtol=1e-9 tolerance even after many calls,
+        # but is large enough to fail bitwise equality.
+        shift = pa.scalar(1e-12 * type(self)._calls)
         table = out.table
         for name in ("mean", *[c for c in table.column_names if c.startswith("q")]):
             idx = table.schema.get_field_index(name)
