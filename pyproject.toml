@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 peyto-console = "peyto.console.app:main"
 peyto-api = "peyto.api.app:main"
+peyto-worker = "peyto.worker.cli:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -39,6 +40,10 @@ api = [
     "fastapi>=0.115",
     "psycopg[binary]>=3.2",
     "uvicorn>=0.30",
+]
+
+worker = [
+    "psycopg[binary]>=3.2",
 ]
 
 [dependency-groups]
