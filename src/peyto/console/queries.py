@@ -7,6 +7,7 @@ consistent regardless of clock skew between the console host and Postgres.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -36,10 +37,12 @@ __all__ = [
     "champions",
     "forecast_preview",
     "promotions",
+    "publication",
     "publications",
     "queue_summary",
     "recent_chains",
     "recent_runs",
+    "runs_for_jobs",
 ]
 
 MAX_LIMIT = 500
@@ -65,6 +68,7 @@ class QueueRow:
     counts: dict[str, int] = field(default_factory=dict)
     oldest_pending_age_s: float | None = None
     deferred: int = 0
+    oldest_blocked_age_s: float | None = None
 
     def count(self, state: str) -> int:
         """Number of jobs in ``state`` (0 when none)."""
@@ -78,34 +82,57 @@ class QueueSummary:
     queues: tuple[QueueRow, ...]
     oldest_pending_age_s: float | None
     deferred: int
+    oldest_blocked_age_s: float | None = None
+
+
+_PENDING_AGES_SQL = """
+SELECT queue,
+  extract(epoch FROM now() - min(since) FILTER (WHERE NOT deferred AND NOT blocked)) AS oldest,
+  extract(epoch FROM now() - min(since) FILTER (WHERE blocked AND NOT deferred)) AS oldest_blocked,
+  count(*) FILTER (WHERE deferred) AS deferred
+FROM (
+  SELECT j.queue,
+    (j.not_before IS NOT NULL AND j.not_before > now()) AS deferred,
+    EXISTS (SELECT 1 FROM core.jobs d
+            WHERE d.id = ANY (j.depends_on) AND d.state <> 'SUCCEEDED') AS blocked,
+    CASE WHEN j.attempts > 0
+         THEN coalesce((SELECT max(r.finished_at) FROM core.runs r WHERE r.job_id = j.id),
+                       j.created_at)
+         ELSE j.created_at END AS since
+  FROM core.jobs j WHERE j.state = 'PENDING'
+) p GROUP BY queue
+"""
 
 
 def queue_summary(conn: psycopg.Connection[Any]) -> QueueSummary:
-    """Counts by queue x state, oldest PENDING age and the deferred (not_before) count."""
+    """Counts by queue x state, oldest runnable PENDING age and the deferred (not_before) count.
+
+    The oldest pending age covers runnable work only: not deferred and every dependency
+    SUCCEEDED. It is measured from ``created_at`` (or, for a job that went back to PENDING after
+    an attempt, from the end of its latest run). Dependency-blocked jobs are aged separately.
+    """
     counts: dict[str, dict[str, int]] = {q: {} for q in QUEUES}
     for r in _rows(conn, "SELECT queue, state, count(*) AS n FROM core.jobs GROUP BY 1, 2"):
         counts.setdefault(r["queue"], {})[r["state"]] = r["n"]
-    extra = {
-        r["queue"]: r
-        for r in _rows(
-            conn,
-            "SELECT queue,"
-            " extract(epoch FROM now() - min(created_at)) AS oldest,"
-            " count(*) FILTER (WHERE not_before > now()) AS deferred"
-            " FROM core.jobs WHERE state = 'PENDING' GROUP BY queue",
-        )
-    }
+    extra = {r["queue"]: r for r in _rows(conn, _PENDING_AGES_SQL)}
     rows = tuple(
         QueueRow(
             queue=q,
             counts=c,
             oldest_pending_age_s=_opt_float(extra[q]["oldest"]) if q in extra else None,
             deferred=extra[q]["deferred"] if q in extra else 0,
+            oldest_blocked_age_s=_opt_float(extra[q]["oldest_blocked"]) if q in extra else None,
         )
         for q, c in counts.items()
     )
     ages = [r.oldest_pending_age_s for r in rows if r.oldest_pending_age_s is not None]
-    return QueueSummary(rows, max(ages) if ages else None, sum(r.deferred for r in rows))
+    blocked = [r.oldest_blocked_age_s for r in rows if r.oldest_blocked_age_s is not None]
+    return QueueSummary(
+        rows,
+        max(ages) if ages else None,
+        sum(r.deferred for r in rows),
+        max(blocked) if blocked else None,
+    )
 
 
 def _opt_float(value: Any) -> float | None:
@@ -276,15 +303,20 @@ def recent_runs(
     conn: psycopg.Connection[Any], limit: int = 100, job_id: UUID | None = None
 ) -> tuple[Run, ...]:
     """Newest attempts first; ``duration_s`` is None while an attempt is still running."""
+    return _runs(conn, "(%s::uuid IS NULL OR r.job_id = %s)", (job_id, job_id), limit)
+
+
+def _runs(
+    conn: psycopg.Connection[Any], where: str, params: tuple[Any, ...], limit: int
+) -> tuple[Run, ...]:
     rows = _rows(
         conn,
         "SELECT r.id, r.job_id, r.attempt, r.worker_id, j.kind, j.spec_name, r.as_of,"
         " r.started_at, r.finished_at, r.outcome,"
         " extract(epoch FROM r.finished_at - r.started_at) AS duration"
-        " FROM core.runs r JOIN core.jobs j ON j.id = r.job_id"
-        " WHERE (%s::uuid IS NULL OR r.job_id = %s)"
+        f" FROM core.runs r JOIN core.jobs j ON j.id = r.job_id WHERE {where}"
         " ORDER BY r.started_at DESC, r.attempt DESC LIMIT %s",
-        (job_id, job_id, _cap(limit)),
+        (*params, _cap(limit)),
     )
     return tuple(
         Run(
@@ -302,6 +334,13 @@ def recent_runs(
         )
         for r in rows
     )
+
+
+def runs_for_jobs(
+    conn: psycopg.Connection[Any], job_ids: Sequence[UUID], limit: int = 100
+) -> tuple[Run, ...]:
+    """Newest attempts first across the given (distinct) jobs."""
+    return _runs(conn, "r.job_id = ANY(%s)", (list(dict.fromkeys(job_ids)),), limit)
 
 
 @dataclass(frozen=True)
@@ -329,6 +368,17 @@ def publications(
         (spec, spec, _cap(limit)),
     )
     return tuple(Publication(**r) for r in rows)
+
+
+def publication(conn: psycopg.Connection[Any], spec: str, origin: datetime) -> Publication | None:
+    """The ledger row of one (spec, origin) by primary key, or None."""
+    rows = _rows(
+        conn,
+        "SELECT spec, origin, job_id, attempt, model_version, n_rows, published_at"
+        " FROM forecast.published WHERE spec = %s AND origin = %s",
+        (spec, origin),
+    )
+    return Publication(**rows[0]) if rows else None
 
 
 @dataclass(frozen=True)
@@ -408,10 +458,15 @@ class Champion:
     since: datetime | None
 
 
-def _replay(rows: list[Any]) -> list[int]:
-    """Champion stack from DONE rows in order (same rules as the promotion service)."""
+def _replay(rows: list[Any]) -> tuple[list[int], Any]:
+    """Champion stack from DONE rows in order (same rules as the promotion service).
+
+    Also returns the ``finished_at`` of the row that last changed the top of the stack.
+    """
     stack: list[int] = []
+    since: Any = None
     for r in rows:
+        top = stack[-1] if stack else None
         to, frm = r["to_version"], r["from_version"]
         if r["kind"] == "promote":
             if not stack and frm is not None:
@@ -422,7 +477,9 @@ def _replay(rows: list[Any]) -> list[int]:
             del stack[len(stack) - stack[::-1].index(to) :]
         else:
             stack.append(to)
-    return stack
+        if (stack[-1] if stack else None) != top:
+            since = r["finished_at"]
+    return stack, since
 
 
 def champions(conn: psycopg.Connection[Any]) -> tuple[Champion, ...]:
@@ -430,21 +487,21 @@ def champions(conn: psycopg.Connection[Any]) -> tuple[Champion, ...]:
     rows = _rows(
         conn,
         "SELECT model_name, kind, from_version, to_version, finished_at FROM core.promotions"
-        " WHERE state = 'DONE' ORDER BY model_name, created_at, finished_at",
+        " WHERE state = 'DONE' ORDER BY model_name, created_at, finished_at, id",
     )
     by_model: dict[str, list[Any]] = {}
     for r in rows:
         by_model.setdefault(r["model_name"], []).append(r)
     out = []
     for name, model_rows in by_model.items():
-        stack = _replay(model_rows)
+        stack, since = _replay(model_rows)
         if stack:
             out.append(
                 Champion(
                     model_name=name,
                     champion=stack[-1],
                     previous=stack[-2] if len(stack) > 1 else None,
-                    since=model_rows[-1]["finished_at"],
+                    since=since,
                 )
             )
     return tuple(out)

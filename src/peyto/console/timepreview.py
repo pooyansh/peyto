@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from peyto.testing.calendars import weekdays
 from peyto.timegrid import (
     InMemoryCalendarSource,
     Period,
@@ -22,6 +21,7 @@ from peyto.timegrid import (
     run_times,
     target_periods,
     validate_tz,
+    weekdays,
 )
 
 __all__ = ["Preview", "preview"]
@@ -29,6 +29,7 @@ __all__ = ["Preview", "preview"]
 _FORM_CALENDAR = "form"
 _FORM_KEYS = ("first", "last", "holidays")
 MAX_PERIODS_IN_WINDOW = 2000
+MAX_CALENDAR_DAYS = 1096  # about three years
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,8 @@ def _calendar_days(cfg: Mapping[str, Any]) -> list[date]:
     first, last = _as_date(cfg["first"]), _as_date(cfg["last"])
     if last < first:
         raise ValueError("calendar 'last' must not be before 'first'")
+    if (last - first).days > MAX_CALENDAR_DAYS:
+        raise ValueError(f"calendar range must span at most {MAX_CALENDAR_DAYS} days")
     holidays: Collection[Any] = cfg.get("holidays") or ()
     return weekdays(first, last, {_as_date(h) for h in holidays})
 

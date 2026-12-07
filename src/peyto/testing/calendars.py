@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from datetime import date, time, timedelta
 
-from peyto.timegrid import CalendarGrid
+from peyto.timegrid import CalendarGrid, weekdays
 
 __all__ = [
     "MARKET_HOLIDAYS",
@@ -20,16 +19,8 @@ MARKET_TZ = "America/Toronto"
 MARKET_HOLIDAYS = frozenset({date(2026, 12, 25), date(2026, 12, 28)})
 _MARKET_FIRST = date(2026, 11, 2)
 _MARKET_LAST = date(2027, 1, 31)
-_WEEKDAY_LIMIT = 5
 _SESSION = (time(9, 30), time(16, 0))
 _SESSION_STEP = timedelta(minutes=10)
-
-
-def weekdays(first: date, last: date, exclude: Collection[date] = ()) -> list[date]:
-    """Monday-to-Friday dates from ``first`` to ``last`` inclusive, minus ``exclude``."""
-    n_days = (last - first).days + 1
-    days = (first + timedelta(days=i) for i in range(n_days))
-    return [d for d in days if d.weekday() < _WEEKDAY_LIMIT and d not in exclude]
 
 
 def market_days() -> list[date]:

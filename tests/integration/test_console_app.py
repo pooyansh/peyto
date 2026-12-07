@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import timedelta
 from urllib.parse import quote
 
 import pytest
@@ -156,3 +157,38 @@ def test_time_page_reports_bad_input_inline() -> None:
         },
     )
     assert r.status_code == 200 and "Targets" in r.text
+
+
+def test_old_publication_beyond_the_list_cap_still_opens(
+    client: TestClient, db: Db, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("peyto.console.queries.MAX_LIMIT", 2)
+    for i in range(3):
+        db["super"].execute(
+            "INSERT INTO forecast.published VALUES ('cs1', %s, gen_random_uuid(), 1, 1, 1,"
+            " now() + make_interval(hours => %s))",
+            (ORIGIN + timedelta(days=i + 1), i + 1),
+        )
+    oldest = ORIGIN + timedelta(days=1)
+    r = client.get(f"/publishing/cs1/{quote(oldest.isoformat(), safe='')}")
+    assert r.status_code == 200 and "No ledger row" not in r.text
+
+
+def test_chain_with_repeated_job_ids_lists_each_attempt_once(
+    client: TestClient, db: Db, seeded: Seeded
+) -> None:
+    db["super"].execute(
+        "UPDATE core.chains SET job_ids = job_ids || job_ids[1] WHERE id = %s", (seeded.chain1,)
+    )
+    r = client.get(f"/chains/{seeded.chain1}")
+    attempts = r.text.split("<h2>Attempts</h2>")[1]
+    assert attempts.count("inf-1") == 1
+
+
+def test_overview_wording_depends_on_dsn_configuration(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PEYTO_CONSOLE_DSN", raising=False)
+    assert "Configure a database" in TestClient(create_app(None)).get("/").text
+    down = TestClient(create_app("postgresql://console_role@127.0.0.1:1/forecast_app")).get("/")
+    assert "Queue data unavailable" in down.text and "Configure a database" not in down.text

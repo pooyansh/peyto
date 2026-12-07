@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -31,7 +32,9 @@ def test_queue_summary_counts_by_queue_and_state(db: Db, seeded: Seeded) -> None
     assert by_queue["experiment"].count("PENDING") == 1
     assert by_queue["experiment"].deferred == 1
     assert s.deferred == 1
-    assert s.oldest_pending_age_s is not None and s.oldest_pending_age_s >= 0
+    # the only PENDING jobs are a deferred train and a predict blocked on it: nothing runnable
+    assert s.oldest_pending_age_s is None
+    assert s.oldest_blocked_age_s is not None and s.oldest_blocked_age_s >= 0
 
 
 def test_queue_summary_on_empty_database(db: Db) -> None:
@@ -159,3 +162,65 @@ def test_console_role_can_select_but_owns_nothing(db: Db) -> None:
         .fetchone()
     )
     assert row == (0,)
+
+
+def test_publication_lookup_by_primary_key(db: Db, seeded: Seeded) -> None:
+    found = queries.publication(db["console"], "cs1", ORIGIN)
+    assert found is not None and found.job_id == seeded.published_job
+    assert queries.publication(db["console"], "cs1", ORIGIN.replace(year=2020)) is None
+    assert queries.publication(db["console"], "nope", ORIGIN) is None
+
+
+def test_oldest_pending_ignores_deferred_and_blocked_jobs(
+    db: Db, insert_job: Callable[..., uuid.UUID]
+) -> None:
+    sup = db["super"]
+    old = "now() - interval '10 days'"
+    blocker = insert_job(sup, state="RUNNING")
+    deferred = insert_job(sup, not_before=datetime.now(UTC) + timedelta(hours=1))
+    blocked = insert_job(sup, depends_on=[blocker])
+    runnable = insert_job(sup)
+    for job in (deferred, blocked):
+        sup.execute(f"UPDATE core.jobs SET created_at = {old} WHERE id = %s", (job,))
+    sup.execute(
+        "UPDATE core.jobs SET created_at = now() - interval '1 hour' WHERE id = %s", (runnable,)
+    )
+    row = {q.queue: q for q in queries.queue_summary(db["console"]).queues}["inference"]
+    assert row.oldest_pending_age_s is not None and 3000 < row.oldest_pending_age_s < 7200
+    assert row.oldest_blocked_age_s is not None and row.oldest_blocked_age_s > 9 * 86400
+    assert row.deferred == 1
+
+
+def test_oldest_pending_of_retried_job_counts_from_last_run_end(
+    db: Db, insert_job: Callable[..., uuid.UUID]
+) -> None:
+    sup = db["super"]
+    job = insert_job(sup, attempts=1)
+    sup.execute(
+        "UPDATE core.jobs SET created_at = now() - interval '10 days' WHERE id = %s", (job,)
+    )
+    sup.execute(
+        "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, started_at, finished_at,"
+        " outcome) VALUES (%s, 1, 'w', now(), now() - interval '2 hours',"
+        " now() - interval '1 hour', 'FAILED')",
+        (job,),
+    )
+    s = queries.queue_summary(db["console"])
+    assert s.oldest_pending_age_s is not None and 3000 < s.oldest_pending_age_s < 4200
+
+
+def test_runs_for_jobs_fetches_all_given_jobs_once(db: Db, seeded: Seeded) -> None:
+    ids = [seeded.published_job, seeded.failed_job]
+    runs = queries.runs_for_jobs(db["console"], ids, limit=50)
+    assert {r.job_id for r in runs} == set(ids) and len(runs) == 2
+
+
+def test_champion_since_ignores_a_noop_repromote(db: Db, seeded: Seeded) -> None:
+    (before,) = queries.champions(db["console"])
+    db["api"].execute(
+        "INSERT INTO core.promotions (model_name, from_version, to_version, kind, actor, state,"
+        " finished_at) VALUES ('m1', 1, 2, 'promote', 'bob', 'DONE', now() + interval '1 hour')"
+    )
+    (after,) = queries.champions(db["console"])
+    assert (after.champion, after.previous) == (2, 1)
+    assert after.since == before.since

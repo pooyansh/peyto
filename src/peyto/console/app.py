@@ -20,12 +20,13 @@ import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment, PackageLoader, select_autoescape
+from psycopg.conninfo import conninfo_to_dict
 
 from peyto.console import queries
 from peyto.console.timepreview import preview
 from peyto.timegrid import GridError, parse_duration, validate_tz
 
-__all__ = ["create_app", "main"]
+__all__ = ["connection_kwargs", "create_app", "main"]
 
 DSN_ENV = "PEYTO_CONSOLE_DSN"
 DEFAULT_HOST = "127.0.0.1"
@@ -36,6 +37,12 @@ STATEMENT_TIMEOUT_MS = 5000
 MAX_RUN_TIMES_SHOWN = 200
 MAX_HORIZON = 200
 MAX_WINDOW = timedelta(days=31)
+MAX_LAG = timedelta(days=366)
+MIN_AT_YEAR = 1900
+MAX_AT_YEAR = 2200
+DEFAULT_CALENDAR_PAST_DAYS = 30
+DEFAULT_CALENDAR_FUTURE_DAYS = 60
+MAX_CHAIN_RUNS = 200
 T = TypeVar("T")
 
 
@@ -90,6 +97,15 @@ def _environment() -> Environment:
     return env
 
 
+def connection_kwargs(dsn: str) -> dict[str, Any]:
+    """Parse ``dsn`` and add read-only/timeout options to any ``options`` it already has."""
+    params: dict[str, Any] = conninfo_to_dict(dsn)
+    ours = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}"
+    existing = str(params.get("options") or "").strip()
+    params["options"] = f"{existing} {ours}" if existing else ours
+    return params
+
+
 @dataclass(frozen=True)
 class _Db:
     dsn: str | None
@@ -98,10 +114,9 @@ class _Db:
         """Run ``fn`` on a short-lived read-only connection."""
         if not self.dsn:
             raise _NoDatabaseError("no database configured: set PEYTO_CONSOLE_DSN or pass --dsn")
-        options = f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}"
-        with psycopg.connect(
-            self.dsn, autocommit=True, connect_timeout=CONNECT_TIMEOUT_S, options=options
-        ) as conn:
+        params = connection_kwargs(self.dsn)
+        params.setdefault("connect_timeout", CONNECT_TIMEOUT_S)
+        with psycopg.connect(autocommit=True, **params) as conn:
             return fn(conn)
 
 
@@ -183,7 +198,9 @@ def create_app(dsn: str | None = None) -> FastAPI:
             return render(request, "message.html", message=str(exc), status_code=404)
         except (_NoDatabaseError, psycopg.Error) as exc:
             ctx, banner = empty, _banner_for(exc)
-        return render(request, template, live=True, banner=banner, **common, **ctx)
+        return render(
+            request, template, live=True, banner=banner, has_dsn=bool(db.dsn), **common, **ctx
+        )
 
     @app.get("/healthz")
     def healthz() -> JSONResponse:
@@ -229,9 +246,8 @@ def create_app(dsn: str | None = None) -> FastAPI:
             found = queries.chain(conn, parsed)
             if found is None:
                 raise _NotFoundError("chain not found")
-            attempts = tuple(
-                r for j in found.jobs for r in queries.recent_runs(conn, 50, job_id=j.id)
-            )
+            job_ids = list(dict.fromkeys(j.id for j in found.jobs))
+            attempts = queries.runs_for_jobs(conn, job_ids, MAX_CHAIN_RUNS)
             return {"chain": found, "runs": attempts}
 
         return db_page(request, "chain.html", load, empty={"chain": None, "runs": ()})
@@ -270,13 +286,8 @@ def create_app(dsn: str | None = None) -> FastAPI:
         limit = _int_param(request, "limit", 50)
 
         def load(conn: psycopg.Connection[Any]) -> dict[str, Any]:
-            pubs = [
-                p
-                for p in queries.publications(conn, limit=queries.MAX_LIMIT, spec=spec)
-                if p.origin == when
-            ]
             rows = queries.forecast_preview(conn, spec, when, limit=limit)
-            return {"pub": pubs[0] if pubs else None, "rows": rows}
+            return {"pub": queries.publication(conn, spec, when), "rows": rows}
 
         return db_page(
             request, "forecast.html", load, empty={"pub": None, "rows": ()}, spec=spec, origin=when
@@ -325,8 +336,9 @@ _DEFAULT_FORM: dict[str, str] = {
 def _form_values(params: Mapping[str, str]) -> dict[str, str]:
     values = {k: params.get(k, d).strip() for k, d in _DEFAULT_FORM.items()}
     today = datetime.now(UTC).date()
-    values["first"] = values["first"] or today.isoformat()
-    values["last"] = values["last"] or (today + timedelta(days=30)).isoformat()
+    past, future = DEFAULT_CALENDAR_PAST_DAYS, DEFAULT_CALENDAR_FUTURE_DAYS
+    values["first"] = values["first"] or (today - timedelta(days=past)).isoformat()
+    values["last"] = values["last"] or (today + timedelta(days=future)).isoformat()
     return values
 
 
@@ -337,6 +349,8 @@ def _parse_at(text: str, tz: str) -> datetime:
         value = datetime.fromisoformat(text)
     except ValueError as exc:
         raise ValueError(f"invalid 'at' {text!r}; expected YYYY-MM-DDTHH:MM") from exc
+    if not MIN_AT_YEAR <= value.year <= MAX_AT_YEAR:
+        raise ValueError(f"'at' year must be between {MIN_AT_YEAR} and {MAX_AT_YEAR}")
     return value if value.tzinfo else value.replace(tzinfo=validate_tz(tz))
 
 
@@ -372,6 +386,8 @@ def _time_context(params: Mapping[str, str]) -> dict[str, Any]:
         window = parse_duration(form["window"])
         if window > MAX_WINDOW:
             raise ValueError("window must be at most 31d")
+        if parse_duration(form["lag"]) > MAX_LAG:
+            raise ValueError("lag must be at most 366d")
         result = preview(
             cfg,
             tz,
@@ -382,7 +398,7 @@ def _time_context(params: Mapping[str, str]) -> dict[str, Any]:
             window,
         )
         ctx.update(result=result, tz=zone, shown_runs=result.run_times[:MAX_RUN_TIMES_SHOWN])
-    except (ValueError, GridError) as exc:
+    except (ValueError, OverflowError, GridError) as exc:
         ctx["error"] = str(exc)
     return ctx
 
