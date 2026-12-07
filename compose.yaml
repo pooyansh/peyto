@@ -1,0 +1,132 @@
+# Local/dev stack. Dev uses trust auth so the *_role logins from db/migrations work without
+# passwords; production must set a password per role and put it in that service's DSN.
+# Every component takes its own DSN (STO-3): nothing shares a connection string.
+name: peyto
+
+x-peyto: &peyto
+  image: peyto/platform:${PEYTO_VERSION:-local}
+  build: .
+  restart: unless-stopped
+
+x-pg-trust: &pg-trust
+  POSTGRES_HOST_AUTH_METHOD: trust
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      <<: *pg-trust
+      POSTGRES_DB: forecast_app
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/01-mlflow.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d forecast_app"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  feast-db:
+    image: postgres:16
+    environment:
+      <<: *pg-trust
+      POSTGRES_DB: peyto_features
+    volumes:
+      - feastdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d peyto_features"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *peyto
+    restart: "no"
+    environment:
+      PEYTO_MIGRATE_APP_DSN: postgresql://postgres@postgres:5432/forecast_app
+      PEYTO_MIGRATE_FEATURES_DSN: postgresql://postgres@feast-db:5432/peyto_features
+    command:
+      - sh
+      - -c
+      - >-
+        peyto-migrate --dsn "$$PEYTO_MIGRATE_APP_DSN" --dir migrations &&
+        peyto-migrate --dsn "$$PEYTO_MIGRATE_FEATURES_DSN" --dir features
+    depends_on:
+      postgres: {condition: service_healthy}
+      feast-db: {condition: service_healthy}
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.17.2
+    command:
+      - sh
+      - -c
+      - >-
+        pip install --quiet psycopg2-binary &&
+        mlflow server --host 0.0.0.0 --port 5000
+        --backend-store-uri "$$MLFLOW_BACKEND_DSN"
+        --artifacts-destination /mlartifacts --serve-artifacts
+    environment:
+      MLFLOW_BACKEND_DSN: postgresql://postgres@postgres:5432/mlflow
+    volumes:
+      - mlartifacts:/mlartifacts
+    ports: ["5000:5000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  api:
+    <<: *peyto
+    command: ["peyto-api", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      PEYTO_API_DSN: postgresql://api_role@postgres:5432/forecast_app
+      PEYTO_REGISTRY: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      mlflow: {condition: service_started}
+
+  worker-exp:
+    <<: *peyto
+    command: ["peyto-worker", "--queue", "experiment"]
+    environment:
+      PEYTO_APP_DSN: postgresql://exp_role@postgres:5432/forecast_app
+      PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
+      PEYTO_REGISTRY: http://mlflow:5000
+      PEYTO_WORKDIR: /var/lib/peyto/work
+      PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
+    volumes:
+      - workdir-exp:/var/lib/peyto/work
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      mlflow: {condition: service_started}
+
+  worker-inf:
+    <<: *peyto
+    command: ["peyto-worker", "--queue", "inference"]
+    environment:
+      PEYTO_APP_DSN: postgresql://inf_role@postgres:5432/forecast_app
+      PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
+      PEYTO_REGISTRY: http://mlflow:5000
+      PEYTO_WORKDIR: /var/lib/peyto/work
+      PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
+    volumes:
+      - workdir-inf:/var/lib/peyto/work
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      mlflow: {condition: service_started}
+
+  console:
+    <<: *peyto
+    command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      PEYTO_CONSOLE_DSN: postgresql://console_role@postgres:5432/forecast_app
+    ports: ["8002:8002"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+volumes:
+  pgdata:
+  feastdata:
+  mlartifacts:
+  workdir-exp:
+  workdir-inf:

@@ -1,0 +1,94 @@
+"""Static checks of compose.yaml (and `docker compose config` when Docker is available)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+COMPOSE = ROOT / "compose.yaml"
+DSN_VARS = {
+    "api": "PEYTO_API_DSN",
+    "worker-exp": "PEYTO_APP_DSN",
+    "worker-inf": "PEYTO_APP_DSN",
+    "console": "PEYTO_CONSOLE_DSN",
+}
+EXPECTED_SERVICES = {
+    "postgres", "feast-db", "migrate", "mlflow", "api", "worker-exp", "worker-inf", "console",
+}  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def services() -> dict[str, dict[str, Any]]:
+    loaded = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    return dict(loaded["services"])
+
+
+def _env(service: dict[str, Any]) -> dict[str, str]:
+    return {k: str(v) for k, v in service.get("environment", {}).items()}
+
+
+def test_expected_services_exist(services: dict[str, dict[str, Any]]) -> None:
+    assert set(services) >= EXPECTED_SERVICES
+
+
+@pytest.mark.parametrize(("name", "var"), sorted(DSN_VARS.items()))
+def test_each_database_service_has_its_own_dsn(
+    services: dict[str, dict[str, Any]], name: str, var: str
+) -> None:
+    assert _env(services[name]).get(var, "").startswith("postgresql://")
+
+
+def test_dsns_are_not_shared_and_use_distinct_roles(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    roles = {n: _env(services[n])[v].split("://")[1].split("@")[0] for n, v in DSN_VARS.items()}
+    assert roles == {
+        "api": "api_role",
+        "worker-exp": "exp_role",
+        "worker-inf": "inf_role",
+        "console": "console_role",
+    }
+
+
+@pytest.mark.parametrize("name", ["worker-exp", "worker-inf"])
+def test_workers_never_get_the_api_role_and_read_features_separately(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    env = _env(services[name])
+    assert "api_role" not in " ".join(env.values())
+    assert "PEYTO_API_DSN" not in env
+    assert "@feast-db:" in env["PEYTO_FEATURES_DSN"]
+    assert "@postgres:" in env["PEYTO_APP_DSN"]
+
+
+def test_workers_run_their_own_queue(services: dict[str, dict[str, Any]]) -> None:
+    assert services["worker-exp"]["command"][-1] == "experiment"
+    assert services["worker-inf"]["command"][-1] == "inference"
+
+
+def test_services_wait_for_migrations(services: dict[str, dict[str, Any]]) -> None:
+    for name in ("api", "worker-exp", "worker-inf", "console"):
+        assert (
+            services[name]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+        )
+    assert set(services["migrate"]["depends_on"]) == {"postgres", "feast-db"}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
+def test_docker_compose_config_validates() -> None:
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("docker compose unavailable")
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(COMPOSE), "config", "-q"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
