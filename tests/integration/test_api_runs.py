@@ -1,0 +1,281 @@
+"""POST /v1/runs, reruns and manifests: model resolution, 409s, idempotency, roles."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import psycopg
+import pytest
+from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
+from api_job_support import new_spec, register_model
+
+from peyto.api.settings import ApiSettings
+
+pytestmark = pytest.mark.integration
+
+Db = dict[str, psycopg.Connection[Any]]
+ORIGIN = "2026-12-07T12:00:00Z"
+NO_SUCH_MODEL = "00000000-0000-0000-0000-000000000000"
+
+
+@pytest.fixture
+def spec(db: Db) -> str:
+    return new_spec(db)
+
+
+def _root(settings: ApiSettings) -> str:
+    assert settings.registry_root
+    return settings.registry_root
+
+
+def _job(db: Db, job_id: str) -> dict[str, Any]:
+    cur = db["super"].execute(
+        "SELECT purpose, model_version, queue, kind, spec_version, origin, submitted_by,"
+        " idempotency_key FROM core.jobs WHERE id = %s",
+        (job_id,),
+    )
+    row = cur.fetchone()
+    assert row is not None
+    return dict(zip([c.name for c in cur.description or []], row, strict=True))
+
+
+def test_official_predict_resolves_the_champion(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    r = api_client(roles=("service",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN}
+    )
+    assert r.status_code == 202, r.text
+    job = _job(db, r.json()["job_id"])
+    assert (job["purpose"], job["model_version"], job["queue"], job["kind"]) == (
+        "official",
+        1,
+        "inference",
+        "predict",
+    )
+    assert job["spec_version"] == 1 and job["submitted_by"] == "tester"
+    assert job["idempotency_key"].startswith(f"official:{spec}:predict:")
+    again = api_client(roles=("admin",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN}
+    )
+    assert again.status_code == 202 and again.json() == r.json()
+
+
+def test_explicit_model_version_is_an_adhoc_run(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)  # v1, champion
+    register_model(db, _root(api_settings), spec, tmp_path, promote=False)  # v2, challenger
+    modeler = api_client(roles=("modeler",))
+    body = {"spec": spec, "kind": "predict", "origin": ORIGIN, "model_version": 2}
+    r = modeler.post("/v1/runs", json=body)
+    assert r.status_code == 202, r.text
+    job = _job(db, r.json()["job_id"])
+    assert (job["purpose"], job["model_version"]) == ("adhoc", 2)
+    assert job["idempotency_key"].endswith(":v2")
+    assert modeler.post("/v1/runs", json=body).json() == r.json()
+    # a different version is a different job
+    other = modeler.post("/v1/runs", json={**body, "model_version": 1})
+    assert other.json()["job_id"] != r.json()["job_id"]
+
+
+def test_unknown_model_version_is_404(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    r = api_client(roles=("modeler",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN, "model_version": 9}
+    )
+    assert r.status_code == 404
+
+
+def test_no_champion_is_409(api_client: ApiClientFactory, spec: str) -> None:
+    r = api_client(roles=("service",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN}
+    )
+    assert r.status_code == 409
+    assert "champion" in r.json()["detail"]
+
+
+def test_runnable_problems_are_409_with_reasons(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path, plugin_version="9.9.9")
+    r = api_client(roles=("service",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN}
+    )
+    assert r.status_code == 409
+    body = r.json()
+    assert body["detail"] == "model version is not runnable"
+    assert len(body["reasons"]) == 1 and "not installed" in body["reasons"][0]
+    assert db["super"].execute("SELECT count(*) FROM core.jobs").fetchone() == (0,)
+
+
+def test_train_and_backtest_are_adhoc_and_idempotent_by_key(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    modeler = api_client(roles=("modeler",))
+    body = {"spec": spec, "kind": "train", "origin": ORIGIN, "idempotency_key": "k1"}
+    first = modeler.post("/v1/runs", json=body)
+    assert first.status_code == 202
+    assert modeler.post("/v1/runs", json=body).json() == first.json()
+    other = modeler.post("/v1/runs", json={**body, "idempotency_key": "k2"})
+    assert other.json()["job_id"] != first.json()["job_id"]
+    job = _job(db, first.json()["job_id"])
+    assert (job["purpose"], job["queue"], job["model_version"]) == ("adhoc", "experiment", None)
+    bt = modeler.post("/v1/runs", json={"spec": spec, "kind": "backtest", "origin": ORIGIN})
+    assert _job(db, bt.json()["job_id"])["queue"] == "experiment"
+
+
+def test_dry_run_is_keyed_by_request(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    modeler = api_client(roles=("modeler",))
+    body = {
+        "spec": spec,
+        "kind": "predict",
+        "origin": ORIGIN,
+        "purpose": "dry_run",
+        "idempotency_key": "d1",
+    }
+    r = modeler.post("/v1/runs", json=body)
+    assert r.status_code == 202
+    assert _job(db, r.json()["job_id"])["idempotency_key"] == f"dry_run:{spec}:d1"
+    assert modeler.post("/v1/runs", json=body).json() == r.json()
+
+
+def test_origin_defaults_to_the_last_complete_period(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    r = api_client(roles=("modeler",)).post("/v1/runs", json={"spec": spec, "kind": "train"})
+    origin = _job(db, r.json()["job_id"])["origin"]
+    assert origin.minute % 10 == 0 and origin < datetime.now(UTC)
+
+
+def test_bad_origin_and_unknown_spec(api_client: ApiClientFactory, spec: str) -> None:
+    modeler = api_client(roles=("modeler",))
+    bad = modeler.post(
+        "/v1/runs", json={"spec": spec, "kind": "train", "origin": "2026-12-07T12:03:00Z"}
+    )
+    assert bad.status_code == 422
+    assert modeler.post("/v1/runs", json={"spec": "nope", "kind": "train"}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"kind": "train", "purpose": "official"},
+        {"kind": "predict", "purpose": "official", "model_version": 1},
+        {"kind": "predict", "purpose": "shadow"},
+        {"kind": "bogus"},
+    ],
+)
+def test_inconsistent_bodies_are_422(
+    api_client: ApiClientFactory, spec: str, extra: dict[str, Any]
+) -> None:
+    r = api_client(roles=("admin",)).post("/v1/runs", json={"spec": spec, **extra})
+    assert r.status_code == 422
+
+
+def test_role_matrix(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    official = {"spec": spec, "kind": "predict", "origin": ORIGIN}
+    adhoc = {"spec": spec, "kind": "train", "origin": ORIGIN}
+    viewer = api_client(roles=("viewer",))
+    assert viewer.post("/v1/runs", json=official).status_code == 403
+    assert viewer.post("/v1/runs", json=adhoc).status_code == 403
+    modeler = api_client(roles=("modeler",))
+    assert modeler.post("/v1/runs", json=official).status_code == 403
+    assert modeler.post("/v1/runs", json=adhoc).status_code == 202
+    service = api_client(roles=("service",))
+    assert service.post("/v1/runs", json=adhoc).status_code == 403
+    assert service.post("/v1/runs", json=official).status_code == 202
+    assert api_client(roles=None).post("/v1/runs", json=official).status_code == 401
+
+
+def _seed_run(db: Db, spec: str) -> tuple[str, str, datetime]:
+    as_of = datetime(2026, 12, 7, 13, 1, 2, tzinfo=UTC)
+    job = (
+        db["super"]
+        .execute(
+            "INSERT INTO core.jobs (queue, kind, spec_name, spec_version, origin, state, attempts,"
+            " purpose, model_version, image_tag, idempotency_key, payload)"
+            " VALUES ('inference', 'predict', %s, 1, %s, 'SUCCEEDED', 1, 'official', 3, 'img:1',"
+            " 'seed-job', '{\"x\": 1}') RETURNING id",
+            (spec, ORIGIN),
+        )
+        .fetchone()
+    )
+    assert job is not None
+    run = (
+        db["super"]
+        .execute(
+            "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, outcome, manifest)"
+            " VALUES (%s, 1, 'w1', %s, 'SUCCEEDED', '{\"rows\": 12}') RETURNING id",
+            (job[0], as_of),
+        )
+        .fetchone()
+    )
+    assert run is not None
+    return str(job[0]), str(run[0]), as_of
+
+
+def test_rerun_pins_the_recorded_as_of_and_model(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    job_id, run_id, as_of = _seed_run(db, spec)
+    modeler = api_client(roles=("modeler",))
+    r = modeler.post(f"/v1/runs/{run_id}:rerun")
+    assert r.status_code == 202, r.text
+    new_id = r.json()["job_id"]
+    assert new_id != job_id
+    row = (
+        db["super"]
+        .execute(
+            "SELECT purpose, pin_as_of, as_of, model_version, spec_version, origin, image_tag,"
+            " state, payload FROM core.jobs WHERE id = %s",
+            (new_id,),
+        )
+        .fetchone()
+    )
+    assert row == (
+        "rerun",
+        True,
+        as_of,
+        3,
+        1,
+        datetime(2026, 12, 7, 12, tzinfo=UTC),
+        "img:1",
+        "PENDING",
+        {"x": 1},
+    )
+    # every rerun request is its own job unless it repeats its idempotency key
+    assert modeler.post(f"/v1/runs/{run_id}:rerun").json()["job_id"] != new_id
+    keyed = {"idempotency_key": "again"}
+    first = modeler.post(f"/v1/runs/{run_id}:rerun", json=keyed).json()
+    assert modeler.post(f"/v1/runs/{run_id}:rerun", json=keyed).json() == first
+
+
+def test_rerun_unknown_run_404_and_roles(api_client: ApiClientFactory, db: Db, spec: str) -> None:
+    _, run_id, _ = _seed_run(db, spec)
+    assert api_client(roles=("modeler",)).post(f"/v1/runs/{NO_SUCH_MODEL}:rerun").status_code == 404
+    assert api_client(roles=("viewer",)).post(f"/v1/runs/{run_id}:rerun").status_code == 403
+    assert api_client(roles=("service",)).post(f"/v1/runs/{run_id}:rerun").status_code == 403
+
+
+def test_manifest_read(api_client: ApiClientFactory, db: Db, spec: str) -> None:
+    job_id, run_id, as_of = _seed_run(db, spec)
+    viewer = api_client()
+    body = viewer.get(f"/v1/runs/{run_id}/manifest").json()
+    assert UUID(body["run_id"]) == UUID(run_id) and body["job_id"] == job_id
+    assert body["manifest"] == {"rows": 12} and body["attempt"] == 1
+    assert datetime.fromisoformat(body["as_of"]) == as_of
+    assert viewer.get(f"/v1/runs/{NO_SUCH_MODEL}/manifest").status_code == 404
+    assert api_client(roles=None).get(f"/v1/runs/{run_id}/manifest").status_code == 401
