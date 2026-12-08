@@ -242,7 +242,8 @@ def test_train_registers_v1_with_gate_tags_and_metrics(env: Env) -> None:
     tags = _tags(env, 1)
     assert tags["backtest_state"] == "SUCCEEDED"
     assert tags["backtest_spec_version"] == "1"
-    assert tags["backtest_config_hash"] == tags["spec_hash"]
+    assert tags["backtest_config_hash"] == tags["config_hash"]
+    assert tags["spec_hash"] != tags["config_hash"]  # spec_hash stays the spec content hash
     assert tags["conformance"] == "passed"
     assert tags["submitted_by"] == "alice"
     assert tags["retrain_strategy"] == "full"

@@ -20,6 +20,7 @@ from peyto.jobqueue.lease import LeaseKeeper
 from peyto.registry import RegistrationManifest
 from peyto.retrain import StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
+from peyto.specs.store import content_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext, record_manifest
 from peyto.worker.handlers._util import end_job
@@ -167,6 +168,8 @@ def _tags(
         "conformance": "passed" if _conformance_passed(cls) else "failed",
         "retrain_strategy": choice.strategy,
         "train_origin": lease.job.origin.isoformat() if lease.job.origin else "",
+        # The gate requires the backtest to have run on this exact backtest+model config.
+        "config_hash": config_hash,
     }
     if evidence is not None:
         tags["backtest_state"] = "SUCCEEDED"
@@ -218,7 +221,7 @@ def handle_train(
         run_id=_run_id(conn, lease),
         spec_name=name,
         spec_version=spec_version,
-        spec_hash=config_hash,  # the gate compares it with the backtest's config hash
+        spec_hash=content_hash(spec).hex(),
         plugin=cls.name,
         plugin_version=cls.version,
         feast_repo_sha=FEAST_REPO_SHA_NONE,

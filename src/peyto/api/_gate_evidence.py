@@ -11,7 +11,8 @@ Sources recorded by the train handler
     * Backtest identity comes from version *tags*: ``backtest_state`` (must be ``SUCCEEDED``;
       absent means no backtest), ``backtest_spec_version`` and ``backtest_config_hash``
       (default to the version's own ``spec_version`` / ``spec_hash`` tags). The train handler
-      sets ``spec_hash`` to the backtest config hash so the two match by construction.
+      tags the version with ``config_hash`` (its backtest + model config), which the backtest's
+      config hash must equal; ``spec_hash`` stays the spec's content hash.
     * Conformance comes from the ``conformance`` tag (``passed`` is the only passing value);
       it is never run per request.
     * The author is the ``submitted_by`` tag, else the spec version's ``submitted_by``.
@@ -152,7 +153,7 @@ def assemble_evidence(
     evidence = Evidence(
         candidate_version=number,
         expected_spec_version=int(tags["spec_version"]),
-        expected_config_hash=tags.get("spec_hash", ""),
+        expected_config_hash=tags.get("config_hash", tags.get("spec_hash", "")),
         backtest=_backtest(version, metrics),
         champion=_champion(registry, name, number),
         loadable=LoadableEvidence(
