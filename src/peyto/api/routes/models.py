@@ -19,11 +19,15 @@ from peyto.api.deps import APPROVER, VIEWER, Principal, get_conn, get_registry, 
 from peyto.promotion import service
 from peyto.promotion.gate import Evidence, GateConfig, GateResult, evaluate
 from peyto.promotion.service import GateFailed, PromotionError, PromotionRecord
-from peyto.registry import ModelRegistry, ModelVersion, RegistryError, VersionNotFound
+from peyto.registry import (
+    ModelRegistry,
+    ModelVersion,
+    RegistryError,
+    VersionNotFound,
+)
 
 __all__ = ["router"]
 
-ALIAS_CHAMPION = "champion"
 ALIAS_PREVIOUS = "previous_champion"
 DEFAULT_HORIZON = 1
 DEFAULT_PAGE = 50

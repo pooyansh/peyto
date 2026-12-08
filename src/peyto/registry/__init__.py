@@ -9,6 +9,7 @@ from peyto.registry.filesystem import FilesystemRegistry
 from peyto.registry.loader import LoadedModel, PluginNotInstalled, load_forecaster, runnable
 from peyto.registry.port import (
     ALIAS_CHALLENGER,
+    ALIAS_CHAMPION,
     ModelRegistry,
     ModelVersion,
     ReadOnlyRegistry,
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALIAS_CHALLENGER",
+    "ALIAS_CHAMPION",
     "FilesystemRegistry",
     "LoadedModel",
     "MlflowRegistry",

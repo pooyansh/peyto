@@ -16,6 +16,7 @@ from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
 from peyto.plugins.discovery import discover_plugins
+from peyto.registry import ALIAS_CHAMPION
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.timegrid import TimeGrid
@@ -30,7 +31,6 @@ log = logging.getLogger(__name__)
 
 BENCHMARK_PLUGIN = "seasonal_naive"
 DEFAULT_SEASON = 1
-CHAMPION_ALIAS = "champion"
 CELL_BATCH = 5000
 
 _CELL_SQL = (
@@ -173,7 +173,7 @@ def handle_backtest(
     name = spec.metadata.name
     origins = backtest_origins(spec, grid, _last_observed(ctx, spec, lease))
 
-    champion_version = ctx.registry.resolve(name, CHAMPION_ALIAS)
+    champion_version = ctx.registry.resolve(name, ALIAS_CHAMPION)
     champion = ctx.registry.load(name, champion_version).forecaster if champion_version else None
     forecasts, first, last = _run_origins(ctx, spec, grid, cls, lease, keeper, origins, champion)
 

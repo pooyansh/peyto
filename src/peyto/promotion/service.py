@@ -33,7 +33,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from peyto.promotion.gate import GateResult
-from peyto.registry.port import ModelRegistry
+from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
 
 __all__ = [
     "GateFailed",
@@ -46,7 +46,6 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger(__name__)
-ALIAS_CHAMPION = "champion"
 ALIAS_PREVIOUS = "previous_champion"
 Kind = Literal["promote", "rollback"]
 OnPromoted = Callable[[str, int | None, int], None]

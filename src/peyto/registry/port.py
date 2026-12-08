@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALIAS_CHALLENGER",
+    "ALIAS_CHAMPION",
     "ModelRegistry",
     "ModelVersion",
     "ReadOnlyRegistry",
@@ -27,6 +28,7 @@ __all__ = [
 ]
 
 ALIAS_CHALLENGER = "challenger"
+ALIAS_CHAMPION = "champion"
 _ALIAS_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 

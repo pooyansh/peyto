@@ -43,14 +43,13 @@ from peyto.promotion.gate import (
     GateConfig,
     LoadableEvidence,
 )
-from peyto.registry import ModelRegistry, ModelVersion, runnable
+from peyto.registry import ALIAS_CHAMPION, ModelRegistry, ModelVersion, runnable
 from peyto.specs.loading import load_spec
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecNotFound
 
 __all__ = ["GateSetupError", "assemble_evidence", "version_problems"]
 
-ALIAS_CHAMPION = "champion"
 BACKTEST_RUN_TAG = "backtest_run_id"
 CONFORMANCE_TAG = "conformance"
 CONFORMANCE_PASSED = "passed"

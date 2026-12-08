@@ -17,7 +17,7 @@ from peyto.conformance import run_conformance
 from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
-from peyto.registry import RegistrationManifest
+from peyto.registry import ALIAS_CHAMPION, RegistrationManifest
 from peyto.retrain import StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
@@ -30,7 +30,6 @@ __all__ = ["handle_train"]
 
 log = logging.getLogger(__name__)
 
-CHAMPION_ALIAS = "champion"
 FEAST_REPO_SHA_NONE = "none"
 DEV_IMAGE_TAG = "dev"
 STRATEGIES = ("full", "incremental")
@@ -196,7 +195,7 @@ def handle_train(
     name = spec.metadata.name
     payload = lease.job.payload
     choice = choose_strategy(
-        _requested_strategy(payload), cls, ctx.registry.resolve(name, CHAMPION_ALIAS)
+        _requested_strategy(payload), cls, ctx.registry.resolve(name, ALIAS_CHAMPION)
     )
     inputs = _training_inputs(ctx, spec, grid, lease)
     keeper.check()
