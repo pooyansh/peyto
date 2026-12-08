@@ -2,7 +2,7 @@
 
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
 `mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
-`api` (:8000), `worker-exp`, `worker-inf` and `console` (:8002); `serve` (:8001) is optional and
+`api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002); `serve` (:8001) is optional and
 starts only with `--profile serve` (see Online serving). One image serves every peyto
 service; only the command differs.
 
@@ -22,11 +22,12 @@ The `migrate` service uses a superuser DSN for both databases; run it before upg
 | worker-exp | `PEYTO_APP_DSN`, `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | `exp_role`, `feast_worker` |
 | worker-inf | `PEYTO_APP_DSN`, `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | `inf_role`, `feast_worker` |
 | serve | `PEYTO_SERVE_DSN`, `FEAST_PG_*` | `serve_role`, `feast_serve` |
+| monitor | `PEYTO_MONITOR_DSN`, `PEYTO_MONITOR_API_DSN`, `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | `monitor_role`, `api_role` (decay retrain only), `feast_worker`, `feast_serve` |
 | console | `PEYTO_CONSOLE_DSN` | `console_role` |
 | feast-apply | `FEAST_PG_*` | `feast` |
 | migrate | `PEYTO_MIGRATE_APP_DSN`, `PEYTO_MIGRATE_FEATURES_DSN` | superuser |
 
-Workers never use `api_role`. Loading observations needs `feature_loader` on the feature DB.
+Workers never use `api_role`; the monitor holds it only for decay-triggered retrain. Loading observations needs `feature_loader` on the feature DB.
 The API gets no feature-store credentials.
 
 ## Feature store (Feast)
@@ -86,9 +87,50 @@ the models every `PEYTO_SERVE_REFRESH_SECONDS`, so a response always pairs one s
 its model. `overrides` in the request body are not supported yet and answer 422.
 
 
+## Monitoring (monitor)
+
+`peyto-monitor --config monitoring.yaml` runs two loops in one process. The **checks loop**
+runs every `--interval` seconds (default 60, `PEYTO_MONITOR_INTERVAL`): the job-health,
+deadline and online freshness and skew checks, the alert rules, the decay-triggered retrain, and
+then a `monitor` row in `monitoring.heartbeats` (the dead man's switch input: probe its age
+from outside, since a stuck monitor cannot report itself). The **claim loop** is the worker loop
+on the `monitoring` queue and runs the evaluate handler. SIGTERM stops both. A database error
+ends the process (exit 1) so the supervisor restarts it; alert state lives in Postgres.
+
+| Variable | Meaning |
+|---|---|
+| `PEYTO_MONITOR_DSN` | platform Postgres as `monitor_role` (required) |
+| `PEYTO_MONITOR_API_DSN` | platform Postgres as `api_role`; creates decay retrain chains and promotes. Unset: decay retrain is off |
+| `PEYTO_AUTO_PROMOTION` | default `1`. `0`, `false`, `no` or `off` makes `promotion: auto` rules behave like `approve` |
+| `PEYTO_ALERT_WEBHOOK` | the webhook url `deploy/monitoring.yaml` posts to; empty: alerts are only recorded |
+| `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | the offline history for evaluate and the skew check (`feast_worker`) |
+| `PEYTO_MONITOR_ONLINE_USER` | Feast login for the skew check's online reads, default `feast_serve` (SELECT only); the check runs only with `PEYTO_FEATURE_SOURCE=feast` |
+| `PEYTO_REGISTRY`, `MLFLOW_TRACKING_URI` | the registry; auto-promotion moves its aliases |
+
+`monitoring.yaml` has an optional default `webhook`, named `webhooks`, and `rules`
+(`name`, `check`, optional `op` and `threshold`, `for` consecutive cycles, `severity`,
+`webhook`); `${VAR}` and `${VAR:-default}` are expanded from the environment. Checks:
+`job_failed`, `heartbeat_age_s`, `queue_oldest_pending_s`, `deadline_missed`, `online_freshness`
+and `online_skew`. `deploy/monitoring.yaml` is the default set and is mounted by compose.
+A rule opens one alert per breach and posts once; it posts once more when it recovers.
+
+**Decay-triggered retrain.** A spec's retrain rule with `on: {skill_below, for_origins}` fires when
+the last `for_origins` evaluated origins are all below the threshold. The monitor then creates a
+`backtest` and `train` chain (key `retrain:<spec>:<rule>:<last origin>`, submitted by
+`system:decay`) with the rule's strategy, budget and window. Only one retrain per spec runs at
+a time and a `full` rule wins over an `incremental` one; skipped rules are recorded as
+`retrain_superseded` in `monitoring.data_checks`. With `promotion: auto` the finished version
+goes through the full promotion gate and, if it passes, is promoted with the approver
+`system:auto` in the audit log (`core.promotions`); roll back with the usual call. With
+`promotion: approve`, or `PEYTO_AUTO_PROMOTION=0`, it waits for a human. The outcome per
+version is a `retrain_promotion` row in `monitoring.data_checks`.
+
+`GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
+Accuracy page read the scored forecasts.
+
 ## Registry settings
 
-The API, serve and both workers read the registry location from the same variables:
+The API, serve, the monitor and both workers read the registry location from the same variables:
 `PEYTO_REGISTRY` (`filesystem` or `mlflow`, default `filesystem`), `PEYTO_REGISTRY_ROOT`
 (required for `filesystem`), `MLFLOW_TRACKING_URI` (required for `mlflow`) and the optional
 `MLFLOW_REGISTRY_URI` and `PEYTO_MLFLOW_ARTIFACT_ROOT`. The inference worker wraps the registry

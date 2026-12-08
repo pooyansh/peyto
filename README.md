@@ -125,7 +125,7 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 
 ## Status
 
-peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring, scheduling and an MCP server are next.
+peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; scheduling and an MCP server are next.
 
 | | Milestone | |
 |---|---|---|
@@ -138,7 +138,8 @@ peyto is in **early development**: the end-to-end pipeline runs (backtest, train
 | ✅ | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
 | ✅ | Feast-backed feature store: point-in-time reads, incremental materialize | M7 |
 | ✅ | Online serving: low-latency forecasts from the champion and the online store, with the same numbers as batch | M8 |
-| 📋 | Monitoring, scheduler and lineage | M9–M10 |
+| ✅ | Monitoring: accuracy scoring, data and job checks, alerts, decay-triggered retrain | M9 |
+| 📋 | Scheduler and lineage | M10 |
 | 📋 | MCP server, so assistants and agents can query forecasts and request runs through the API's own keys and roles (FastMCP is one option) | M11 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
