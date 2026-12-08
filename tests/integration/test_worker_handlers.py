@@ -449,6 +449,13 @@ def test_train_incremental_on_full_only_plugin_falls_back_to_full(env: Env, tmp_
     assert "champion_wape" not in tags
 
 
+def test_train_without_origin_fails_with_message(env: Env) -> None:
+    job_id = env.job(kind="train", queue="experiment", origin=None)
+    env.run("experiment", "exp_role")
+    row = env.row(job_id)
+    assert (row["state"], row["error"]) == ("FAILED", "train job has no origin")
+
+
 def test_train_unknown_strategy_fails_the_job(env: Env) -> None:
     train_id = env.train(strategy="sideways")
     row = env.row(train_id)

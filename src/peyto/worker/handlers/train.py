@@ -91,14 +91,13 @@ def _find_evidence(
 
 
 def _training_inputs(
-    ctx: WorkerContext, spec: ForecastSpec, grid: TimeGrid, lease: Lease
+    ctx: WorkerContext, spec: ForecastSpec, grid: TimeGrid, lease: Lease, origin: datetime
 ) -> ForecastInputs:
-    assert lease.job.origin is not None
     return build_inputs(
         spec,
         grid,
         ctx.features,
-        origin=lease.job.origin,
+        origin=origin,
         as_of=lease.as_of,
         window=training_window(spec),
         require_fresh=False,
@@ -191,6 +190,10 @@ def handle_train(
     version is still registered, with no ``backtest_run_id`` and no metrics, so the promotion
     gate fails ``backtest_exists``.
     """
+    origin = lease.job.origin
+    if origin is None:
+        QueueClient(conn).finish(lease, "FAILED", "train job has no origin", strict=True)
+        return
     spec, grid, spec_version = load_job_spec(conn, lease.job)
     cls = plugin_class(spec)
     name = spec.metadata.name
@@ -198,7 +201,7 @@ def handle_train(
     choice = choose_strategy(
         _requested_strategy(payload), cls, ctx.registry.resolve(name, ALIAS_CHAMPION)
     )
-    inputs = _training_inputs(ctx, spec, grid, lease)
+    inputs = _training_inputs(ctx, spec, grid, lease, origin)
     keeper.check()
     model, choice = _fit(ctx, spec, cls, inputs, choice, dict(payload.get("budget") or {}))
 
