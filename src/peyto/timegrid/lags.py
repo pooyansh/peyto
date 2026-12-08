@@ -5,14 +5,14 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from pydantic import PlainSerializer, PlainValidator
 
 from peyto.timegrid.durations import format_duration, parse_duration
 from peyto.timegrid.period import (
-    DAY,
     TimeGrid,
     period_starting,
     previous_periods,
@@ -21,8 +21,7 @@ from peyto.timegrid.period import (
 
 __all__ = ["DurationLag", "Lag", "LagSpec", "max_resolved_lag", "resolve_lag"]
 
-_SCAN = timedelta(days=60)
-_MAX_SAMPLES = 100
+_SCAN = timedelta(days=366)
 
 
 @dataclass(frozen=True)
@@ -90,39 +89,54 @@ def resolve_lag(grid: TimeGrid, t: datetime, lag: Lag) -> datetime | None:
 def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datetime) -> int:
     """How many periods back the oldest needed value lies, plus ``window``.
 
-    Samples (at most 100, evenly strided) the periods starting in the 60 days before ``at``.
-    An int lag ``k`` is ``k`` periods deep for every sample. A duration lag is resolved to
-    the period starting ``every`` earlier (wall-clock, in the grid's zone), and its depth is the
-    number of periods between the two, counted by bisecting the starts of one precomputed
-    window that reaches back far enough to hold every resolved start. Lags that do not
-    resolve are skipped. The result is the deepest value over lags and samples plus ``window``.
+    Integer lags are always ``k`` periods deep (no resolution needed). Duration lags are
+    computed **exactly** over every period in the 366-day scan window before ``at``, using
+    bisect over precomputed period starts. A duration lag that doesn't resolve to an exact
+    period start is skipped (resolves to null). The result is the deepest value over all lags
+    plus ``window``.
     """
     for lag in lags:
         _validate_lag(lag)
     at = to_utc(at)
     scan_start = at - _SCAN
-    durations = [lag.every for lag in lags if isinstance(lag, DurationLag)]
-    # A resolved start is ``every`` (+- a DST shift) before its sample, so this reaches it.
-    reach = max(durations) + DAY if durations else timedelta(0)
-    known = grid.periods(scan_start - reach, at)
-    starts = [p.start for p in known]
-    first = bisect_left(starts, scan_start)
-    samples = range(first, len(starts), max(1, (len(starts) - first) // _MAX_SAMPLES))
-    deepest = 0
-    if samples and any(isinstance(lag, int) for lag in lags):
-        deepest = max(lag for lag in lags if isinstance(lag, int))
-    for every in durations:
-        deepest = max(deepest, _duration_depth(grid, starts, samples, every))
+
+    # Integer lags: always k periods deep
+    int_lags = [lag for lag in lags if isinstance(lag, int)]
+    deepest = max(int_lags) if int_lags else 0
+
+    # Duration lags: exact computation over all periods
+    duration_lags = [lag.every for lag in lags if isinstance(lag, DurationLag)]
+    if duration_lags:
+        # Look-back reach: targets of the first periods in the window need this extra range
+        reach = max(duration_lags) + timedelta(days=1)
+        periods = grid.periods(scan_start - reach, at)
+        starts = [p.start for p in periods]
+        # Only iterate over periods starting at or after scan_start
+        first = bisect_left(starts, scan_start)
+        for every in duration_lags:
+            deepest = max(deepest, _duration_depth_exact(starts, first, every, grid.tz))
+
     return deepest + window
 
 
-def _duration_depth(
-    grid: TimeGrid, starts: list[datetime], samples: range, every: timedelta
+def _duration_depth_exact(
+    starts: list[datetime], first: int, every: timedelta, tz: ZoneInfo
 ) -> int:
+    """Compute the maximum depth for a duration lag over all periods exactly.
+
+    Only exact matches count; a target that doesn't land on a period start is skipped.
+    """
     deepest = 0
-    for i in samples:
-        target = starts[i].astimezone(grid.tz) - every
+    for i in range(first, len(starts)):
+        start = starts[i]
+        # Simpler target computation: aware wall-clock arithmetic
+        target = (start.astimezone(tz) - every).astimezone(UTC)
+
+        # Find where target would be in the sorted starts list
         j = bisect_left(starts, target)
+
+        # Only exact matches count (no "nearest period before")
         if j < len(starts) and starts[j] == target:
             deepest = max(deepest, i - j)
+
     return deepest
