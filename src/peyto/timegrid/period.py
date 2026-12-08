@@ -65,8 +65,34 @@ def validate_tz(name: str) -> ZoneInfo:
 
 
 def local_midnight(d: date, tz: ZoneInfo) -> datetime:
-    """Midnight at the start of local date ``d`` in ``tz``."""
-    return datetime.combine(d, time(0), tzinfo=tz)
+    """Midnight at the start of local date ``d`` in ``tz``.
+
+    When DST starts at 00:00 (e.g., America/Santiago, Asia/Beirut), 00:00 doesn't exist.
+    This function returns the first valid instant of the date (e.g., 01:00).
+    When 00:00 is ambiguous (fall-back), returns the first occurrence (fold=0).
+    """
+    # Try to create midnight
+    candidate = datetime.combine(d, time(0), tzinfo=tz)
+
+    # Check if this time is valid by converting to UTC and back
+    # If it's in a gap, the conversion will shift it to a different wall time
+    utc_time = candidate.astimezone(UTC)
+    back_to_local = utc_time.astimezone(tz)
+
+    # If the wall time changed, we're in a DST gap
+    # Try later times until we find one that's valid
+    if back_to_local.time() != time(0):
+        # Try 01:00, 02:00, etc. until we find a valid time
+        for hour in range(1, 24):
+            candidate = datetime.combine(d, time(hour), tzinfo=tz)
+            utc_time = candidate.astimezone(UTC)
+            back_to_local = utc_time.astimezone(tz)
+            if back_to_local.time() == time(hour):
+                # Found a valid time
+                return candidate
+
+    # Either 00:00 was valid, or we found the first valid hour
+    return candidate
 
 
 @dataclass(frozen=True, order=True)
