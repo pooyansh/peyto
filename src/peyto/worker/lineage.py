@@ -216,17 +216,29 @@ class AttemptLineage:
         base = self._base
         outputs = base.outputs
         manifest = base.manifest
+        inputs = base.inputs
+        selection = base.model_selection
         trained = (run_manifest.get("train") or {}).get("model_version")
         if event_type is EventType.COMPLETE and isinstance(trained, int) and base.manifest:
             spec_name = base.manifest.spec_name or ""
             outputs = (*outputs, model_dataset(self.namespaces, spec_name, trained))
             manifest = replace(base.manifest, model_version=trained)
+        # An unpinned official predict resolves @champion when it runs (I-25); the claim-time
+        # job row had no version, so take the resolved one from the run manifest.
+        used = (run_manifest.get("predict") or {}).get("model_version")
+        if isinstance(used, int) and manifest is not None and manifest.model_version is None:
+            spec_name = manifest.spec_name or ""
+            inputs = (*inputs, model_dataset(self.namespaces, spec_name, used))
+            manifest = replace(manifest, model_version=used)
+            selection = selection or "champion"
         return replace(
             base,
             event_type=event_type,
             event_time=datetime.now(UTC),
+            inputs=_dedupe(inputs),
             outputs=_dedupe(outputs),
             manifest=manifest,
+            model_selection=selection,
             error=error,
         )
 

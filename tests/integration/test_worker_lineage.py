@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from api_job_support import worker_ctx
+from api_job_support import register_model, worker_ctx
 from test_worker_handlers import (
     DATASET,
     ORIGIN,
@@ -152,13 +152,14 @@ def test_complete_comes_after_the_publish(env: Env, lineage_dir: Path) -> None:
 
 
 def test_a_failing_job_emits_fail_with_the_error(env: Env, lineage_dir: Path) -> None:
-    job = env.job(kind="predict", queue="inference")  # no model version pinned
+    job = env.job(kind="predict", queue="inference")  # no pin and no champion to resolve
     _run(env, "inference", "inf_role", lineage_dir)
 
     events = _by_job(_events(lineage_dir), f"{env.spec}.predict")
     assert set(events) == {"START", "FAIL"}
     assert events["FAIL"]["run"]["runId"] == _run_id(env, job)
-    assert events["FAIL"]["run"]["facets"]["errorMessage"]["message"] == "no model version pinned"
+    message = events["FAIL"]["run"]["facets"]["errorMessage"]["message"]
+    assert message == f"no model version pinned and {env.spec} has no champion"
 
 
 def test_a_deferred_attempt_is_aborted_and_the_retry_has_its_own_run_id(
@@ -264,3 +265,18 @@ def test_mlflow_platform_run_id_tag_equals_core_runs_id_and_the_openlineage_run_
     assert mlflow_run.data.tags["platform_run_id"] == core_run_id
     start = _by_job(_events(lineage_dir), f"{env.spec}.train")["START"]
     assert start["run"]["runId"] == core_run_id
+
+
+def test_unpinned_official_predict_reports_the_champion_it_resolved(
+    env: Env, lineage_dir: Path, tmp_path: Path
+) -> None:
+    version = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    env.job(kind="predict", queue="inference")  # no pin: the worker resolves @champion (I-25)
+    _run(env, "inference", "inf_role", lineage_dir)
+
+    done = _by_job(_events(lineage_dir), f"{env.spec}.predict")["COMPLETE"]
+    inputs = {(i["namespace"], i["name"]) for i in done["inputs"]}
+    assert ("mlflow://mlflow:5000", f"models/{env.spec}/versions/{version}") in inputs
+    facets = done["run"]["facets"]
+    assert facets["forecastManifest"]["modelVersion"] == version
+    assert facets["modelSelection"]["selection"] == "champion"
