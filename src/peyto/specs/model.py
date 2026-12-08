@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from peyto.timegrid import Duration, TimeConfig
 
@@ -124,9 +131,22 @@ class Actuals(_SpecModel):
 
 
 class Monitoring(_SpecModel):
-    """Where matured actuals come from."""
+    """Where matured actuals come from, and how stale the online store may get.
+
+    ``online_staleness`` is the longest the last successful materialize may lag before the
+    freshness check breaches; unset, the check uses twice the grid's period length. Unset it is
+    left out of a dump, so specs stored before the field existed keep their content hash.
+    """
 
     actuals: Actuals
+    online_staleness: Duration | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_staleness(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out: dict[str, Any] = handler(self)
+        if self.online_staleness is None:
+            out.pop("online_staleness", None)
+        return out
 
 
 class DecayTrigger(_SpecModel):
