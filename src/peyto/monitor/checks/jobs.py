@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
 
-from peyto.monitor.checks.base import Observation
+from peyto.monitor.checks.base import LoadedSpec, Observation
 
 __all__ = [
     "DEFAULT_HEARTBEAT_THRESHOLD_S",
@@ -65,7 +66,9 @@ class JobFailedCheck:
         self._lookback = lookback
         self._last_run: datetime | None = None
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
         since = self._since(conn, now)
         rows = conn.execute(_FAILED_SQL, (since, now)).fetchall()
         self._last_run = now
@@ -95,7 +98,9 @@ class HeartbeatAgeCheck:
     def __init__(self, threshold_s: float = DEFAULT_HEARTBEAT_THRESHOLD_S) -> None:
         self._threshold = threshold_s
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
         row = conn.execute(_HEARTBEAT_SQL).fetchone()
         assert row is not None
         running, oldest = row
@@ -124,7 +129,9 @@ class QueueAgeCheck:
     def __init__(self, threshold_s: float = DEFAULT_QUEUE_THRESHOLD_S) -> None:
         self._threshold = threshold_s
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
         oldest = dict(conn.execute(_QUEUE_SQL, (now,)).fetchall())
         out: list[Observation] = []
         for queue in QUEUES:

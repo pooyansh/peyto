@@ -193,6 +193,25 @@ def test_sampling_is_deterministic_for_a_seed_and_capped_at_k() -> None:
     }
 
 
+def test_the_offline_history_is_read_once_for_all_sampled_series() -> None:
+    class Counting(NanDroppingSource):
+        calls = 0
+
+        def history(self, dataset: str, **kwargs: Any) -> pa.Table:
+            Counting.calls += 1
+            return super().history(dataset, **kwargs)
+
+    ys = [1.0, 2.0, 3.0, 4.0]
+    ids = ["a", "b", "c"]
+    offline = Counting()
+    for sid in ids:
+        offline.add(DATASET, observation_table([sid] * 4, STARTS[-4:], ys), LOADED)
+    online = FakeOnline({sid: _window(sid, ys) for sid in ids})
+    obs = _skew(online, offline, k=3)
+    assert obs.details["sampled"] == 3 and not obs.breached
+    assert Counting.calls == 1
+
+
 def test_mismatch_details_are_capped() -> None:
     ids = [f"s{i:02d}" for i in range(MAX_DETAIL_CELLS + 5)]
     online = FakeOnline({sid: _window(sid, [1.0, 2.0, 3.0, 4.0]) for sid in ids})

@@ -1,8 +1,9 @@
-"""The ``Check`` protocol and the ``Observation`` every check returns."""
+"""The ``Check`` protocol, the ``Observation`` every check returns, and the per-cycle specs."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -10,10 +11,12 @@ from typing import Any, Protocol, runtime_checkable
 import psycopg
 from pydantic import ValidationError
 
+from peyto.specs.loading import spec_grid
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
+from peyto.timegrid import GridError, TimeGrid
 
-__all__ = ["Check", "Observation", "stored_specs"]
+__all__ = ["Check", "LoadedSpec", "Observation", "stored_specs"]
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +44,19 @@ class Observation:
     spec: str = ""
 
 
+@dataclass(frozen=True)
+class LoadedSpec:
+    """A stored spec (its latest version) with its time grid, loaded once per monitor cycle."""
+
+    spec: ForecastSpec
+    grid: TimeGrid
+    version: int
+
+    @property
+    def name(self) -> str:
+        return self.spec.metadata.name
+
+
 @runtime_checkable
 class Check(Protocol):
     """A monitoring check: pure SQL reads (connect as ``monitor_role``), no writes."""
@@ -48,18 +64,22 @@ class Check(Protocol):
     #: Metric names this check can emit; absent keys of these metrics count as recovered.
     names: tuple[str, ...]
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
-        """Measure at ``now``; only keys worth reporting need to be returned."""
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
+        """Measure at ``now`` over this cycle's ``specs``; only keys worth reporting need to be
+        returned."""
         ...
 
 
-def stored_specs(conn: psycopg.Connection[Any]) -> list[ForecastSpec]:
-    """The latest version of every stored spec; one whose content no longer validates is
-    logged and skipped."""
-    out: list[ForecastSpec] = []
-    for version in SpecStore().list(conn):
+def stored_specs(conn: psycopg.Connection[Any]) -> list[LoadedSpec]:
+    """The latest version of every stored spec with its grid. A spec whose content no longer
+    validates, or whose grid cannot be built, is logged and skipped."""
+    out: list[LoadedSpec] = []
+    for stored in SpecStore().list(conn):
         try:
-            out.append(version.to_spec())
-        except ValidationError:
-            log.warning("skipping spec %s: stored content is invalid", version.name)
+            spec = stored.to_spec()
+            out.append(LoadedSpec(spec, spec_grid(conn, spec), stored.version))
+        except (ValidationError, ValueError, LookupError, GridError) as exc:
+            log.warning("skipping spec %s: %s", stored.name, exc)
     return out

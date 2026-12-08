@@ -53,24 +53,22 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import psycopg
-from pydantic import ValidationError
 
 from peyto.jobqueue.chains import create_chain
+from peyto.monitor.checks.base import LoadedSpec
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
 from peyto.promotion.gate import evaluate as evaluate_gate
 from peyto.registry import ALIAS_CHAMPION, ModelRegistry, VersionNotFound
 from peyto.registry.settings import FALSE_VALUES
-from peyto.specs import loading
 from peyto.specs.model import ForecastSpec, RetrainRule
-from peyto.specs.store import SpecStore, SpecVersion
 from peyto.timegrid import format_duration, last_complete, to_utc
 
 __all__ = [
@@ -244,36 +242,29 @@ class DecayRetrain:
         self._registry = registry
         self._auto = auto_promotion
 
-    def run_cycle(self, conn: psycopg.Connection[Any], now: datetime) -> None:
-        """Check every stored spec's decay rules, then settle finished retrains.
+    def run_cycle(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> None:
+        """Check every spec's decay rules, then settle finished retrains.
 
-        A failing spec is logged and skipped; ``conn`` is ``monitor_role`` (autocommit): it
-        reads, and writes ``monitoring.retrains``.
+        ``specs`` is the cycle's stored specs. A failing spec is logged and skipped; ``conn``
+        is ``monitor_role`` (autocommit): it reads, and writes ``monitoring.retrains``.
         """
-        specs: dict[str, ForecastSpec] = {}
-        for version in SpecStore().list(conn):
+        for loaded in specs:
             try:
-                spec = version.to_spec()
-            except ValidationError:
-                log.warning("decay check skips spec %s: stored content is invalid", version.name)
-                continue
-            specs[version.name] = spec
-            try:
-                self._spec_cycle(conn, version, spec, now)
+                self._spec_cycle(conn, loaded, now)
             except Exception:  # one broken spec must not stop the others
-                log.exception("decay check failed for spec %s", version.name)
+                log.exception("decay check failed for spec %s", loaded.name)
         try:
-            self._settle_finished(conn, specs, now)
+            self._settle_finished(conn, {s.name: s.spec for s in specs}, now)
         except psycopg.Error:  # retried next cycle: nothing was decided before it failed
             log.exception("settling finished retrains failed")
 
-    def _spec_cycle(
-        self, conn: psycopg.Connection[Any], version: SpecVersion, spec: ForecastSpec, now: datetime
-    ) -> None:
-        fired = self._fired(conn, spec)
+    def _spec_cycle(self, conn: psycopg.Connection[Any], loaded: LoadedSpec, now: datetime) -> None:
+        fired = self._fired(conn, loaded.spec)
         if not fired:
             return
-        name = spec.metadata.name
+        name = loaded.name
         winner = _winner(fired)
         for loser in (f for f in fired if f is not winner):
             self._record_superseded(conn, name, loser, "full_wins", now)
@@ -284,7 +275,7 @@ class DecayRetrain:
         if conn.execute(_IN_FLIGHT_SQL, (name, f"{KEY_PREFIX}:")).fetchone():
             self._record_superseded(conn, name, winner, "in_flight", now)
             return
-        self._submit(conn, version, spec, winner, now)
+        self._submit(conn, loaded, winner, now)
 
     def _fired(self, conn: psycopg.Connection[Any], spec: ForecastSpec) -> list[_Fired]:
         name = spec.metadata.name
@@ -329,29 +320,23 @@ class DecayRetrain:
         )
 
     def _submit(
-        self,
-        conn: psycopg.Connection[Any],
-        version: SpecVersion,
-        spec: ForecastSpec,
-        fired: _Fired,
-        now: datetime,
+        self, conn: psycopg.Connection[Any], loaded: LoadedSpec, fired: _Fired, now: datetime
     ) -> None:
-        name = spec.metadata.name
-        grid = loading.spec_grid(conn, spec)
-        origin = last_complete(grid, now, spec.time.data_lag).start
+        name, spec = loaded.name, loaded.spec
+        origin = last_complete(loaded.grid, now, spec.time.data_lag).start
         payload = _train_payload(fired.rule, fired.last_origin)
         with contextlib.closing(self._connect()) as actions:
             result = create_chain(
                 actions,
                 spec_name=name,
                 steps=["backtest", "train"],
-                grid=grid,
+                grid=loaded.grid,
                 data_lag=spec.time.data_lag,
                 origin=origin,
                 purpose="adhoc",
                 submitted_by=RETRAIN_SUBMITTER,
                 chain_key=_chain_key(name, fired),
-                spec_version=version.version,
+                spec_version=loaded.version,
                 # The same payload for both steps: the backtest that becomes the gate's
                 # evidence must use the window, strategy, budget and replay of the model
                 # being trained.

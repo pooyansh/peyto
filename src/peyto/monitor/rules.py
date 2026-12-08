@@ -11,7 +11,7 @@ import logging
 import operator
 import os
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +21,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from peyto.monitor.alerts import AlertPayload, AlertRecord, AlertStore, Notifier, NotifyError
-from peyto.monitor.checks.base import Check, Observation
+from peyto.monitor.checks.base import Check, LoadedSpec, Observation
 from peyto.monitor.sink import MetricsSink
 
 __all__ = [
@@ -220,16 +220,22 @@ class RuleEngine:
         self._sink = sink
         self._clock = clock
 
-    def run_cycle(self, conn: psycopg.Connection[Any], checks: Iterable[Check]) -> None:
-        """Run ``checks`` and evaluate their observations; a failing check is logged and skipped
-        (its alerts stay as they are)."""
+    def run_cycle(
+        self,
+        conn: psycopg.Connection[Any],
+        checks: Iterable[Check],
+        specs: Sequence[LoadedSpec],
+    ) -> None:
+        """Run ``checks`` over this cycle's ``specs`` (loaded once by the caller) and evaluate
+        their observations; a failing check is logged and skipped (its alerts stay as they
+        are)."""
         now = self._clock()
         observations: list[Observation] = []
         ran: set[str] = set()
         checks = list(checks)
         for check in checks:
             try:
-                observations.extend(check.run(conn, now))
+                observations.extend(check.run(conn, now, specs))
             except Exception:  # one broken check must not stop the others
                 log.exception("check %s failed", type(check).__name__)
             else:

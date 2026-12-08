@@ -39,7 +39,7 @@ from peyto.features.factory import FEATURE_SOURCE_ENV, build_feast_store, build_
 from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
 from peyto.monitor.alerts import PostgresAlertStore, WebhookNotifier
-from peyto.monitor.checks.base import Check
+from peyto.monitor.checks.base import Check, stored_specs
 from peyto.monitor.checks.deadlines import DeadlineMissedCheck
 from peyto.monitor.checks.freshness import OnlineFreshnessCheck
 from peyto.monitor.checks.jobs import HeartbeatAgeCheck, JobFailedCheck, QueueAgeCheck
@@ -95,9 +95,10 @@ class MonitorLoop:
         """Run everything once. The heartbeat is written last and only when the cycle ran, so a
         stuck or crashing loop shows as a growing heartbeat age."""
         with contextlib.closing(self.connect()) as conn:
-            self.engine.run_cycle(conn, self.checks)
+            specs = stored_specs(conn)  # loaded once: every check and the decay trigger share it
+            self.engine.run_cycle(conn, self.checks, specs)
             if self.decay is not None:
-                self.decay.run_cycle(conn, self.clock())
+                self.decay.run_cycle(conn, self.clock(), specs)
         self.sink.heartbeat(HEARTBEAT_COMPONENT, {"checks": len(self.checks)})
 
     def run(self, stop: threading.Event, interval: float) -> None:

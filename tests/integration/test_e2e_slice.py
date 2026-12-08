@@ -36,6 +36,7 @@ from peyto.features.postgres import (
 )
 from peyto.jobqueue.chains import create_chain
 from peyto.monitor import PostgresSink
+from peyto.monitor.checks.base import stored_specs
 from peyto.monitor.decay import AUTO_APPROVER, DecayRetrain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
@@ -523,7 +524,7 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     _inject_decayed_evaluations(sl, as_of)
     registry = FilesystemRegistry(sl.tmp_path / "reg")
     decay = DecayRetrain(lambda: _connect_as(sl, "api_role"), registry)
-    decay.run_cycle(db["monitor"], AT)
+    decay.run_cycle(db["monitor"], AT, stored_specs(db["monitor"]))
     [(steps, submitted_by, key)] = (
         db["super"]
         .execute(
@@ -558,7 +559,7 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     assert registry.resolve(sl.name, "champion") == 1  # nothing promoted yet
 
     # the monitor loop promotes it through the full gate, audited as system:auto
-    decay.run_cycle(db["monitor"], AT)
+    decay.run_cycle(db["monitor"], AT, stored_specs(db["monitor"]))
     assert registry.resolve(sl.name, "champion") == 2
     assert registry.resolve(sl.name, "previous_champion") == 1
     audit = (
@@ -577,7 +578,7 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     again = sl.scalar(
         "SELECT count(*) FROM core.chains WHERE starts_with(idempotency_key, 'retrain:')"
     )
-    decay.run_cycle(db["monitor"], AT)
+    decay.run_cycle(db["monitor"], AT, stored_specs(db["monitor"]))
     assert (
         sl.scalar("SELECT count(*) FROM core.chains WHERE starts_with(idempotency_key, 'retrain:')")
         == again

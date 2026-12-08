@@ -8,9 +8,8 @@ from typing import Any
 
 import psycopg
 
-from peyto.monitor.checks.base import Observation, stored_specs
-from peyto.monitor.sink import MetricsSink
-from peyto.specs import loading
+from peyto.monitor.checks.base import LoadedSpec, Observation
+from peyto.monitor.checks.materialized import last_materialize
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, last_complete, to_utc
 
@@ -18,20 +17,12 @@ __all__ = [
     "STALENESS_PERIODS",
     "OnlineFreshnessCheck",
     "online_freshness",
-    "record_observation",
     "staleness_limit",
 ]
 
 CHECK_NAME = "online_freshness"
 # Without ``monitoring.online_staleness`` the online store may lag this many periods.
 STALENESS_PERIODS = 2
-
-_LAST_MATERIALIZED = (
-    "SELECT max((r.manifest->>'materialized_to')::timestamptz)"
-    "  FROM core.runs r JOIN core.jobs j ON j.id = r.job_id"
-    " WHERE j.kind = 'materialize' AND j.state = 'SUCCEEDED' AND r.outcome = 'SUCCEEDED'"
-    "   AND r.manifest ? 'materialized_to'"
-)
 
 
 def staleness_limit(spec: ForecastSpec, grid: TimeGrid, now: datetime) -> timedelta:
@@ -47,13 +38,8 @@ def staleness_limit(spec: ForecastSpec, grid: TimeGrid, now: datetime) -> timede
     return STALENESS_PERIODS * (period.end - period.start)
 
 
-def _last_materialized_to(conn: psycopg.Connection[Any]) -> datetime | None:
-    row = conn.execute(_LAST_MATERIALIZED).fetchone()
-    return None if row is None or row[0] is None else to_utc(row[0])
-
-
 def online_freshness(
-    conn: psycopg.Connection[Any], specs: Sequence[ForecastSpec], now: datetime
+    conn: psycopg.Connection[Any], specs: Sequence[LoadedSpec], now: datetime
 ) -> list[Observation]:
     """One observation per spec: seconds since the last SUCCEEDED materialize reached.
 
@@ -63,15 +49,15 @@ def online_freshness(
     materialize has ever succeeded. Reads only (``monitor_role`` can SELECT core.runs/jobs).
 
     Raises:
-        GridError: If a spec without an explicit limit has a grid that cannot be built.
         ValueError: As for :func:`staleness_limit`.
     """
     now = to_utc(now)
-    last = _last_materialized_to(conn)
+    materialized = last_materialize(conn)
+    last = None if materialized is None else materialized.materialized_to
     out: list[Observation] = []
-    for spec in specs:
-        name = spec.metadata.name
-        limit = staleness_limit(spec, loading.spec_grid(conn, spec), now)
+    for loaded in specs:
+        name = loaded.name
+        limit = staleness_limit(loaded.spec, loaded.grid, now)
         details: dict[str, Any] = {"limit_s": limit.total_seconds()}
         if last is None:
             out.append(
@@ -91,17 +77,7 @@ class OnlineFreshnessCheck:
 
     names: tuple[str, ...] = (CHECK_NAME,)
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
-        return online_freshness(conn, stored_specs(conn), now)
-
-
-def record_observation(sink: MetricsSink, obs: Observation, as_of: datetime) -> None:
-    """Write ``obs`` to ``monitoring.data_checks`` with its breach flag."""
-    sink.write_data_check(
-        obs.spec or obs.key,
-        obs.check,
-        as_of,
-        key=obs.key,
-        value=obs.value,
-        details={**obs.details, "breached": obs.breached},
-    )
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
+        return online_freshness(conn, specs, now)

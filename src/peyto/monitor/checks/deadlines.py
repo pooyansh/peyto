@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
-from pydantic import ValidationError
 
-from peyto.monitor.checks.base import Observation
-from peyto.specs.calendars import PostgresCalendarSource
-from peyto.specs.store import SpecStore
-from peyto.timegrid import Period, TimeGrid, build_grid, deadline_for, previous_periods
+from peyto.monitor.checks.base import LoadedSpec, Observation
+from peyto.timegrid import Period, TimeGrid, deadline_for, previous_periods
 
 __all__ = ["DEFAULT_LOOKBACK", "DeadlineMissedCheck"]
 
@@ -39,25 +37,20 @@ class DeadlineMissedCheck:
     def __init__(self, lookback: timedelta = DEFAULT_LOOKBACK) -> None:
         self._lookback = lookback
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
         first_seen = dict(conn.execute(_FIRST_SEEN_SQL).fetchall())
-        calendars = PostgresCalendarSource(conn)
         out: list[Observation] = []
-        for version in SpecStore().list(conn):
-            try:
-                spec = version.to_spec()
-                grid = build_grid(spec.time.grid, spec.time.timezone, calendars)
-            except (ValidationError, ValueError, LookupError) as exc:
-                log.warning("deadline check skips spec %s: %s", version.name, exc)
-                continue
-            data_lag = spec.time.data_lag
-            floor = max(now - self._lookback, first_seen[version.name])
-            for rule in spec.time.runs:
+        for loaded in specs:
+            name, data_lag = loaded.name, loaded.spec.time.data_lag
+            floor = max(now - self._lookback, first_seen[name])
+            for rule in loaded.spec.time.runs:
                 if rule.on != "period" or "predict" not in rule.steps or rule.deadline is None:
                     continue
                 out.extend(
                     self._missed(
-                        conn, version.name, rule.name, grid, data_lag, rule.deadline, floor, now
+                        conn, name, rule.name, loaded.grid, data_lag, rule.deadline, floor, now
                     )
                 )
         return out

@@ -14,6 +14,7 @@ import pytest
 
 from peyto.monitor import PostgresSink
 from peyto.monitor.alerts import PostgresAlertStore, WebhookNotifier
+from peyto.monitor.checks.base import LoadedSpec, stored_specs
 from peyto.monitor.checks.deadlines import DeadlineMissedCheck
 from peyto.monitor.checks.jobs import HeartbeatAgeCheck, JobFailedCheck, QueueAgeCheck
 from peyto.monitor.rules import RuleEngine, load_monitoring_config
@@ -59,19 +60,19 @@ def test_job_failed_counts_per_spec_and_kind_since_last_check(
     _failed(clean, insert_job, "a", "predict", NOW - timedelta(hours=3))  # before lookback
     _failed(clean, insert_job, "b", "predict", NOW - timedelta(minutes=1), purpose="adhoc")
     check = JobFailedCheck()
-    got = {o.key: o for o in check.run(conn, NOW)}
+    got = {o.key: o for o in check.run(conn, NOW, [])}
     assert set(got) == {"a/predict", "a/train"}
     assert got["a/predict"].value == 2.0
     assert got["a/predict"].breached
     assert got["a/predict"].spec == "a"
     assert got["a/predict"].details["last_error"] == "boom"
-    assert check.run(conn, NOW + timedelta(minutes=5)) == []  # already reported
+    assert check.run(conn, NOW + timedelta(minutes=5), []) == []  # already reported
 
 
 def test_heartbeat_age_reports_stalest_running_job(clean: Db, insert_job: InsertJob) -> None:
     conn = clean["monitor"]
     check = HeartbeatAgeCheck(threshold_s=180)
-    [idle] = check.run(conn, NOW)
+    [idle] = check.run(conn, NOW, [])
     assert (idle.value, idle.breached) == (0.0, False)
     for age in (30, 400):
         insert_job(
@@ -82,7 +83,7 @@ def test_heartbeat_age_reports_stalest_running_job(clean: Db, insert_job: Insert
             started_at=NOW - timedelta(hours=1),
             heartbeat_at=NOW - timedelta(seconds=age),
         )
-    [obs] = check.run(conn, NOW)
+    [obs] = check.run(conn, NOW, [])
     assert obs.value == 400.0
     assert obs.breached
     assert obs.details["running_jobs"] == 2
@@ -100,7 +101,7 @@ def test_queue_age_is_per_queue_and_ignores_blocked_jobs(clean: Db, insert_job: 
         created_at=NOW - timedelta(hours=2),
         not_before=NOW + timedelta(hours=1),
     )
-    got = {o.key: o for o in QueueAgeCheck(threshold_s=600).run(clean["monitor"], NOW)}
+    got = {o.key: o for o in QueueAgeCheck(threshold_s=600).run(clean["monitor"], NOW, [])}
     assert got["inference"].value == 1200.0
     assert got["inference"].breached
     assert got["monitoring"].value == 60.0
@@ -134,7 +135,7 @@ def test_queue_age_counts_from_when_the_job_became_runnable(
         created_at=NOW - timedelta(hours=3),
         not_before=NOW - timedelta(minutes=30),
     )
-    got = {o.key: o.value for o in QueueAgeCheck(threshold_s=600).run(clean["monitor"], NOW)}
+    got = {o.key: o.value for o in QueueAgeCheck(threshold_s=600).run(clean["monitor"], NOW, [])}
     assert got["experiment"] == 90.0
     assert got["monitoring"] == 1800.0
 
@@ -181,6 +182,10 @@ def _spec(name: str) -> ForecastSpec:
     )
 
 
+def _specs(db: Db) -> list[LoadedSpec]:
+    return stored_specs(db["monitor"])
+
+
 def _publish(db: Db, spec: str, origin: datetime) -> None:
     db["super"].execute(
         "INSERT INTO forecast.published (spec, origin, job_id, attempt, model_version, n_rows)"
@@ -198,7 +203,7 @@ def test_deadline_missed_lists_unpublished_origins_past_deadline(clean: Db) -> N
     )
     _publish(clean, "dl", datetime(2026, 12, 6, tzinfo=UTC))
     # Origin d is due at d + 1 day + 1h + 30m. now = 12-08 12:00, lookback 3 days.
-    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW)
+    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW, _specs(clean))
     assert {o.key for o in got} == {
         "dl/2026-12-05T00:00:00+00:00",
         "dl/2026-12-07T00:00:00+00:00",
@@ -210,7 +215,9 @@ def test_deadline_missed_lists_unpublished_origins_past_deadline(clean: Db) -> N
     assert late.spec == "dl"
     assert late.details["rule"] == "daily"
     _publish(clean, "dl", datetime(2026, 12, 7, tzinfo=UTC))
-    after = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW)
+    after = DeadlineMissedCheck(lookback=timedelta(days=3)).run(
+        clean["monitor"], NOW, _specs(clean)
+    )
     assert {o.key for o in after} == {"dl/2026-12-05T00:00:00+00:00"}
 
 
@@ -221,7 +228,7 @@ def test_deadline_ignores_history_before_the_spec_was_registered(clean: Db) -> N
     clean["super"].execute(
         "UPDATE core.spec_versions SET created_at = %s", (datetime(2026, 12, 7, 12, tzinfo=UTC),)
     )
-    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW)
+    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW, _specs(clean))
     assert {o.key for o in got} == {"dl/2026-12-07T00:00:00+00:00"}
 
 
@@ -247,7 +254,7 @@ def test_job_failures_alert_once_across_restarts(clean: Db, insert_job: InsertJo
             sink,
             lambda: clock[0],
         )
-        engine.run_cycle(clean["monitor"], [JobFailedCheck()])
+        engine.run_cycle(clean["monitor"], [JobFailedCheck()], [])
 
     _failed(clean, insert_job, "a", "predict", NOW - timedelta(minutes=1))
     cycle()
@@ -309,11 +316,11 @@ def test_webhook_outage_leaves_alert_open_in_postgres(clean: Db, insert_job: Ins
     )
     _failed(clean, insert_job, "a", "predict", NOW - timedelta(minutes=1))
     check = JobFailedCheck()
-    engine.run_cycle(clean["monitor"], [check])
+    engine.run_cycle(clean["monitor"], [check], [])
     assert [r.state for r in store.open_alerts()] == ["open"]
     assert len(store.undelivered()) == 1
     up[0] = True
-    engine.run_cycle(clean["monitor"], [check])
+    engine.run_cycle(clean["monitor"], [check], [])
     # Delivered late (open), then the failure is no longer reported, so it resolves.
     assert posts == ["open", "resolved"]
     assert store.undelivered() == []

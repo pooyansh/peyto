@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -12,8 +13,8 @@ import psycopg
 
 from peyto.features.online import OnlineFeatureSource, OnlineWindow, history_from_windows
 from peyto.features.port import FeatureSource
-from peyto.monitor.checks.base import Observation, stored_specs
-from peyto.specs.loading import spec_grid
+from peyto.monitor.checks.base import LoadedSpec, Observation
+from peyto.monitor.checks.materialized import last_materialize
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods
 
@@ -25,11 +26,6 @@ CHECK_NAME = "online_skew"
 RTOL = 1e-9
 MAX_DETAIL_CELLS = 20
 DEFAULT_SAMPLE = 20
-_LAST_MATERIALIZE_AS_OF = (
-    "SELECT r.as_of FROM core.runs r JOIN core.jobs j ON j.id = r.job_id"
-    " WHERE j.kind = 'materialize' AND j.state = 'SUCCEEDED' AND r.outcome = 'SUCCEEDED'"
-    " AND r.manifest ? 'materialized_to' ORDER BY r.finished_at DESC LIMIT 1"
-)
 
 Cell = tuple[str, datetime]
 _MISSING = object()
@@ -50,34 +46,52 @@ def _agree(online: float, offline: float | object) -> bool:
     return math.isclose(online, offline, rel_tol=RTOL, abs_tol=0.0)
 
 
-def _cells(table: Any) -> dict[Cell, float]:
+def _by_series(table: Any) -> dict[str, dict[datetime, float]]:
     cols = table.to_pydict()
-    return {(s, d): y for s, d, y in zip(cols["series_id"], cols["ds"], cols["y"], strict=True)}
+    out: dict[str, dict[datetime, float]] = {}
+    for sid, ds, y in zip(cols["series_id"], cols["ds"], cols["y"], strict=True):
+        out.setdefault(sid, {})[ds] = y
+    return out
 
 
 def _mismatches(
+    sid: str, online: dict[datetime, float], offline: dict[datetime, float]
+) -> list[Cell]:
+    bad = [(sid, d) for d, y in online.items() if not _agree(y, offline.get(d, _MISSING))]
+    bad += [(sid, d) for d in offline if d not in online]
+    return sorted(bad, key=lambda c: c[1])
+
+
+def _offline_cells(
     offline: FeatureSource,
     spec: ForecastSpec,
     grid: TimeGrid,
     as_of: datetime,
-    sid: str,
-    window: OnlineWindow,
-) -> list[Cell]:
-    origin = window.window_end
-    mine = history_from_windows({sid: window}, spec, grid, origin)
-    starts = _window_starts(grid, origin, spec.data.features.history_window)
-    theirs = offline.history(
+    windows: dict[str, OnlineWindow],
+) -> dict[str, dict[datetime, float]]:
+    """The offline cells of every sampled window, read with ONE ``history`` call.
+
+    Each window is compared at its own newest period; the read spans all of them and each
+    series keeps only its own window's periods.
+    """
+    starts = {
+        sid: _window_starts(grid, w.window_end, spec.data.features.history_window)
+        for sid, w in windows.items()
+    }
+    every = sorted({d for periods in starts.values() for d in periods})
+    table = offline.history(
         spec.data.target.feature_view,
-        start=starts[0],
-        end=origin,
+        start=every[0],
+        end=max(w.window_end for w in windows.values()),
         as_of=as_of,
-        series=[sid],
-        periods=starts,
+        series=sorted(windows),
+        periods=every,
     )
-    on, off = _cells(mine), _cells(theirs)
-    bad = [c for c, y in on.items() if not _agree(y, off.get(c, _MISSING))]
-    bad += [c for c in off if c not in on]
-    return sorted(bad, key=lambda c: c[1])
+    read = _by_series(table)
+    return {
+        sid: {d: y for d, y in read.get(sid, {}).items() if d in set(periods)}
+        for sid, periods in starts.items()
+    }
 
 
 def online_skew(
@@ -112,10 +126,12 @@ def online_skew(
     have = [sid for sid in sorted(known) if windows.get(sid) is not None]
     sampled = sorted(rng.sample(have, min(k, len(have))))
     bad: list[Cell] = []
-    for sid in sampled:
-        window = windows[sid]
-        assert window is not None  # `have` only holds series with a window
-        bad += _mismatches(offline, spec, grid, as_of, sid, window)
+    chosen = {sid: w for sid in sampled if (w := windows[sid]) is not None}
+    if chosen:
+        theirs = _offline_cells(offline, spec, grid, as_of, chosen)
+        for sid, window in chosen.items():
+            mine = history_from_windows({sid: window}, spec, grid, window.window_end)
+            bad += _mismatches(sid, _by_series(mine).get(sid, {}), theirs[sid])
     shown = [{"series": s, "ds": d.isoformat()} for s, d in bad[:MAX_DETAIL_CELLS]]
     details = {"sampled": len(sampled), "mismatches": shown, "truncated": len(bad) > len(shown)}
     return Observation(
@@ -151,17 +167,26 @@ class OnlineSkewCheck:
         self._k = k
         self._rng = random.Random(seed)
 
-    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
-        row = conn.execute(_LAST_MATERIALIZE_AS_OF).fetchone()
-        if row is None:
+    def run(
+        self, conn: psycopg.Connection[Any], now: datetime, specs: Sequence[LoadedSpec]
+    ) -> list[Observation]:
+        materialized = last_materialize(conn)
+        if materialized is None:
             return []
         out: list[Observation] = []
-        for spec in stored_specs(conn):
+        for loaded in specs:
             try:
-                grid = spec_grid(conn, spec)
                 out.append(
-                    online_skew(self._online, self._offline, spec, grid, row[0], self._k, self._rng)
+                    online_skew(
+                        self._online,
+                        self._offline,
+                        loaded.spec,
+                        loaded.grid,
+                        materialized.as_of,
+                        self._k,
+                        self._rng,
+                    )
                 )
-            except Exception:  # one spec (a missing view, a bad grid) must not hide the others
-                log.exception("online skew check failed for spec %s", spec.metadata.name)
+            except Exception:  # one spec (a missing view) must not hide the others
+                log.exception("online skew check failed for spec %s", loaded.name)
         return out

@@ -19,8 +19,11 @@ from peyto.features.online import FeastOnlineSource
 from peyto.features.port import observation_table
 from peyto.features.postgres import load_feast_observations
 from peyto.monitor import PostgresSink
-from peyto.monitor.checks.freshness import online_freshness, record_observation
+from peyto.monitor.alerts import InMemoryAlertStore, WebhookNotifier
+from peyto.monitor.checks.base import LoadedSpec, Observation
+from peyto.monitor.checks.freshness import online_freshness
 from peyto.monitor.checks.skew import online_skew
+from peyto.monitor.rules import MonitoringConfig, RuleEngine
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, build_grid
 
@@ -43,6 +46,18 @@ def _spec(name: str = "fresh_spec", staleness: str | None = None) -> ForecastSpe
 
 def _grid() -> TimeGrid:
     return build_grid({"kind": "fixed", "every": "10m"}, "UTC")
+
+
+def _ls(spec: ForecastSpec) -> LoadedSpec:
+    return LoadedSpec(spec, _grid(), 1)
+
+
+def _record(sink: PostgresSink, obs: Observation, as_of: datetime) -> None:
+    """Write ``obs`` to monitoring.data_checks the way the monitor does: through the engine."""
+    engine = RuleEngine(
+        MonitoringConfig(), InMemoryAlertStore(), WebhookNotifier(), sink, lambda: as_of
+    )
+    engine.evaluate([obs])
 
 
 def _connect(container: Any) -> Callable[[], psycopg.Connection[Any]]:
@@ -89,7 +104,7 @@ def _materialize_run(
 
 
 def test_never_materialized_is_breached(db: Conns, monitor: psycopg.Connection[Any]) -> None:
-    (obs,) = online_freshness(monitor, [_spec()], NOW)
+    (obs,) = online_freshness(monitor, [_ls(_spec())], NOW)
     assert (obs.check, obs.key, obs.value, obs.breached) == (
         "online_freshness",
         "fresh_spec",
@@ -106,14 +121,14 @@ def test_a_fresh_materialize_is_not_breached_and_a_stale_one_is(
     sink: PostgresSink,
 ) -> None:
     _materialize_run(db, insert_job, NOW - timedelta(minutes=15))  # limit: 2 x 10m grid
-    (fresh,) = online_freshness(monitor, [_spec()], NOW)
+    (fresh,) = online_freshness(monitor, [_ls(_spec())], NOW)
     assert fresh.value == 15 * 60
     assert not fresh.breached
 
-    (stale,) = online_freshness(monitor, [_spec()], NOW + timedelta(minutes=10))
+    (stale,) = online_freshness(monitor, [_ls(_spec())], NOW + timedelta(minutes=10))
     assert stale.value == 25 * 60
     assert stale.breached
-    record_observation(sink, stale, NOW)
+    _record(sink, stale, NOW)
     row = (
         db["super"]
         .execute("SELECT spec, check_name, key, value, details FROM monitoring.data_checks")
@@ -121,7 +136,7 @@ def test_a_fresh_materialize_is_not_breached_and_a_stale_one_is(
     )
     assert row is not None
     assert row[:4] == ("fresh_spec", "online_freshness", "fresh_spec", 25 * 60)
-    assert row[4]["breached"] is True
+    assert row[4]["limit_s"] == 20 * 60
 
 
 def test_the_newest_succeeded_materialize_counts_and_failures_are_ignored(
@@ -130,7 +145,7 @@ def test_the_newest_succeeded_materialize_counts_and_failures_are_ignored(
     _materialize_run(db, insert_job, NOW - timedelta(hours=3))
     _materialize_run(db, insert_job, NOW - timedelta(minutes=5))
     _materialize_run(db, insert_job, NOW - timedelta(minutes=1), state="FAILED", outcome="FAILED")
-    (obs,) = online_freshness(monitor, [_spec()], NOW)
+    (obs,) = online_freshness(monitor, [_ls(_spec())], NOW)
     assert obs.value == 5 * 60
 
 
@@ -138,7 +153,7 @@ def test_an_explicit_limit_overrides_the_period_default(
     db: Conns, insert_job: Callable[..., Any], monitor: psycopg.Connection[Any]
 ) -> None:
     _materialize_run(db, insert_job, NOW - timedelta(hours=2))
-    default, wide = online_freshness(monitor, [_spec("a"), _spec("b", "3h")], NOW)
+    default, wide = online_freshness(monitor, [_ls(_spec("a")), _ls(_spec("b", "3h"))], NOW)
     assert default.breached
     assert not wide.breached
     assert wide.details["limit_s"] == 3 * 3600
@@ -189,7 +204,7 @@ def test_skew_is_absent_right_after_materialize_even_with_a_nan(
     )
     assert obs.details["sampled"] == len(SERIES)
     assert (obs.value, obs.breached) == (0.0, False)
-    record_observation(sink, obs, as_of)
+    _record(sink, obs, as_of)
     row = db["super"].execute("SELECT check_name, value FROM monitoring.data_checks").fetchone()
     assert row == ("online_skew", 0.0)
 
