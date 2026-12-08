@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,26 +42,13 @@ def _rows(as_of: datetime = AS_OF, *, spec: str = "s", version: int = 1) -> pa.T
     ).select(list(ACCURACY_COLUMNS))
 
 
-def _monitor_connect(container: Any) -> Callable[[], psycopg.Connection[Any]]:
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            user="monitor_role",
-            dbname="forecast_app",
-            autocommit=True,
-        )
-
-    return connect
-
-
 @pytest.fixture
-def sink(db: Conns, postgres_container: Any) -> PostgresSink:
+def sink(db: Conns, connect_as: Any) -> PostgresSink:
     db["super"].execute(
         "TRUNCATE monitoring.accuracy, monitoring.data_checks,"
         " monitoring.alerts, monitoring.heartbeats"
     )
-    return PostgresSink(_monitor_connect(postgres_container))
+    return PostgresSink(lambda: connect_as("monitor_role"))
 
 
 def _count(conn: psycopg.Connection[Any]) -> int:
@@ -83,10 +69,8 @@ def test_later_as_of_adds_rows(sink: PostgresSink, db: Conns) -> None:
     assert _count(db["super"]) == 8
 
 
-def test_small_batches_write_everything(
-    db: Conns, postgres_container: Any, sink: PostgresSink
-) -> None:
-    small = PostgresSink(_monitor_connect(postgres_container), batch_rows=3)
+def test_small_batches_write_everything(db: Conns, connect_as: Any, sink: PostgresSink) -> None:
+    small = PostgresSink(lambda: connect_as("monitor_role"), batch_rows=3)
     assert small.write_accuracy(_rows()) == 4
     assert _count(db["super"]) == 4
 
@@ -119,13 +103,12 @@ def test_data_check_written(sink: PostgresSink, db: Conns) -> None:
 
 
 def test_a_reusing_sink_writes_checks_and_heartbeat_on_one_connection(
-    sink: PostgresSink, db: Conns, postgres_container: Any
+    sink: PostgresSink, db: Conns, connect_as: Any
 ) -> None:
     opened: list[psycopg.Connection[Any]] = []
-    connect = _monitor_connect(postgres_container)
 
     def counting() -> psycopg.Connection[Any]:
-        opened.append(connect())
+        opened.append(connect_as("monitor_role"))
         return opened[-1]
 
     reusing = PostgresSink(counting, reuse_connection=True)

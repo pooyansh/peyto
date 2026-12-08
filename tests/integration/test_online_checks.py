@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -60,30 +60,15 @@ def _record(sink: PostgresSink, obs: Observation, as_of: datetime) -> None:
     engine.evaluate([obs])
 
 
-def _connect(container: Any) -> Callable[[], psycopg.Connection[Any]]:
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            user="monitor_role",
-            dbname="forecast_app",
-            autocommit=True,
-        )
-
-    return connect
-
-
 @pytest.fixture
-def monitor(db: Conns, postgres_container: Any) -> Iterator[psycopg.Connection[Any]]:
+def monitor(db: Conns, connect_as: Any) -> psycopg.Connection[Any]:
     db["super"].execute("TRUNCATE monitoring.data_checks")
-    conn = _connect(postgres_container)()
-    yield conn
-    conn.close()
+    return connect_as("monitor_role")  # type: ignore[no-any-return]
 
 
 @pytest.fixture
-def sink(monitor: psycopg.Connection[Any], postgres_container: Any) -> PostgresSink:
-    return PostgresSink(_connect(postgres_container))
+def sink(monitor: psycopg.Connection[Any], connect_as: Any) -> PostgresSink:
+    return PostgresSink(lambda: connect_as("monitor_role"))
 
 
 def _materialize_run(

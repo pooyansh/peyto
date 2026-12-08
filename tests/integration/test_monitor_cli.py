@@ -21,17 +21,11 @@ Db = dict[str, psycopg.Connection[Any]]
 
 
 @pytest.fixture
-def loop(db: Db, postgres_container: Any) -> MonitorLoop:
+def loop(db: Db, connect_as: Any) -> MonitorLoop:
     db["super"].execute("TRUNCATE monitoring.heartbeats, monitoring.alerts, monitoring.data_checks")
 
     def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="monitor_role",
-            dbname="forecast_app",
-            autocommit=True,
-        )
+        return connect_as("monitor_role")  # type: ignore[no-any-return]
 
     config = load_monitoring_config("rules: [{name: queue, check: queue_oldest_pending_s}]")
     sink = PostgresSink(connect)

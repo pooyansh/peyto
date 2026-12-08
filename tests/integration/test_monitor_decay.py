@@ -87,23 +87,8 @@ def _evaluated(
 
 
 @pytest.fixture
-def api_connect(postgres_container: Any) -> Iterator[Callable[[], psycopg.Connection[Any]]]:
-    opened: list[psycopg.Connection[Any]] = []
-
-    def connect() -> psycopg.Connection[Any]:
-        conn = psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="api_role",
-            dbname="forecast_app",
-            autocommit=True,
-        )
-        opened.append(conn)
-        return conn
-
-    yield connect
-    for conn in opened:
-        conn.close()
+def api_connect(connect_as: Any) -> Callable[[], psycopg.Connection[Any]]:
+    return lambda: connect_as("api_role")  # type: ignore[no-any-return]
 
 
 def _decay(

@@ -267,7 +267,9 @@ def test_deadline_ignores_history_before_the_spec_was_registered(clean: Db) -> N
     assert [m["origin"] for m in obs.details["missed"]] == ["2026-12-07T00:00:00+00:00"]
 
 
-def test_job_failures_alert_once_across_restarts(clean: Db, insert_job: InsertJob) -> None:
+def test_job_failures_alert_once_across_restarts(
+    clean: Db, insert_job: InsertJob, connect_as: Any
+) -> None:
     posts: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -279,7 +281,7 @@ def test_job_failures_alert_once_across_restarts(clean: Db, insert_job: InsertJo
         {"H": "https://hook.test/x"},
     )
     clock = [NOW]
-    sink = PostgresSink(lambda: _fresh(clean))
+    sink = PostgresSink(lambda: connect_as("monitor_role"))
 
     def cycle() -> None:  # a "new process" every time: new store, notifier, check and engine
         engine = RuleEngine(
@@ -376,11 +378,3 @@ def test_streaks_round_trip_through_postgres(clean: Db) -> None:
     assert store.streaks() == {("r", "k"): 1, ("r", "j"): 2}
     store.save_streaks({("r", "k"): 2}, [("r", "j")], NOW)
     assert PostgresAlertStore(clean["monitor"]).streaks() == {("r", "k"): 2}
-
-
-def _fresh(db: Db) -> psycopg.Connection[Any]:
-    """A throwaway monitor_role connection to the same server for the sink."""
-    info = db["monitor"].info
-    return psycopg.connect(
-        host=info.host, port=info.port, user="monitor_role", dbname=info.dbname, autocommit=True
-    )

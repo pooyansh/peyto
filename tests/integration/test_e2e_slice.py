@@ -436,16 +436,6 @@ def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -
 DECAY_SKILL = -0.4
 
 
-def _connect_as(sl: Slice, user: str) -> psycopg.Connection[Any]:
-    return psycopg.connect(
-        host=sl.container.get_container_host_ip(),
-        port=int(sl.container.get_exposed_port(5432)),
-        user=user,
-        dbname=APP_DB,
-        autocommit=True,
-    )
-
-
 def _evaluate_published(sl: Slice, after: pa.Table) -> tuple[Any, datetime]:
     """Mature the actuals of the published origin and run the evaluate step on the monitoring
     queue as monitor_role. Returns the chain and the as_of the step was pinned to."""
@@ -491,7 +481,7 @@ def _inject_decayed_evaluations(sl: Slice, as_of: datetime) -> None:
 
 
 def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_promotes(
-    sl: Slice,
+    sl: Slice, connect_as: Any
 ) -> None:
     case, db = sl.case, sl.db
     upto_origin, after = _split_at_origin(_history(sl, case.horizon), sl.origin)
@@ -523,7 +513,7 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     # decay: three evaluated origins below zero skill create a backtest -> train chain
     _inject_decayed_evaluations(sl, as_of)
     registry = FilesystemRegistry(sl.tmp_path / "reg")
-    decay = DecayRetrain(lambda: _connect_as(sl, "api_role"), registry)
+    decay = DecayRetrain(lambda: connect_as("api_role"), registry)
     decay.run_cycle(db["monitor"], AT, stored_specs(db["monitor"]))
     [(steps, submitted_by, key)] = (
         db["super"]
