@@ -95,6 +95,25 @@ The API, serve and both workers read the registry location from the same variabl
 read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
 `MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf`.
 
+## Smoke-test the stack
+
+Brings up every service in its own container, pushes one forecast through them (spec, observations
+in the feature store, backtest, train, promote, materialize, predict) and checks that the API,
+serve and the console agree. It prints a PASS/FAIL line per service.
+
+```sh
+PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
+uv run python scripts/compose_smoke.py        # or: uv run pytest -m compose tests/smoke
+docker compose -p peyto-smoke --profile serve down -v
+```
+
+serve starts before the spec exists and loads the champion on its next refresh (at most
+`PEYTO_SERVE_REFRESH_SECONDS`, 60 s), so the test waits for `/readyz`. The first admin key comes
+from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
+observations are loaded by a script run in the `api` container as `feature_loader`, because
+neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL` to
+test another project or host ports.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.

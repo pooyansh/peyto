@@ -84,8 +84,11 @@ packages = ["src/peyto"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests/unit/registry"]
-markers = ["integration: needs Docker (Postgres)"]
-addopts = "-ra"
+markers = [
+    "integration: needs Docker (Postgres)",
+    "compose: needs a running peyto-smoke compose stack (docs/deploy.md)",
+]
+addopts = "-ra -m 'not compose'"
 # Starlette's TestClient prefers the brand-new httpx2 fork; the established httpx works and is used.
 filterwarnings = ["ignore:Using `httpx` with `starlette.testclient` is deprecated"]
 
