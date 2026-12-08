@@ -17,11 +17,12 @@ from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
 from peyto.plugins.discovery import discover_plugins
 from peyto.specs.model import ForecastSpec
+from peyto.specs.store import config_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext, record_manifest
 from peyto.worker.handlers._util import end_job, finite_metrics
 from peyto.worker.inputs import backtest_origins, build_inputs
-from peyto.worker.specs import backtest_config_hash, build_plugin, load_job_spec, plugin_class
+from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
 
 __all__ = ["handle_backtest"]
 
@@ -113,7 +114,7 @@ def _store(
                 lease.attempt,
                 spec.metadata.name,
                 spec_version,
-                backtest_config_hash(spec),
+                config_hash(spec),
                 cls.name,
                 cls.version,
                 list(origins),
@@ -211,7 +212,7 @@ def handle_backtest(
                 "origins": len(origins),
                 "cells": scored["candidate"].num_rows,
                 "spec_version": spec_version,
-                "config_hash": backtest_config_hash(spec),
+                "config_hash": config_hash(spec),
                 "champion_version": champion_version,
             }
         },

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any
 
 import psycopg
@@ -15,7 +13,7 @@ from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid
 
-__all__ = ["backtest_config_hash", "build_plugin", "load_job_spec", "plugin_class"]
+__all__ = ["build_plugin", "load_job_spec", "plugin_class"]
 
 
 def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec, TimeGrid, int]:
@@ -49,17 +47,3 @@ def build_plugin(cls: type[Forecaster], params: dict[str, Any]) -> Forecaster:
     constructor: Any = cls
     instance: Forecaster = constructor(cls.params_schema.model_validate(params))
     return instance
-
-
-def backtest_config_hash(spec: ForecastSpec) -> str:
-    """sha256 of the canonical JSON of the backtest block plus the model block.
-
-    Two specs with the same hash are scored identically, so a backtest of one is valid
-    evidence for the other.
-    """
-    blob = {
-        "backtest": spec.backtest.model_dump(mode="json"),
-        "model": spec.model.model_dump(mode="json"),
-    }
-    text = json.dumps(blob, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()

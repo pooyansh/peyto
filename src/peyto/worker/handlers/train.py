@@ -20,12 +20,12 @@ from peyto.jobqueue.lease import LeaseKeeper
 from peyto.registry import RegistrationManifest
 from peyto.retrain import StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import content_hash
+from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext, record_manifest
 from peyto.worker.handlers._util import end_job
 from peyto.worker.inputs import build_inputs
-from peyto.worker.specs import backtest_config_hash, build_plugin, load_job_spec, plugin_class
+from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
 
 __all__ = ["handle_train"]
 
@@ -69,7 +69,7 @@ def _find_evidence(
     job, then the latest.
     """
     job = lease.job
-    base = (spec.metadata.name, spec_version, backtest_config_hash(spec))
+    base = (spec.metadata.name, spec_version, config_hash(spec))
     explicit = job.payload.get("backtest_job_id")
     tiers: list[tuple[str, tuple[Any, ...]]] = []
     if explicit:
@@ -160,7 +160,7 @@ def _tags(
     cls: type[Forecaster],
     lease: Lease,
     spec_version: int,
-    config_hash: str,
+    cfg_hash: str,
     evidence: _Evidence | None,
     choice: StrategyChoice,
 ) -> dict[str, str]:
@@ -169,12 +169,12 @@ def _tags(
         "retrain_strategy": choice.strategy,
         "train_origin": lease.job.origin.isoformat() if lease.job.origin else "",
         # The gate requires the backtest to have run on this exact backtest+model config.
-        "config_hash": config_hash,
+        "config_hash": cfg_hash,
     }
     if evidence is not None:
         tags["backtest_state"] = "SUCCEEDED"
         tags["backtest_spec_version"] = str(spec_version)
-        tags["backtest_config_hash"] = config_hash
+        tags["backtest_config_hash"] = cfg_hash
         champion_wape = (evidence.champion_metrics or {}).get("wape")
         if champion_wape is not None:
             tags["champion_wape"] = str(champion_wape)
@@ -216,7 +216,7 @@ def handle_train(
     out_dir = ctx.workdir / str(lease.job.id) / str(lease.attempt)
     artifact = model.save(str(out_dir))
     evidence = _find_evidence(conn, lease, spec, spec_version)
-    config_hash = backtest_config_hash(spec)
+    cfg_hash = config_hash(spec)
     registration = RegistrationManifest(
         run_id=_run_id(conn, lease),
         spec_name=name,
@@ -232,7 +232,7 @@ def handle_train(
     keeper.check()
     metrics = evidence.metrics if evidence else {}
     version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
-    tags = _tags(cls, lease, spec_version, config_hash, evidence, choice)
+    tags = _tags(cls, lease, spec_version, cfg_hash, evidence, choice)
     for key, value in tags.items():
         ctx.registry.set_tag(name, version, key, value)
     record_manifest(

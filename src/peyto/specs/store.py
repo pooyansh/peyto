@@ -33,6 +33,7 @@ __all__ = [
     "SpecStore",
     "SpecVersion",
     "canonical_json",
+    "config_hash",
     "content_hash",
     "load_spec_yaml",
     "parse_spec_yaml",
@@ -80,14 +81,31 @@ def _content(spec: ForecastSpec) -> dict[str, Any]:
     return spec.model_dump(mode="json", by_alias=True, exclude=exclude)
 
 
+def _canonical(blob: Any) -> str:
+    return json.dumps(blob, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def canonical_json(spec: ForecastSpec) -> str:
     """Deterministic JSON for hashing: sorted keys, no whitespace, aliases, JSON-mode values."""
-    return json.dumps(_content(spec), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _canonical(_content(spec))
 
 
 def content_hash(spec: ForecastSpec) -> bytes:
     """sha256 of the spec's canonical JSON."""
     return hashlib.sha256(canonical_json(spec).encode("utf-8")).digest()
+
+
+def config_hash(spec: ForecastSpec) -> str:
+    """Hex sha256 of the canonical JSON of the backtest block plus the model block.
+
+    Two specs with the same hash are scored identically, so a backtest of one is valid
+    evidence for the other.
+    """
+    blob = {
+        "backtest": spec.backtest.model_dump(mode="json"),
+        "model": spec.model.model_dump(mode="json"),
+    }
+    return hashlib.sha256(_canonical(blob).encode("utf-8")).hexdigest()
 
 
 class _SpecYamlLoader(yaml.SafeLoader):
