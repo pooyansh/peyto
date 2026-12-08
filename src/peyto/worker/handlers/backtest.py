@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -21,18 +21,18 @@ from peyto.plugins.discovery import discover_plugins
 from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
-from peyto.timegrid import TimeGrid
+from peyto.timegrid import TimeGrid, to_utc
 from peyto.worker.context import WorkerContext
 from peyto.worker.handlers._util import finite_metrics
 from peyto.worker.inputs import backtest_origins, build_inputs, training_window
 from peyto.worker.specs import build_plugin, fit_model, load_job_spec, plugin_class
 
-__all__ = ["handle_backtest"]
+__all__ = ["benchmark_season", "handle_backtest"]
 
 log = logging.getLogger(__name__)
 
 BENCHMARK_PLUGIN = "seasonal_naive"
-DEFAULT_SEASON = 1
+WEEK = timedelta(days=7)
 
 _CELL_COPY = (
     "COPY forecast.backtest_cells"
@@ -70,10 +70,28 @@ def _predict_candidate(
     return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
 
 
+def benchmark_season(params: Mapping[str, Any], grid: TimeGrid, first_origin: datetime) -> Any:
+    """Season of the seasonal-naive benchmark.
+
+    The model's ``season_length`` param when it has one; otherwise weekly seasonality, i.e. the
+    number of grid periods that start in the 7 days before ``first_origin`` (5 for a daily
+    weekday calendar, 1008 for a 10-minute grid), at least 1.
+    """
+    if "season_length" in params:
+        return params["season_length"]
+    return max(1, len(grid.periods(to_utc(first_origin) - WEEK, to_utc(first_origin))))
+
+
+def _shortest_series(history: pa.Table, origin: datetime) -> int:
+    """Rows of the shortest series up to ``origin`` (a season cannot exceed it)."""
+    known = history.filter(pc.less_equal(history["ds"], pa.scalar(origin, TS_UTC)))
+    counts = known.group_by("series_id").aggregate([("ds", "count")])["ds_count"]
+    return int(pc.min(counts).as_py() or 1)
+
+
 def _predict_benchmark(
-    benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs
+    benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs, season: Any
 ) -> pa.Table:
-    season = spec.model.params.get("season_length", DEFAULT_SEASON)
     model = build_plugin(benchmark, {"season_length": season})
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
@@ -160,6 +178,7 @@ def _run_origins(
     origins: tuple[datetime, ...],
     cls: type[Forecaster],
     benchmark: type[Forecaster],
+    season: Any,
     champion: _Champion | None,
 ) -> _Walk:
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
@@ -178,7 +197,7 @@ def _run_origins(
             history=history,
         )
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
-        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs))
+        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs, season))
         if champion is not None:
             try:
                 forecasts["champion"].append(_predict_champion(champion, spec, inputs))
@@ -231,6 +250,9 @@ def handle_backtest(
     last_observed: datetime = pc.max(history["ds"]).as_py()
     origins = backtest_origins(spec, grid, last_observed)
 
+    season = benchmark_season(spec.model.params, grid, origins[0])
+    if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
+        season = min(season, _shortest_series(history, origins[0]))
     champion, skipped = _load_champion(ctx, name, plugins)
     walk = _run_origins(
         ctx,
@@ -242,6 +264,7 @@ def handle_backtest(
         origins=origins,
         cls=cls,
         benchmark=benchmark,
+        season=season,
         champion=champion,
     )
 
