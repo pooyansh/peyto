@@ -11,19 +11,11 @@ import pyarrow.compute as pc
 
 from peyto.contracts import TS_UTC, ForecastInputs
 from peyto.features import FeatureSource
+from peyto.features.errors import StaleHistory
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods, target_periods, to_utc
 
 __all__ = ["StaleHistory", "backtest_origins", "build_inputs", "history_start", "training_window"]
-
-
-class StaleHistory(Exception):
-    """History does not end at the origin for some series (late load)."""
-
-    def __init__(self, origin: datetime, stale: Sequence[str]) -> None:
-        self.origin = origin
-        self.stale = tuple(stale)
-        super().__init__(f"history stale at origin {origin.isoformat()} for series: {self.stale}")
 
 
 def history_start(grid: TimeGrid, origin: datetime, window: int) -> datetime:
