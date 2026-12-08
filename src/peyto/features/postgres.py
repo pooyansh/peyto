@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 import psycopg
 import pyarrow as pa
@@ -30,11 +30,44 @@ _INSERT_SQL = (
 )
 
 
-class PostgresFeatureSource:
-    """Point-in-time reads from features.observations."""
+_T = TypeVar("_T")
 
-    def __init__(self, conn: psycopg.Connection[Any]) -> None:
+
+class PostgresFeatureSource:
+    """Point-in-time reads from features.observations.
+
+    Built from either a fixed connection (used as is) or a ``connect`` factory. With a factory
+    the connection is opened lazily, reopened when it is closed, and a read that fails with
+    ``OperationalError`` is retried once on a fresh connection.
+    """
+
+    def __init__(
+        self,
+        conn: psycopg.Connection[Any] | None = None,
+        *,
+        connect: Callable[[], psycopg.Connection[Any]] | None = None,
+    ) -> None:
+        if (conn is None) == (connect is None):
+            raise ValueError("pass exactly one of conn and connect")
         self._conn = conn
+        self._connect = connect
+
+    def _connection(self) -> psycopg.Connection[Any]:
+        if self._conn is None or (self._connect is not None and self._conn.closed):
+            assert self._connect is not None
+            self._conn = self._connect()
+        return self._conn
+
+    def _read(self, run: Callable[[psycopg.Connection[Any]], _T]) -> _T:
+        try:
+            return run(self._connection())
+        except psycopg.OperationalError:
+            if self._connect is None:
+                raise
+            if self._conn is not None:
+                self._conn.close()
+            self._conn = None
+            return run(self._connection())
 
     def history(
         self,
@@ -51,17 +84,26 @@ class PostgresFeatureSource:
         if series is not None:
             clause = " AND series_id = ANY(%s)"
             params.append(list(series))
-        with self._conn.cursor() as cur:
-            cur.execute(_HISTORY_SQL.format(series_clause=clause), params)
-            rows = cur.fetchall()
+        sql = _HISTORY_SQL.format(series_clause=clause)
+
+        def fetch(conn: psycopg.Connection[Any]) -> list[tuple[Any, ...]]:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchall()
+
+        rows = self._read(fetch)
         series_id, ds, y = zip(*rows, strict=True) if rows else ((), (), ())
         return observation_table(series_id, ds, y)
 
     def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
         """See FeatureSource.series."""
-        with self._conn.cursor() as cur:
-            cur.execute(_SERIES_SQL, (dataset, as_of))
-            return tuple(r[0] for r in cur.fetchall())
+
+        def fetch(conn: psycopg.Connection[Any]) -> tuple[str, ...]:
+            with conn.cursor() as cur:
+                cur.execute(_SERIES_SQL, (dataset, as_of))
+                return tuple(r[0] for r in cur.fetchall())
+
+        return self._read(fetch)
 
 
 def load_observations(

@@ -48,10 +48,14 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix="peyto-worker-"))
     workdir.mkdir(parents=True, exist_ok=True)
     worker_id = os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}"
-    features_conn: psycopg.Connection[Any] = psycopg.connect(features_dsn, autocommit=True)
+
+    def connect_features() -> psycopg.Connection[Any]:
+        return psycopg.connect(features_dsn, autocommit=True)
+
+    connect_features().close()  # fail fast on a bad features DSN (exit 2)
     return WorkerContext(
         connect=lambda: psycopg.connect(app_dsn, autocommit=True),
-        features=PostgresFeatureSource(features_conn),
+        features=PostgresFeatureSource(connect=connect_features),
         registry=registry,
         image_tag=image_tag,
         workdir=workdir,
