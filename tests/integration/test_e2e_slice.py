@@ -22,9 +22,12 @@ from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.api._gate_evidence import assemble_evidence
-from peyto.features.feast import FeastFeatureSource
 from peyto.features.port import FeatureSource
-from peyto.features.postgres import PostgresFeatureSource, load_observations
+from peyto.features.postgres import (
+    PostgresFeatureSource,
+    load_feast_observations,
+    load_observations,
+)
 from peyto.jobqueue.chains import create_chain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
@@ -170,22 +173,7 @@ class Slice:
         if self.source == "postgres":
             load_observations(conn, DATASETS["postgres"], table, loaded_at=LOADED)
             return
-        # Feast offline table: event_timestamp is the knowledge time, target_ts the ISO key.
-        rows = [
-            (sid, ds.astimezone(UTC).isoformat(), y, LOADED)
-            for sid, ds, y in zip(
-                table.column("series_id").to_pylist(),
-                table.column("ds").to_pylist(),
-                table.column("y").to_pylist(),
-                strict=True,
-            )
-        ]
-        with conn.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
-                " VALUES (%s, %s, %s, %s)",
-                rows,
-            )
+        load_feast_observations(conn, table, LOADED)
 
 
 def _build_grid(case: Case, days: list[date]) -> TimeGrid:
@@ -208,28 +196,6 @@ def feast_worker_store(feast_store: FeatureStore, feast_dsn: Any) -> FeatureStor
     return FeatureStore(config=repo_config(replace(feast_dsn, user="feast_worker")))
 
 
-def _feature_source(
-    source: str,
-    container: PostgresContainer,
-    feast_worker_store: FeatureStore | None,
-    conns: dict[str, psycopg.Connection[Any]],
-) -> FeatureSource:
-    if source == "postgres":
-        return PostgresFeatureSource(conns["reader"])
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            user="feast_worker",
-            dbname=conns["super"].info.dbname,
-            autocommit=True,
-        )
-
-    assert feast_worker_store is not None
-    return FeastFeatureSource(feast_worker_store, connect)
-
-
 @pytest.fixture(
     params=[(c, src) for src in SOURCES for c in CASES], ids=lambda p: f"{p[0].id}-{p[1]}"
 )
@@ -242,8 +208,12 @@ def sl(
 ) -> Slice:
     case, source = request.param
     features_conns["super"].execute("TRUNCATE features.observations, features.target_values")
-    store = request.getfixturevalue("feast_worker_store") if source == "feast" else None
-    features = _feature_source(source, postgres_container, store, features_conns)
+    features: FeatureSource
+    if source == "feast":
+        build = request.getfixturevalue("feast_source_for")
+        features = build("feast_worker", request.getfixturevalue("feast_worker_store"))
+    else:
+        features = PostgresFeatureSource(features_conns["reader"])
     name = f"e2e_{uuid4().hex[:10]}"
     calendar = f"cal_{uuid4().hex[:8]}" if case.calendar else None
     days = weekdays(FIRST_DAY, LAST_DAY, MARKET_HOLIDAYS)

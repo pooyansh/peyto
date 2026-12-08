@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 import pytest
-from feast import FeatureStore
-from testcontainers.community.postgres import PostgresContainer
 
 from peyto.experiment import backtest_local, build_inputs, entity_frame
 from peyto.features.feast import FeastFeatureSource
+from peyto.features.port import observation_table
+from peyto.features.postgres import load_feast_observations
 from peyto.specs.model import ForecastSpec
 
 DATASET = "target_values"
@@ -57,30 +58,17 @@ def _spec() -> ForecastSpec:
 
 @pytest.fixture
 def source(
-    feast_store: FeatureStore,
-    postgres_container: PostgresContainer,
-    features_db: str,
+    feast_source_for: Callable[..., FeastFeatureSource],
     features_conns: dict[str, psycopg.Connection[Any]],
 ) -> FeastFeatureSource:
     features_conns["super"].execute("TRUNCATE features.target_values")
-    for sid in SERIES:
-        for i in range(N_DAYS):
-            features_conns["loader"].execute(
-                "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
-                " VALUES (%s, %s, %s, %s)",
-                (sid, (T0 + i * DAY).isoformat(), float(i), KNOWN),
-            )
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="feature_reader",
-            dbname=features_db,
-            autocommit=True,
-        )
-
-    return FeastFeatureSource(feast_store, connect)
+    rows = observation_table(
+        [sid for sid in SERIES for _ in range(N_DAYS)],
+        [T0 + i * DAY for _ in SERIES for i in range(N_DAYS)],
+        [float(i) for _ in SERIES for i in range(N_DAYS)],
+    )
+    load_feast_observations(features_conns["loader"], rows, KNOWN)
+    return feast_source_for("feature_reader")
 
 
 def test_notebook_reads_and_backtests_through_feast(source: FeastFeatureSource) -> None:

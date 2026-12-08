@@ -24,23 +24,10 @@ PERIOD = "2026-01-01T00:00:00+00:00"
 
 @pytest.fixture
 def feast_source(
-    feast_store: FeatureStore,
-    postgres_container: PostgresContainer,
-    features_db: str,
-    features_conns: Db,
+    feast_source_for: Callable[..., FeastFeatureSource], features_conns: Db
 ) -> FeastFeatureSource:
     features_conns["super"].execute("TRUNCATE features.target_values, online.peyto_target_values")
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="feature_reader",
-            dbname=features_db,
-            autocommit=True,
-        )
-
-    return FeastFeatureSource(feast_store, connect)
+    return feast_source_for("feature_reader")
 
 
 def _put(conn: psycopg.Connection[Any], y: float) -> None:

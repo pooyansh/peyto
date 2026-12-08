@@ -10,8 +10,13 @@ import psycopg
 import pytest
 from feast import FeatureStore
 
+from peyto.features.keys import target_key
+from peyto.features.port import observation_table
+from peyto.features.postgres import load_feast_observations
+
 ENTITY = "e1"
-PERIOD = "2026-01-01T00:00:00+00:00"
+FIRST_PERIOD = datetime(2026, 1, 1, tzinfo=UTC)
+PERIOD = target_key(FIRST_PERIOD)
 T1 = datetime(2026, 2, 1, tzinfo=UTC)
 T2 = datetime(2026, 3, 1, tzinfo=UTC)
 EPS = timedelta(seconds=1)
@@ -29,11 +34,7 @@ def _clean_data(features_conns: dict[str, psycopg.Connection[Any]]) -> None:
 
 
 def _insert(conn: psycopg.Connection[Any], y: float, known: datetime) -> None:
-    conn.execute(
-        "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
-        " VALUES (%s, %s, %s, %s)",
-        (ENTITY, PERIOD, y, known),
-    )
+    load_feast_observations(conn, observation_table([ENTITY], [FIRST_PERIOD], [y]), known)
 
 
 def _read(store: FeatureStore, as_of: datetime) -> float:

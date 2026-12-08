@@ -12,7 +12,11 @@ import pytest
 
 from peyto.features import FeatureSource, InMemoryFeatureSource
 from peyto.features.port import OBSERVATION_SCHEMA, observation_table
-from peyto.features.postgres import PostgresFeatureSource, load_observations
+from peyto.features.postgres import (
+    PostgresFeatureSource,
+    load_feast_observations,
+    load_observations,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -54,39 +58,10 @@ def source(
 def _feast_source(
     request: pytest.FixtureRequest, loader: psycopg.Connection[Any]
 ) -> tuple[FeatureSource, Loader]:
-    from peyto.features.feast import FeastFeatureSource
-
-    store = request.getfixturevalue("feast_store")
-    container = request.getfixturevalue("postgres_container")
-    database = request.getfixturevalue("features_db")
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            user="feature_reader",
-            dbname=database,
-            autocommit=True,
-        )
-
     def load(dataset: str, table: pa.Table, loaded_at: datetime) -> None:
-        rows = [
-            (sid, ds.isoformat(), y, loaded_at)
-            for sid, ds, y in zip(
-                table.column("series_id").to_pylist(),
-                table.column("ds").to_pylist(),
-                table.column("y").to_pylist(),
-                strict=True,
-            )
-        ]
-        with loader.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
-                " VALUES (%s, %s, %s, %s)",
-                rows,
-            )
+        load_feast_observations(loader, table, loaded_at)
 
-    return FeastFeatureSource(store, connect), load
+    return request.getfixturevalue("feast_source_for")("feature_reader"), load
 
 
 @pytest.fixture

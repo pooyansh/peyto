@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 import pytest
-from feast import FeatureStore
-from testcontainers.community.postgres import PostgresContainer
 
 from peyto.features.feast import FeastFeatureSource
+from peyto.features.port import observation_table
+from peyto.features.postgres import load_feast_observations
 
 DATASET = "target_values"
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -24,30 +25,13 @@ LEAKED_SQL = (
 
 @pytest.fixture
 def source(
-    feast_store: FeatureStore,
-    postgres_container: PostgresContainer,
-    features_db: str,
+    feast_source_for: Callable[..., FeastFeatureSource],
     features_conns: dict[str, psycopg.Connection[Any]],
 ) -> FeastFeatureSource:
-    conns = features_conns
-    conns["super"].execute("TRUNCATE features.target_values")
-    for i in range(3):
-        conns["loader"].execute(
-            "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
-            " VALUES ('a', %s, %s, %s)",
-            ((T0 + i * DAY).isoformat(), float(i), KNOWN),
-        )
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="feature_reader",
-            dbname=features_db,
-            autocommit=True,
-        )
-
-    return FeastFeatureSource(feast_store, connect)
+    features_conns["super"].execute("TRUNCATE features.target_values")
+    rows = observation_table(["a"] * 3, [T0 + i * DAY for i in range(3)], [0.0, 1.0, 2.0])
+    load_feast_observations(features_conns["loader"], rows, KNOWN)
+    return feast_source_for("feature_reader")
 
 
 def _leaked(conn: psycopg.Connection[Any]) -> int:

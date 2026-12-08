@@ -184,3 +184,25 @@ def feast_store(feast_dsn: Any) -> Any:
     store = FeatureStore(config=repo_config(feast_dsn))
     apply_repo(store)
     return store
+
+
+@pytest.fixture
+def feast_source_for(feast_store: Any, feast_dsn: Any, features_db: str) -> Callable[..., Any]:
+    """Factory: ``feast_source_for(role, store=None)`` is a FeastFeatureSource reading as ``role``.
+
+    The offline-store connection logs in as ``role`` (trust auth); ``store`` defaults to the
+    session's applied ``feast_store``.
+    """
+    from dataclasses import replace
+
+    from peyto.features.feast import FeastFeatureSource
+
+    def build(role: str, store: Any = None) -> Any:
+        kwargs = replace(feast_dsn, user=role).connect_kwargs()
+
+        def connect() -> psycopg.Connection[Any]:
+            return psycopg.connect(**kwargs, autocommit=True)
+
+        return FeastFeatureSource(store if store is not None else feast_store, connect)
+
+    return build
