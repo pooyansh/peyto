@@ -7,6 +7,7 @@ from feast.types import Array, Float64, String
 
 from peyto.feast_repo.entities import entity_id, target_ts
 from peyto.feast_repo.sources import target_recent_source, target_values_source
+from peyto.features.keys import RECENT_VIEW
 
 # Feast 0.68: a zero TTL means the values never expire, for historical retrieval (no lower bound
 # on event_timestamp) and for materialization. The SQL helpers apply no age bound either.
@@ -27,7 +28,7 @@ target_values = FeatureView(
 RECENT_TTL = timedelta(days=7)
 
 target_recent = FeatureView(
-    name="target_recent",
+    name=RECENT_VIEW,
     entities=[entity_id],
     schema=[
         Field(name="y_window", dtype=Array(Float64)),

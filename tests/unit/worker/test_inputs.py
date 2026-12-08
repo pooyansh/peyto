@@ -9,11 +9,11 @@ from typing import Any
 import pytest
 
 from peyto.features import InMemoryFeatureSource
+from peyto.features.errors import StaleHistory
 from peyto.specs.model import ForecastSpec
 from peyto.testing.synthetic import default_grid, history_table, make_inputs
 from peyto.timegrid import FixedGrid, TimeGrid, next_periods, previous_periods
 from peyto.worker.inputs import (
-    StaleHistory,
     backtest_origins,
     build_inputs,
     history_start,

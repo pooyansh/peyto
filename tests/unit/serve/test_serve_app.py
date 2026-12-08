@@ -43,8 +43,9 @@ def test_forecast_answers_at_the_last_complete_origin_with_the_champion(env: Env
     assert sorted({r["h"] for r in rows}) == [1, 2, 3, 4]
     assert set(rows[0]["quantiles"]) == {"q10", "q50", "q90"}
     assert rows[0]["ds"] == "2026-12-08T12:00:00Z"
-    assert len(env.logged) == 1 and env.logged[0][0].model_version == 1
-    assert env.logged[0][1] == ("a", "b")
+    assert len(env.logged) == 1 and env.logged[0].model_version == 1
+    assert env.logged[0].series == ("a", "b")
+    assert env.logged[0].response == data  # one serialization: the log holds what was sent
 
 
 def test_duplicate_series_ids_are_forecast_once(env: Env) -> None:
@@ -185,7 +186,7 @@ def test_a_window_one_period_past_the_origin_is_answered_at_the_origin(env: Env)
     data = got.json()
     assert data["stale"] is False and data["origin"] == "2026-12-08T11:50:00Z"
     assert data["rows"][0]["ds"] == "2026-12-08T12:00:00Z"
-    assert env.logged[0][0].origin == ORIGIN
+    assert env.logged[0].origin == ORIGIN
 
 
 def test_allow_stale_answers_at_the_windows_origin_when_it_is_behind(env: Env) -> None:

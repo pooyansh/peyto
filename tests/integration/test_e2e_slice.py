@@ -22,9 +22,11 @@ from api_job_support import APP_DB, AT, scalar, spec_content, worker_ctx
 from fastapi.testclient import TestClient
 from feast import FeatureStore
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.api._gate_evidence import assemble_evidence
+from peyto.api.deps import connect_kwargs
 from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
 from peyto.features.postgres import (
@@ -42,8 +44,7 @@ from peyto.registry import (
     RegistrationManifest,
 )
 from peyto.serve.app import create_app
-from peyto.serve.catalog import SpecCatalog, postgres_loader
-from peyto.serve.models import ModelCache
+from peyto.serve.models import ModelCache, postgres_spec_loader
 from peyto.serve.requests_log import postgres_request_log
 from peyto.serve.settings import ServeSettings
 from peyto.specs.calendars import PostgresCalendarSource
@@ -438,7 +439,11 @@ def _serving(sl: Slice, feast_dsn: Any, origin: datetime) -> Serving:
     assert period is not None
     now = [period.end + _delay(sl.case)]
     registry = FilesystemRegistry(sl.tmp_path / "reg")
-    cache = ModelCache(ReadOnlyRegistry(registry), (sl.name,))
+    pool: ConnectionPool[Any] = ConnectionPool(
+        dsn, min_size=1, max_size=2, kwargs=connect_kwargs(), open=True
+    )
+    pool.wait()
+    cache = ModelCache(ReadOnlyRegistry(registry), (sl.name,), postgres_spec_loader(pool))
     cache.refresh()
     store = FeatureStore(config=repo_config(replace(feast_dsn, user="feast_serve")))
     settings = ServeSettings(dsn=dsn, specs=(sl.name,))
@@ -446,10 +451,10 @@ def _serving(sl: Slice, feast_dsn: Any, origin: datetime) -> Serving:
         settings,
         cache=cache,
         online=FeastOnlineSource(store),
-        catalog=SpecCatalog((sl.name,), postgres_loader(dsn), ttl=60.0),
         clock=lambda: now[0],
-        request_log=postgres_request_log(dsn),
+        request_log=postgres_request_log(pool),
     )
+    app.state.pool = pool  # the test owns the pool (TestClient does not run the lifespan)
     return Serving(
         TestClient(app),
         cache,
@@ -539,7 +544,6 @@ def test_online_forecast_equals_the_published_batch_forecast(sl: Slice, served: 
     body = got.json()
     assert body["model_version"] == 1 and body["stale"] is False
     assert datetime.fromisoformat(body["origin"]) == sl.origin
-    assert datetime.fromisoformat(body["window_end"]) == sl.origin
     _assert_equals_published(sl, served.registry, body)
     logged = (
         sl.db["super"]

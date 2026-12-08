@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 from contract import make_manifest, save_model
+from serve_fakes import make_grid, make_spec
 
 from peyto.promotion.service import ALIAS_PREVIOUS
 from peyto.registry import ALIAS_CHAMPION, FilesystemRegistry
-from peyto.serve.models import LoadedModel, ModelCache, VersionNotServed
+from peyto.serve.models import LoadedModel, ModelCache, ServedSpec, VersionNotServed
 
 SPEC = "spec_a"
 
@@ -42,7 +43,13 @@ class Env:
             self.loads.append((spec, version))
             return inner(spec, version)
 
-        return ModelCache(self.registry, specs or (SPEC,), loader=loader, preload=preload)
+        return ModelCache(
+            self.registry,
+            specs or (SPEC,),
+            lambda _: ServedSpec(1, make_spec(), make_grid()),
+            loader=loader,
+            preload=preload,
+        )
 
 
 @pytest.fixture
@@ -258,3 +265,41 @@ def test_a_champion_that_cannot_load_keeps_the_old_state_even_with_good_extras(e
     (env.tmp_path / "reg" / SPEC / "versions" / str(v2) / "artifact.json").write_text("{broken")
     cache.refresh()
     assert cache.get(SPEC).version == v1
+
+
+def test_spec_version_is_published_together_with_its_models(env: Env) -> None:
+    env.register(champion=True)
+    version = [1]
+    fail = [False]
+
+    def spec_loader(name: str) -> ServedSpec:
+        if fail[0]:
+            raise OSError("db down")
+        return ServedSpec(version[0], make_spec(), make_grid())
+
+    cache = ModelCache(env.registry, (SPEC,), spec_loader)
+    cache.refresh()
+    assert cache.get_served(SPEC)[0].version == 1
+
+    version[0] = 2
+    v2 = env.register()
+    env.promote(v2)
+    cache.refresh()
+    served, model = cache.get_served(SPEC)
+    assert (served.version, model.version) == (2, v2)
+
+    fail[0] = True  # a failing spec read keeps the whole previous pair
+    env.promote(1)
+    cache.refresh()
+    served, model = cache.get_served(SPEC)
+    assert (served.version, model.version) == (2, v2)
+
+
+def test_get_served_rejects_a_spec_that_is_not_served(env: Env) -> None:
+    from peyto.serve.models import UnknownSpec
+
+    env.register(champion=True)
+    cache = env.cache()
+    cache.refresh()
+    with pytest.raises(UnknownSpec):
+        cache.get_served("other")

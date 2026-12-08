@@ -1,9 +1,10 @@
-"""In-memory model cache for online serving.
+"""In-memory spec and model cache for online serving.
 
-Per spec the cache serves at most three versions: the champion, the previous champion and one
-optional preload. New versions are loaded in :meth:`ModelCache.refresh` (never on the request
-path) and published by replacing one immutable mapping, so readers see either the old or the
-new state, never a mix.
+Per spec the cache serves the latest stored spec version with its grid and at most three model
+versions: the champion, the previous champion and one optional preload. Specs and models are
+loaded in :meth:`ModelCache.refresh` (never on the request path) and published together by
+replacing one immutable mapping, so a reader sees one spec version paired with its models,
+never a mix.
 """
 
 from __future__ import annotations
@@ -15,16 +16,25 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from psycopg_pool import ConnectionPool
+
 from peyto.contracts import Forecaster
 from peyto.promotion.service import ALIAS_PREVIOUS
 from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
+from peyto.specs.loading import load_spec_with_grid
+from peyto.specs.model import ForecastSpec
+from peyto.timegrid import TimeGrid
 
 __all__ = [
     "MAX_VERSIONS_PER_SPEC",
     "LoadedModel",
     "ModelCache",
     "ModelLoader",
+    "ServedSpec",
+    "SpecLoader",
+    "UnknownSpec",
     "VersionNotServed",
+    "postgres_spec_loader",
     "registry_loader",
 ]
 
@@ -48,6 +58,40 @@ class LoadedModel:
     model: Forecaster
     plugin: str
     params: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ServedSpec:
+    """A stored spec version with its grid.
+
+    Attributes:
+        version: Spec version number.
+        spec: The validated spec.
+        grid: The spec's time grid (named calendars read from Postgres).
+    """
+
+    version: int
+    spec: ForecastSpec
+    grid: TimeGrid
+
+
+SpecLoader = Callable[[str], ServedSpec]
+"""Loads the latest stored version of a spec; called only from :meth:`ModelCache.refresh`."""
+
+
+def postgres_spec_loader(pool: ConnectionPool[Any]) -> SpecLoader:
+    """Loader that reads the latest stored version of a spec through the pool (serve_role)."""
+
+    def load(name: str) -> ServedSpec:
+        with pool.connection() as conn:
+            stored, spec, grid = load_spec_with_grid(conn, name)
+        return ServedSpec(stored.version, spec, grid)
+
+    return load
+
+
+class UnknownSpec(LookupError):
+    """The spec is not one of the served specs (the API answers 404)."""
 
 
 ModelLoader = Callable[[str, int], LoadedModel]
@@ -82,6 +126,7 @@ def registry_loader(registry: ModelRegistry) -> ModelLoader:
 
 @dataclass(frozen=True)
 class _SpecState:
+    served: ServedSpec
     champion: int | None
     models: Mapping[int, LoadedModel]
 
@@ -101,12 +146,14 @@ class ModelCache:
         self,
         registry: ModelRegistry,
         specs: tuple[str, ...],
+        spec_loader: SpecLoader,
         *,
         loader: ModelLoader | None = None,
         preload: Mapping[str, int] | None = None,
     ) -> None:
         self._registry = registry
         self._specs = specs
+        self._spec_loader = spec_loader
         self._loader = loader if loader is not None else registry_loader(registry)
         self._preload = dict(preload or {})
         self._snapshot: _Snapshot = MappingProxyType({})
@@ -123,6 +170,24 @@ class ModelCache:
         state = self._snapshot.get(spec)
         if state is None:
             raise VersionNotServed(spec, version, ())
+        return self._model(spec, state, version)
+
+    def get_served(self, spec: str, version: int | None = None) -> tuple[ServedSpec, LoadedModel]:
+        """The served spec and one of its models, from the same snapshot.
+
+        Raises:
+            UnknownSpec: If ``spec`` is not served by this process.
+            VersionNotServed: If the version (or a champion) is not loaded.
+        """
+        if spec not in self._specs:
+            raise UnknownSpec(f"spec {spec!r} is not served; served: {list(self._specs)}")
+        state = self._snapshot.get(spec)
+        if state is None:
+            raise VersionNotServed(spec, version, ())
+        return state.served, self._model(spec, state, version)
+
+    @staticmethod
+    def _model(spec: str, state: _SpecState, version: int | None) -> LoadedModel:
         wanted = state.champion if version is None else version
         model = state.models.get(wanted) if wanted is not None else None
         if model is None:
@@ -145,9 +210,9 @@ class ModelCache:
         )
 
     def refresh(self) -> None:
-        """Resolve aliases, load new versions and atomically publish the result.
+        """Reload specs, resolve aliases, load new versions and atomically publish the result.
 
-        A spec whose refresh fails keeps its previously served state.
+        A spec whose refresh fails (its spec, or its champion) keeps its previously served state.
         """
         with self._refresh_lock:
             old = self._snapshot
@@ -161,6 +226,7 @@ class ModelCache:
     def _refresh_spec(self, spec: str, old: _SpecState | None) -> _SpecState | None:
         loaded = old.models if old is not None else {}
         try:
+            served = self._spec_loader(spec)
             champion = self._registry.resolve(spec, ALIAS_CHAMPION)
             if champion is None:
                 raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
@@ -175,7 +241,7 @@ class ModelCache:
                 models[version] = self._load(spec, version, loaded)
             except Exception:
                 logger.exception("cannot load version %s of spec %r; skipping it", version, spec)
-        return _SpecState(champion=champion, models=MappingProxyType(models))
+        return _SpecState(served, champion, MappingProxyType(models))
 
     def _load(self, spec: str, version: int, loaded: Mapping[int, LoadedModel]) -> LoadedModel:
         held = loaded.get(version)

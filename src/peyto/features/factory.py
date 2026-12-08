@@ -13,7 +13,12 @@ from peyto.features.port import FeatureSource
 from peyto.features.postgres import PostgresFeatureSource
 from peyto.timegrid import parse_duration
 
-__all__ = ["FEATURE_SOURCE_ENV", "MATERIALIZE_OVERLAP_ENV", "build_feature_source"]
+__all__ = [
+    "FEATURE_SOURCE_ENV",
+    "MATERIALIZE_OVERLAP_ENV",
+    "build_feast_store",
+    "build_feature_source",
+]
 
 FEATURE_SOURCE_ENV = "PEYTO_FEATURE_SOURCE"
 MATERIALIZE_OVERLAP_ENV = "PEYTO_MATERIALIZE_OVERLAP"
@@ -59,13 +64,33 @@ def _postgres(env: Mapping[str, str]) -> FeatureSource:
     return PostgresFeatureSource(connect=connect)
 
 
-def _feast(env: Mapping[str, str]) -> FeatureSource:
+def build_feast_store(env: Mapping[str, str] | None = None) -> Any:
+    """The ``feast.FeatureStore`` configured from ``FEAST_PG_*`` (login: the caller's role).
+
+    Raises:
+        ValueError: If a Feast setting is missing, the feast extra is not installed, or the
+            registry cannot be opened.
+    """
     # Imported here: feast is an optional extra and heavy to import.
     try:
         from feast import FeatureStore
         from sqlalchemy.exc import SQLAlchemyError
 
         from peyto.feast_repo.config import DsnParts, repo_config
+    except ImportError as exc:
+        raise ValueError(f"this needs the feast extra (uv sync --extra feast): {exc}") from exc
+    parts = DsnParts.from_env(env)
+    try:
+        return FeatureStore(config=repo_config(parts))
+    except SQLAlchemyError as exc:
+        raise ValueError(f"cannot open the Feast registry: {exc}") from exc
+
+
+def _feast(env: Mapping[str, str]) -> FeatureSource:
+    try:
+        import feast  # noqa: F401  (fail on a missing extra before touching the database)
+
+        from peyto.feast_repo.config import DsnParts
         from peyto.features.feast import DEFAULT_OVERLAP, FeastFeatureSource
     except ImportError as exc:
         raise ValueError(
@@ -79,11 +104,7 @@ def _feast(env: Mapping[str, str]) -> FeatureSource:
         return psycopg.connect(**parts.connect_kwargs(), autocommit=True)
 
     connect().close()
-    try:
-        store = FeatureStore(config=repo_config(parts))
-    except SQLAlchemyError as exc:
-        raise ValueError(f"cannot open the Feast registry: {exc}") from exc
-    return FeastFeatureSource(store, connect, overlap=overlap)
+    return FeastFeatureSource(build_feast_store(env), connect, overlap=overlap)
 
 
 def _overlap(env: Mapping[str, str], default: timedelta) -> timedelta:

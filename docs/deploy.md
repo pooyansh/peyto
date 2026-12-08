@@ -79,6 +79,12 @@ serve is under the compose profile `serve`: a plain `docker compose up` does not
 exits with status 2 without `PEYTO_SERVE_SPECS`). Start the stack with it using
 `PEYTO_SERVE_SPECS=entity_daily docker compose --profile serve up`.
 
+serve keeps a small connection pool to the platform database. API keys are looked up through
+it and cached per key for 30 seconds, so a revoked key can still be used for up to 30 seconds.
+The request log is written after the response is sent. Specs and their grids are reloaded with
+the models every `PEYTO_SERVE_REFRESH_SECONDS`, so a response always pairs one spec version with
+its model. `overrides` in the request body are not supported yet and answer 422.
+
 
 ## Registry settings
 

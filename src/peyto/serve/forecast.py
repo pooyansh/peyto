@@ -12,7 +12,7 @@ from datetime import datetime
 
 import pyarrow as pa
 
-from peyto.contracts import ForecastInputs, value_columns
+from peyto.contracts import value_columns
 from peyto.features.errors import StaleHistory
 from peyto.features.online import (
     OnlineFeatureSource,
@@ -20,9 +20,9 @@ from peyto.features.online import (
     history_from_windows,
     newest_at,
 )
-from peyto.serve.catalog import ServedSpec
-from peyto.serve.models import LoadedModel
-from peyto.timegrid import last_complete, target_periods, to_utc
+from peyto.serve.models import LoadedModel, ServedSpec
+from peyto.timegrid import last_complete, to_utc
+from peyto.worker.inputs import forecast_inputs
 from peyto.worker.output import sanity_check
 
 __all__ = [
@@ -178,17 +178,8 @@ def online_forecast(
         history = history_from_windows(windows, spec, served.grid, used)
     except StaleHistory as exc:
         raise OnlineStale(used, exc.stale, str(exc)) from exc
-    targets = tuple(
-        p.start for p in target_periods(grid, used, spec.horizon.steps, spec.horizon.gap)
-    )
-    gap, steps = spec.horizon.gap, spec.horizon.steps
-    inputs = ForecastInputs(
-        history=history,
-        origin=used,
-        targets=targets,
-        steps_ahead=tuple(range(gap + 1, gap + steps + 1)),
-        tz=spec.time.timezone,
-    )
+    inputs = forecast_inputs(spec, grid, history, used)
+    steps = spec.horizon.steps
     output = model.model.predict(inputs, quantiles=spec.model.quantiles)
     problems = sanity_check(output, n_series=len(set(series)), horizon=steps)
     if problems:

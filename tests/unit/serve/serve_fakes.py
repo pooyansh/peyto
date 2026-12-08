@@ -10,14 +10,14 @@ from typing import Any
 import pyarrow.compute as pc
 from fastapi import FastAPI
 
-from peyto.api.deps import Principal, get_principal
+from peyto.api.deps import Principal
 from peyto.contracts import ForecastInputs, ForecastOutput, value_columns
 from peyto.features.keys import target_key
 from peyto.features.online import FeastOnlineSource
 from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.serve.app import create_app
-from peyto.serve.catalog import ServedSpec, SpecCatalog
-from peyto.serve.models import LoadedModel, ModelCache
+from peyto.serve.auth import get_principal
+from peyto.serve.models import LoadedModel, ModelCache, ServedSpec
 from peyto.serve.settings import ServeSettings
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import FixedGrid, TimeGrid
@@ -147,24 +147,23 @@ class Env:
     def __init__(self, *, max_series: int = 3) -> None:
         self.store = FakeStore()
         self.registry = FakeRegistry()
+        served = ServedSpec(3, make_spec(), make_grid())
         self.cache = ModelCache(
             self.registry,  # type: ignore[arg-type]
             (NAME,),
+            lambda _: served,
             loader=lambda spec, version: loaded(version),
         )
         self.cache.refresh()
         self.logged: list[Any] = []
         self.now = NOW
         self.principal = Principal("tester", frozenset({"viewer"}))
-        served = ServedSpec(3, make_spec(), make_grid())
-        catalog = SpecCatalog((NAME,), lambda _: served, ttl=60.0)
         settings = ServeSettings(dsn="postgresql://x", specs=(NAME,), max_series=max_series)
         self.app: FastAPI = create_app(
             settings,
             cache=self.cache,
             online=FeastOnlineSource(self.store),
-            catalog=catalog,
             clock=lambda: self.now,
-            request_log=lambda result, series: self.logged.append((result, series)),
+            request_log=self.logged.append,
         )
         self.app.dependency_overrides[get_principal] = lambda: self.principal

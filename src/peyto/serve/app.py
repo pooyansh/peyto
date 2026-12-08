@@ -13,15 +13,18 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 import psycopg
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, Field
 
-from peyto.api.deps import MODELER, VIEWER, Principal, require_role
+from peyto.api._specs_access import require_any
+from peyto.api.deps import MODELER, VIEWER, Principal, connect_kwargs, require_role
 from peyto.features.errors import OnlineDataError, OnlineStoreUnavailable
-from peyto.features.online import OnlineFeatureSource
+from peyto.features.factory import build_feast_store
+from peyto.features.online import FeastOnlineSource, OnlineFeatureSource
 from peyto.registry import ReadOnlyRegistry, build_registry, check_registry_settings
-from peyto.serve.catalog import ServedSpec, SpecCatalog, UnknownSpec, postgres_loader
+from peyto.serve.auth import PrincipalCache, get_principal
 from peyto.serve.forecast import (
     Clock,
     OnlineForecast,
@@ -30,16 +33,23 @@ from peyto.serve.forecast import (
     TooManySeries,
     online_forecast,
 )
-from peyto.serve.models import ModelCache, VersionNotServed
-from peyto.serve.requests_log import RequestLog, postgres_request_log
+from peyto.serve.models import (
+    LoadedModel,
+    ModelCache,
+    ServedSpec,
+    UnknownSpec,
+    VersionNotServed,
+    postgres_spec_loader,
+)
+from peyto.serve.requests_log import RequestLog, RequestRecord, postgres_request_log
 from peyto.serve.settings import ServeSettings
-from peyto.serve.wiring import build_online_source
 
 __all__ = ["create_app", "main"]
 
 _LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8001
+POOL_MAX_SIZE = 4
 PREFIX = "/v1/online"
 HTTP_TOO_LARGE = 413
 OVERRIDES_UNSUPPORTED = "overrides are not supported yet"
@@ -115,19 +125,16 @@ def _out(result: OnlineForecast) -> ForecastOut:
     )
 
 
-def _served(catalog: SpecCatalog, name: str) -> ServedSpec:
-    try:
-        return catalog.get(name)
-    except UnknownSpec as exc:
+def _check_served(settings: ServeSettings, name: str) -> None:
+    if name not in settings.specs:
+        exc = UnknownSpec(f"spec {name!r} is not served; served: {list(settings.specs)}")
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        _LOG.exception("cannot load spec %r", name)
-        raise HTTPException(status_code=503, detail=f"spec {name!r} unavailable") from exc
 
 
-def _model(cache: ModelCache, spec: str, version: int | None) -> Any:
+def _serving(cache: ModelCache, spec: str, version: int | None) -> tuple[ServedSpec, LoadedModel]:
+    """The spec and model of one cache snapshot; 503 without a champion, 409 for a stray version."""
     try:
-        return cache.get(spec, version)
+        return cache.get_served(spec, version)
     except VersionNotServed as exc:
         if version is None:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -151,11 +158,12 @@ def _online_errors() -> Iterator[None]:
         ) from exc
 
 
-def _log(request_log: RequestLog, result: OnlineForecast, series: tuple[str, ...]) -> None:
+def _log(request_log: RequestLog, record: RequestRecord) -> None:
+    """Write the request log after the response; a failure is logged, never raised."""
     try:
-        request_log(result, series)
-    except psycopg.Error:
-        _LOG.exception("could not log the online request (answer is still returned)")
+        request_log(record)
+    except Exception:
+        _LOG.exception("could not log the online request (answer was still returned)")
 
 
 router = APIRouter(prefix=PREFIX)
@@ -165,12 +173,13 @@ router = APIRouter(prefix=PREFIX)
 def post_forecast(
     body: ForecastBody,
     request: Request,
-    principal: Principal = Depends(require_role(VIEWER)),
+    background: BackgroundTasks,
+    principal: Principal = Depends(require_role(VIEWER, resolver=get_principal)),
     clock: Clock = Depends(get_clock),
 ) -> ForecastOut:
     """Forecast the series at the newest complete origin with the champion (or a loaded version)."""
-    if body.model_version is not None and not principal.has_any((MODELER,)):
-        raise HTTPException(status_code=403, detail=f"model_version requires the {MODELER} role")
+    if body.model_version is not None:
+        require_any(principal, (MODELER,))
     if body.overrides and any(body.overrides.values()):
         raise HTTPException(status_code=422, detail=OVERRIDES_UNSUPPORTED)
     settings: ServeSettings = _state(request, "settings")
@@ -178,8 +187,8 @@ def post_forecast(
     if len(series) > settings.max_series:
         exc = TooManySeries(len(series), settings.max_series)
         raise HTTPException(status_code=HTTP_TOO_LARGE, detail=str(exc))
-    served = _served(_state(request, "catalog"), body.spec)
-    model = _model(_state(request, "cache"), body.spec, body.model_version)
+    _check_served(settings, body.spec)
+    served, model = _serving(_state(request, "cache"), body.spec, body.model_version)
     online: OnlineFeatureSource = _state(request, "online")
     try:
         with _online_errors():
@@ -197,8 +206,16 @@ def post_forecast(
     except SanityFailed as exc:
         _LOG.error("online forecast refused: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    _log(_state(request, "request_log"), result, series)
-    return _out(result)
+    out = _out(result)
+    record = RequestRecord(
+        spec=result.spec,
+        origin=result.origin,
+        model_version=result.model_version,
+        series=series,
+        response=out.model_dump(mode="json"),
+    )
+    background.add_task(_log, _state(request, "request_log"), record)
+    return out
 
 
 @router.get("/features", response_model=FeaturesOut)
@@ -206,10 +223,10 @@ def get_features(
     request: Request,
     spec: str,
     series_id: Annotated[str, Query(min_length=1)],
-    _: Principal = Depends(require_role(VIEWER)),
+    _: Principal = Depends(require_role(VIEWER, resolver=get_principal)),
 ) -> FeaturesOut:
     """The raw online window of one series (as stored, NaN shown as null)."""
-    _served(_state(request, "catalog"), spec)
+    _check_served(_state(request, "settings"), spec)
     online: OnlineFeatureSource = _state(request, "online")
     with _online_errors():
         window = online.raw_windows([series_id]).get(series_id)
@@ -257,49 +274,59 @@ def create_app(
     *,
     cache: ModelCache | None = None,
     online: OnlineFeatureSource | None = None,
-    catalog: SpecCatalog | None = None,
     clock: Clock | None = None,
     request_log: RequestLog | None = None,
 ) -> FastAPI:
     """Create the serve application.
 
+    The app owns one small connection pool to ``settings.dsn`` (opened at startup) that serves
+    the API-key lookup, the request log and the spec loading of the cache refresh.
+
     Args:
         settings: Explicit settings; read from the environment when omitted.
-        cache: A prebuilt model cache (tests). When omitted the app builds one on the
+        cache: A prebuilt spec and model cache (tests). When omitted the app builds one on the
             read-only registry, starts its refresh thread and stops it on shutdown.
         online: The online store reader; built from ``FEAST_PG_*`` when omitted.
-        catalog: Served specs; read through ``settings.dsn`` when omitted.
         clock: Returns the current time; ``datetime.now(UTC)`` when omitted. Inject a fixed
             clock to reproduce a batch origin.
         request_log: Writes the request log; inserts into ``forecast.online_requests`` when
             omitted.
+
+    Raises:
+        ValueError: If the registry or Feast settings are invalid.
     """
     cfg = settings or ServeSettings.from_env()
     owned_cache = cache is None
+    if owned_cache:
+        check_registry_settings(cfg)
+    pool: ConnectionPool[Any] = ConnectionPool(
+        cfg.dsn, min_size=1, max_size=POOL_MAX_SIZE, kwargs=connect_kwargs(), open=False
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool.open()
         if owned_cache:
             registry = ReadOnlyRegistry(build_registry(cfg))
-            app.state.cache = ModelCache(registry, cfg.specs, preload=cfg.preload)
+            app.state.cache = ModelCache(
+                registry, cfg.specs, postgres_spec_loader(pool), preload=cfg.preload
+            )
             app.state.cache.start(cfg.refresh_seconds)
         try:
             yield
         finally:
             if owned_cache:
                 app.state.cache.stop()
+            pool.close()
 
     app = FastAPI(title="peyto serve", lifespan=lifespan)
     app.state.settings = cfg
     app.state.cache = cache
-    app.state.online = online if online is not None else build_online_source()
-    app.state.catalog = (
-        catalog
-        if catalog is not None
-        else SpecCatalog(cfg.specs, postgres_loader(cfg.dsn), ttl=cfg.refresh_seconds)
-    )
+    app.state.online = online if online is not None else FeastOnlineSource(build_feast_store())
+    app.state.pool = pool
+    app.state.principals = PrincipalCache()
     app.state.clock = clock or _utc_now
-    app.state.request_log = request_log or postgres_request_log(cfg.dsn)
+    app.state.request_log = request_log or postgres_request_log(pool)
 
     @app.exception_handler(psycopg.OperationalError)
     async def _db_down(_: Request, exc: psycopg.OperationalError) -> JSONResponse:
@@ -321,9 +348,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     import uvicorn
 
     try:
-        settings = ServeSettings.from_env()
-        check_registry_settings(settings)
-        app = create_app(settings, online=build_online_source())
+        app = create_app(ServeSettings.from_env())
     except ValueError as exc:
         print(f"peyto-serve: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

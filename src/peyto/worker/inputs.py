@@ -15,7 +15,13 @@ from peyto.features.errors import StaleHistory
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods, target_periods, to_utc
 
-__all__ = ["StaleHistory", "backtest_origins", "build_inputs", "history_start", "training_window"]
+__all__ = [
+    "backtest_origins",
+    "build_inputs",
+    "forecast_inputs",
+    "history_start",
+    "training_window",
+]
 
 
 def history_start(grid: TimeGrid, origin: datetime, window: int) -> datetime:
@@ -61,6 +67,20 @@ def _slice_history(
     if series is not None:
         keep = pc.and_(keep, pc.is_in(history["series_id"], pa.array(list(series), pa.string())))
     return history.filter(keep)
+
+
+def forecast_inputs(
+    spec: ForecastSpec, grid: TimeGrid, history: pa.Table, origin: datetime
+) -> ForecastInputs:
+    """Inputs for one origin from an already read history: targets ``gap+1..gap+steps`` after it."""
+    steps, gap = spec.horizon.steps, spec.horizon.gap
+    return ForecastInputs(
+        history=history,
+        origin=origin,
+        targets=tuple(p.start for p in target_periods(grid, origin, steps, gap)),
+        steps_ahead=tuple(range(gap + 1, gap + steps + 1)),
+        tz=spec.time.timezone,
+    )
 
 
 def build_inputs(
@@ -126,15 +146,7 @@ def build_inputs(
         stale = _stale_series(observed, expected, origin)
         if stale or observed.num_rows == 0:
             raise StaleHistory(origin, stale)
-    steps, gap = spec.horizon.steps, spec.horizon.gap
-    targets = target_periods(grid, origin, steps, gap)
-    return ForecastInputs(
-        history=observed,
-        origin=origin,
-        targets=tuple(p.start for p in targets),
-        steps_ahead=tuple(range(gap + 1, gap + steps + 1)),
-        tz=spec.time.timezone,
-    )
+    return forecast_inputs(spec, grid, observed, origin)
 
 
 def backtest_origins(
