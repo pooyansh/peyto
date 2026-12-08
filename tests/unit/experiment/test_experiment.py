@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from peyto.experiment import backtest_local, build_inputs, entity_frame, register
+from peyto.experiment.backtest import with_params
 from peyto.features import InMemoryFeatureSource
 from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 from peyto.registry import FilesystemRegistry
 from peyto.specs.model import ForecastSpec
+from peyto.specs.store import config_hash
 from peyto.testing.synthetic import default_grid, make_inputs
 from peyto.timegrid import TimeGrid, last_complete, previous_periods
 from peyto.worker.inputs import StaleHistory
@@ -194,3 +197,42 @@ def test_register_twice_creates_new_versions(tmp_path: Path, fitted: SeasonalNai
     registry = FilesystemRegistry(tmp_path / "reg")
     assert register(_spec(), fitted, registry=registry) == 1
     assert register(_spec(), fitted, registry=registry) == 2
+
+
+class _RecordingRegistry(FilesystemRegistry):
+    manifests: list[Any]
+
+    def register(self, name: str, path: str, artifact: Any, manifest: Any, tags: Any) -> int:
+        self.manifests = [*getattr(self, "manifests", []), manifest]
+        return super().register(name, path, artifact, manifest, tags)
+
+
+def test_register_records_explicit_params_and_their_config_hash(
+    tmp_path: Path, fitted: SeasonalNaive
+) -> None:
+    registry = _RecordingRegistry(tmp_path / "reg")
+    override = {"season_length": 3}
+    version = register(_spec(), fitted, registry=registry, params=override)
+    assert registry.manifests[0].params["season_length"] == 3
+    expected = config_hash(with_params(_spec(), override))
+    assert registry.get_version("nb", version).tags["config_hash"] == expected
+
+
+def test_register_defaults_to_the_params_the_model_was_built_with(
+    tmp_path: Path, grid: TimeGrid
+) -> None:
+    model = SeasonalNaive(SeasonalNaiveParams(season_length=3))
+    model.fit(make_inputs(grid, n_series=N_SERIES, n_periods=40))
+    registry = _RecordingRegistry(tmp_path / "reg")
+    version = register(_spec(), model, registry=registry)
+    assert registry.manifests[0].params["season_length"] == 3
+    expected = config_hash(with_params(_spec(), {"season_length": 3}))
+    assert registry.get_version("nb", version).tags["config_hash"] == expected
+
+
+def test_register_explicit_params_win_over_the_models(tmp_path: Path, grid: TimeGrid) -> None:
+    model = SeasonalNaive(SeasonalNaiveParams(season_length=3))
+    model.fit(make_inputs(grid, n_series=N_SERIES, n_periods=40))
+    registry = _RecordingRegistry(tmp_path / "reg")
+    register(_spec(), model, registry=registry, params={"season_length": 4})
+    assert registry.manifests[0].params["season_length"] == 4
