@@ -11,8 +11,8 @@ import pytest
 from feast import FeatureStore
 from testcontainers.community.postgres import PostgresContainer
 
-from feature_repo.config import DsnParts, repo_config
-from peyto.features.feast_repo import apply_repo
+from peyto.feast_repo import apply_repo
+from peyto.feast_repo.config import DsnParts, repo_config
 
 ENTITY = "e1"
 PERIOD = "2026-01-01T00:00:00+00:00"

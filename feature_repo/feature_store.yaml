@@ -1,4 +1,4 @@
-# For the `feast` CLI only; code builds the same config in feature_repo/config.py.
+# For the `feast` CLI only; code builds the same config in peyto.feast_repo.config.
 project: peyto
 provider: local
 registry:

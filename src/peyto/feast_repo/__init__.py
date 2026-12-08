@@ -1,12 +1,12 @@
-"""Apply the declared feature repo (entities, views, services) to a Feast store."""
+"""Feast definitions (entities, sources, views, services) and applying them to a store."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from feature_repo.entities import entity_id, target_ts
-from feature_repo.services import target_values_v1
-from feature_repo.views import target_values
+from peyto.feast_repo.entities import entity_id, target_ts
+from peyto.feast_repo.services import target_values_v1
+from peyto.feast_repo.views import target_values
 
 __all__ = ["apply_repo"]
 

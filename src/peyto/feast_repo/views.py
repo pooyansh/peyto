@@ -5,8 +5,8 @@ from datetime import timedelta
 from feast import FeatureView, Field
 from feast.types import Float64
 
-from feature_repo.entities import entity_id, target_ts
-from feature_repo.sources import target_values_source
+from peyto.feast_repo.entities import entity_id, target_ts
+from peyto.feast_repo.sources import target_values_source
 
 TTL = timedelta(days=3650)
 

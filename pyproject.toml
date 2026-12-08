@@ -73,7 +73,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/peyto", "feature_repo"]
+packages = ["src/peyto"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "db" = "peyto/_db"

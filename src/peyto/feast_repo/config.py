@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import quote
 
 from feast.infra.offline_stores.contrib.postgres_offline_store.postgres import (
@@ -60,7 +61,7 @@ class DsnParts:
 
 def repo_config(dsn_parts: DsnParts) -> RepoConfig:
     """RepoConfig: SQL registry, Postgres offline and online stores, one database."""
-    conn = {
+    conn: dict[str, Any] = {
         "host": dsn_parts.host,
         "port": dsn_parts.port,
         "database": dsn_parts.database,
