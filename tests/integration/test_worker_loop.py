@@ -58,7 +58,9 @@ def test_unknown_kind_fails_with_message(
     insert_job: Callable[..., UUID],
     postgres_container: PostgresContainer,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delitem(handlers.HANDLERS, "evaluate")  # every real kind has a handler now
     job_id = insert_job(db["api"], kind="evaluate", queue="inference")
     assert run_once(_ctx(postgres_container, tmp_path, "inf_role"), "inference") is True
     row = job_row(db["super"], job_id)
