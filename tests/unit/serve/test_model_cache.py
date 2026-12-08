@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def test_refresh_loads_champion(env: Env) -> None:
     assert cache.get(SPEC, v1) is got
 
 
-def test_promotion_picked_up_and_old_champion_kept_as_previous(env: Env) -> None:
+def test_promotion_picked_up_and_previous_alias_kept(env: Env) -> None:
     v1 = env.register(champion=True)
     cache = env.cache()
     cache.refresh()
@@ -68,6 +69,7 @@ def test_promotion_picked_up_and_old_champion_kept_as_previous(env: Env) -> None
     cache.refresh()
     assert cache.get(SPEC).version == v1  # not promoted yet
     env.promote(v2)
+    env.registry.set_alias(SPEC, ALIAS_PREVIOUS, v1)  # what the promotion service records
     cache.refresh()
     assert cache.get(SPEC).version == v2
     assert cache.get(SPEC, v1).version == v1
@@ -92,7 +94,8 @@ def test_never_more_than_three_versions(env: Env) -> None:
     env.promote(versions[0])
     cache = env.cache(preload={SPEC: versions[5]})
     cache.refresh()
-    for v in versions[1:4]:
+    for before, v in itertools.pairwise(versions[:4]):
+        env.registry.set_alias(SPEC, ALIAS_PREVIOUS, before)
         env.promote(v)
         cache.refresh()
         assert len(cache.versions(SPEC)) <= 3
@@ -216,3 +219,42 @@ def test_start_stop_background_refresh(env: Env) -> None:
     finally:
         cache.stop()
     cache.stop()  # idempotent
+
+
+def test_a_failing_preload_does_not_block_the_champion_or_ready(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    v1 = env.register(champion=True)
+    cache = env.cache(preload={SPEC: 99})  # no such version
+    cache.refresh()
+    assert cache.ready()
+    assert cache.get(SPEC).version == v1
+    assert cache.versions(SPEC) == (v1,)
+    assert "99" in caplog.text
+
+
+def test_a_deleted_previous_does_not_block_a_new_champion(env: Env) -> None:
+    v1 = env.register(champion=True)
+    v2 = env.register()
+    v3 = env.register()
+    (env.tmp_path / "reg" / SPEC / "versions" / str(v3) / "artifact.json").unlink()
+    cache = env.cache()
+    cache.refresh()
+    env.promote(v2)
+    env.registry.set_alias(SPEC, ALIAS_PREVIOUS, v3)  # its artifact is gone
+    cache.refresh()
+    assert cache.get(SPEC).version == v2
+    assert cache.versions(SPEC) == (v2,)
+    assert cache.ready()
+    assert v1 not in cache.versions(SPEC)
+
+
+def test_a_champion_that_cannot_load_keeps_the_old_state_even_with_good_extras(env: Env) -> None:
+    v1 = env.register(champion=True)
+    v2 = env.register()
+    cache = env.cache(preload={SPEC: v1})
+    cache.refresh()
+    env.promote(v2)
+    (env.tmp_path / "reg" / SPEC / "versions" / str(v2) / "artifact.json").write_text("{broken")
+    cache.refresh()
+    assert cache.get(SPEC).version == v1

@@ -92,8 +92,9 @@ _Snapshot = Mapping[str, _SpecState]
 class ModelCache:
     """Champion, previous champion and optional preload per served spec.
 
-    The previous champion is the registry's ``@previous_champion`` alias when set; otherwise
-    the last champion this cache itself served before the current one.
+    The champion is required and loaded on its own: when it cannot be loaded the spec keeps its
+    previous state. The previous champion (the registry's ``@previous_champion`` alias) and the
+    preload are best effort: one that cannot be loaded is logged and skipped.
     """
 
     def __init__(
@@ -109,7 +110,6 @@ class ModelCache:
         self._loader = loader if loader is not None else registry_loader(registry)
         self._preload = dict(preload or {})
         self._snapshot: _Snapshot = MappingProxyType({})
-        self._served_before: dict[str, int] = {}
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -159,30 +159,40 @@ class ModelCache:
             self._snapshot = MappingProxyType(new)
 
     def _refresh_spec(self, spec: str, old: _SpecState | None) -> _SpecState | None:
+        loaded = old.models if old is not None else {}
         try:
-            wanted = self._wanted_versions(spec, old)
-            loaded = old.models if old is not None else {}
-            models = {v: loaded[v] if v in loaded else self._loader(spec, v) for v in wanted}
+            champion = self._registry.resolve(spec, ALIAS_CHAMPION)
+            if champion is None:
+                raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
+            models = {champion: self._load(spec, champion, loaded)}
         except Exception:
             logger.exception("refresh of spec %r failed; keeping previous state", spec)
             return old
-        return _SpecState(champion=wanted[0] if wanted else None, models=MappingProxyType(models))
+        for version in self._extras(spec):
+            if version in models or len(models) >= MAX_VERSIONS_PER_SPEC:
+                continue
+            try:
+                models[version] = self._load(spec, version, loaded)
+            except Exception:
+                logger.exception("cannot load version %s of spec %r; skipping it", version, spec)
+        return _SpecState(champion=champion, models=MappingProxyType(models))
 
-    def _wanted_versions(self, spec: str, old: _SpecState | None) -> list[int]:
-        champion = self._registry.resolve(spec, ALIAS_CHAMPION)
-        if champion is None:
-            raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
-        previous = self._registry.resolve(spec, ALIAS_PREVIOUS)
-        if previous is None:
-            # No registry alias: fall back to the champion this cache served before.
-            if old is not None and old.champion is not None and old.champion != champion:
-                self._served_before[spec] = old.champion
-            previous = self._served_before.get(spec)
-        wanted = [champion]
-        for extra in (previous, self._preload.get(spec)):
-            if extra is not None and extra not in wanted:
-                wanted.append(extra)
-        return wanted[:MAX_VERSIONS_PER_SPEC]
+    def _load(self, spec: str, version: int, loaded: Mapping[int, LoadedModel]) -> LoadedModel:
+        held = loaded.get(version)
+        return held if held is not None else self._loader(spec, version)
+
+    def _extras(self, spec: str) -> list[int]:
+        """The versions to serve besides the champion: ``@previous_champion``, then the preload."""
+        extras: list[int] = []
+        try:
+            previous = self._registry.resolve(spec, ALIAS_PREVIOUS)
+        except Exception:
+            logger.exception("cannot resolve @%s of spec %r; skipping it", ALIAS_PREVIOUS, spec)
+            previous = None
+        for version in (previous, self._preload.get(spec)):
+            if version is not None:
+                extras.append(version)
+        return extras
 
     def start(self, interval: float) -> None:
         """Refresh once now, then every ``interval`` seconds on a background thread."""
