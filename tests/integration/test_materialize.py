@@ -145,3 +145,25 @@ def test_a_row_committed_late_below_the_last_end_is_still_materialized(
     _put_at(features_conns["loader"], "late", 2.0, now - timedelta(minutes=25))
     feast_source.materialize(now - timedelta(minutes=10))
     assert _online_for(feast_store, "late") == [2.0]
+
+
+def test_materialize_runs_as_the_narrowed_feast_worker_role(
+    feast_dsn: Any,
+    features_conns: Db,
+    feast_source_for: Callable[..., FeastFeatureSource],
+    feast_store: FeatureStore,
+) -> None:
+    """The registry and offline connections both log in as feast_worker, as in the workers."""
+    from dataclasses import replace
+
+    from peyto.feast_repo.config import repo_config
+
+    features_conns["super"].execute("TRUNCATE features.target_values, online.peyto_target_values")
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    _put_at(features_conns["loader"], "as_worker", 3.0, now - timedelta(minutes=30))
+    worker_store = FeatureStore(config=repo_config(replace(feast_dsn, user="feast_worker")))
+    source = feast_source_for("feast_worker", store=worker_store)
+
+    source.materialize(now - timedelta(minutes=20))
+
+    assert _online_for(feast_store, "as_worker") == [3.0]
