@@ -1,21 +1,23 @@
 """Assemble promotion-gate evidence for a registered model version (private to the API).
 
-This module is the single seam M6 replaces. Today nothing records backtest results as a
-platform run, so the evidence is read from what registration leaves on the version:
+This module is the single seam between the gate and the evidence a version carries.
 
-Placeholder sources (until M6 workers record backtest evidence)
-    * Backtest scores come from the version's registry *metrics* (filesystem ``version.json``
-      ``metrics``; MLflow run metrics): ``skill_vs_snaive``, ``wape`` and optionally
-      ``event_window_error`` and ``coverage80``.
-    * Backtest identity comes from version *tags*: ``backtest_state`` (must be ``SUCCEEDED``;
-      absent means no backtest), ``backtest_spec_version`` and ``backtest_config_hash``
-      (default to the version's own ``spec_version`` / ``spec_hash`` tags).
+Sources
+    * Backtest evidence is read from the record, not from copied tags: the train worker tags
+      the version with ``backtest_run_id`` (the backtest job id) and ``config_hash`` (its
+      backtest + model config), and this module loads that job's ``forecast.backtests`` row.
+      The state is the backtest *job's* state (``SUCCEEDED`` means the job succeeded), the spec
+      version and config hash come from the row, and the scores (``skill_vs_snaive``, ``wape``
+      and optionally ``event_window_error``, ``coverage80``) from the row's metrics. A version
+      without ``backtest_run_id`` (or whose row is missing) has no backtest evidence.
+    * The champion is scored on the same origins as the candidate when the backtest row
+      recorded ``champion_metrics`` for the current champion version. Otherwise it falls back
+      to the champion's own registry metrics (``wape``, ``event_window_error``); a champion
+      without a recorded ``wape`` gets ``nan`` so the comparison fails instead of passing
+      silently.
     * Conformance comes from the ``conformance`` tag (``passed`` is the only passing value);
       it is never run per request.
     * The author is the ``submitted_by`` tag, else the spec version's ``submitted_by``.
-    * The champion is re-scored from its own recorded metrics (``wape``,
-      ``event_window_error``), not re-run on the challenger's origins; a champion without a
-      recorded ``wape`` gets ``nan`` so the comparison fails instead of passing silently.
 
 Genuine sources: plugin installation (:func:`peyto.registry.runnable` against the installed
 plugins), manifest tags, and the gate config / events / quantiles from the stored spec.
@@ -25,9 +27,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import psycopg
+from psycopg.rows import dict_row
 
 from peyto.contracts import ArtifactManifest
 from peyto.plugins.discovery import discover_plugins
@@ -38,14 +43,14 @@ from peyto.promotion.gate import (
     GateConfig,
     LoadableEvidence,
 )
-from peyto.registry import ModelRegistry, ModelVersion, runnable
+from peyto.registry import ALIAS_CHAMPION, ModelRegistry, ModelVersion, runnable
+from peyto.specs.loading import load_spec
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import SpecNotFound, SpecStore
+from peyto.specs.store import SpecNotFound
 
 __all__ = ["GateSetupError", "assemble_evidence", "version_problems"]
 
-ALIAS_CHAMPION = "champion"
-BACKTEST_OK_TAG = "backtest_state"
+BACKTEST_RUN_TAG = "backtest_run_id"
 CONFORMANCE_TAG = "conformance"
 CONFORMANCE_PASSED = "passed"
 REQUIRED_TAGS = (
@@ -76,32 +81,64 @@ def version_problems(version: ModelVersion, horizon: int) -> list[str]:
     return runnable(version, artifact, installed=discover_plugins(), horizon_requested=horizon)
 
 
-def _backtest(version: ModelVersion, metrics: Mapping[str, float]) -> BacktestEvidence | None:
-    tags = version.tags
-    state = tags.get(BACKTEST_OK_TAG)
-    if not state or "skill_vs_snaive" not in metrics or "wape" not in metrics:
+_BACKTEST_SQL = (
+    "SELECT j.state, b.spec_version, b.config_hash, b.metrics, b.champion_version,"
+    " b.champion_metrics FROM forecast.backtests b JOIN core.jobs j ON j.id = b.job_id"
+    " WHERE b.job_id = %s ORDER BY b.attempt DESC LIMIT 1"
+)
+
+
+@dataclass(frozen=True)
+class _BacktestRecord:
+    """The candidate's backtest as recorded, plus what it recorded about the champion."""
+
+    evidence: BacktestEvidence
+    champion_version: int | None
+    champion_metrics: dict[str, float] | None
+
+
+def _backtest(conn: psycopg.Connection[Any], version: ModelVersion) -> _BacktestRecord | None:
+    """The backtest the version links to, or None when it has none or the row is unusable."""
+    try:
+        job_id = UUID(version.tags.get(BACKTEST_RUN_TAG, ""))
+    except ValueError:
         return None
     try:
-        spec_version = int(tags.get("backtest_spec_version", tags.get("spec_version", "0")))
-    except ValueError:
-        return None  # unparseable backtest identity counts as no usable backtest evidence
-    return BacktestEvidence(
-        state=state,
-        spec_version=spec_version,
-        config_hash=tags.get("backtest_config_hash", tags.get("spec_hash", "")),
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(_BACKTEST_SQL, (job_id,))
+            row = cur.fetchone()
+    finally:
+        conn.rollback()
+    if row is None:
+        return None
+    metrics: dict[str, float] = row["metrics"]
+    if "skill_vs_snaive" not in metrics or "wape" not in metrics:
+        return None
+    evidence = BacktestEvidence(
+        state=row["state"],
+        spec_version=row["spec_version"],
+        config_hash=row["config_hash"],
         skill=metrics["skill_vs_snaive"],
         wape=metrics["wape"],
         event_window_error=metrics.get("event_window_error"),
         coverage80=metrics.get("coverage80"),
     )
+    return _BacktestRecord(evidence, row["champion_version"], row["champion_metrics"])
 
 
-def _champion(registry: ModelRegistry, name: str, candidate: int) -> ChampionEvidence | None:
+def _champion(
+    registry: ModelRegistry, name: str, candidate: int, record: _BacktestRecord | None
+) -> ChampionEvidence | None:
     number = registry.resolve(name, ALIAS_CHAMPION)
     if number is None or number == candidate:
         return None
+    if record is not None and record.champion_version == number and record.champion_metrics:
+        return _champion_evidence(number, record.champion_metrics)
     version = registry.get_version(name, number)
-    metrics = registry.metrics(version.name, version.number)
+    return _champion_evidence(number, registry.metrics(version.name, version.number))
+
+
+def _champion_evidence(number: int, metrics: Mapping[str, float]) -> ChampionEvidence:
     return ChampionEvidence(
         version=number,
         wape=metrics.get("wape", math.nan),
@@ -115,8 +152,7 @@ def _load_spec(
     spec_name = version.tags.get("spec_name", "")
     try:
         number = int(version.tags["spec_version"])
-        stored = SpecStore().get(conn, spec_name, number)
-        spec = stored.to_spec()
+        stored, spec = load_spec(conn, spec_name, number)
     except (KeyError, ValueError, SpecNotFound) as exc:
         raise GateSetupError(
             f"spec {spec_name!r} version {version.tags.get('spec_version')!r} "
@@ -143,15 +179,15 @@ def assemble_evidence(
     except ValueError as exc:
         raise GateSetupError(f"spec promotion.gate is invalid: {exc}") from exc
     tags = version.tags
-    metrics = registry.metrics(version.name, version.number)
+    record = _backtest(conn, version)
     missing = tuple(k for k in REQUIRED_TAGS if not tags.get(k))
     problems = version_problems(version, DEFAULT_HORIZON)
     evidence = Evidence(
         candidate_version=number,
         expected_spec_version=int(tags["spec_version"]),
-        expected_config_hash=tags.get("spec_hash", ""),
-        backtest=_backtest(version, metrics),
-        champion=_champion(registry, name, number),
+        expected_config_hash=tags.get("config_hash", tags.get("spec_hash", "")),
+        backtest=record.evidence if record else None,
+        champion=_champion(registry, name, number, record),
         loadable=LoadableEvidence(
             conformance_passed=tags.get(CONFORMANCE_TAG) == CONFORMANCE_PASSED,
             plugin_installed=not problems,

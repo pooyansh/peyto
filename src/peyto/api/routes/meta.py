@@ -14,12 +14,12 @@ from pydantic import BaseModel
 from peyto.api.deps import VIEWER, Principal, connect, get_settings, require_role
 from peyto.api.settings import ApiSettings
 from peyto.plugins.discovery import discover_plugins
+from peyto.registry import ALIAS_CHAMPION
 
 __all__ = ["public_router", "router"]
 
 GRID_GROUP = "peyto.grids"
 READYZ_PROBE_MODEL = "readyz-probe"
-READYZ_PROBE_ALIAS = "champion"
 
 router = APIRouter()
 public_router = APIRouter()
@@ -90,7 +90,7 @@ def _check_registry(request: Request) -> str | None:
     if registry is None:
         return "registry not configured"
     try:
-        registry.resolve(READYZ_PROBE_MODEL, READYZ_PROBE_ALIAS)
+        registry.resolve(READYZ_PROBE_MODEL, ALIAS_CHAMPION)
     except Exception as exc:  # any adapter failure means not ready
         return f"registry unreachable: {type(exc).__name__}: {exc}"
     return None

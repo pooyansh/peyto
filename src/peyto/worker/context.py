@@ -1,0 +1,42 @@
+"""Worker context shared by every handler, and the handler signature."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import psycopg
+
+from peyto.features import FeatureSource
+from peyto.jobqueue.client import Lease
+from peyto.jobqueue.lease import LeaseKeeper
+from peyto.registry import ModelRegistry
+
+__all__ = ["Handler", "WorkerContext"]
+
+
+@dataclass(frozen=True)
+class WorkerContext:
+    """Everything a handler needs besides the claimed job.
+
+    Attributes:
+        connect: Opens a connection on the app DSN (queue, keeper and publish).
+        features: Point-in-time feature source.
+        registry: Model registry (read-only on the inference queue).
+        image_tag: Container image tag, recorded in manifests.
+        workdir: Scratch directory for model artifacts.
+        worker_id: Identity used in the lease token.
+    """
+
+    connect: Callable[[], psycopg.Connection[Any]]
+    features: FeatureSource
+    registry: ModelRegistry
+    image_tag: str | None
+    workdir: Path
+    worker_id: str
+
+
+Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]
+"""A handler must end the job itself: finish, defer, or publish."""

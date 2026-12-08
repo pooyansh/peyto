@@ -1,0 +1,61 @@
+"""FeatureSource port: point-in-time reads of target observations."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Protocol
+
+import pyarrow as pa
+
+__all__ = ["OBSERVATION_SCHEMA", "FeatureSource", "observation_table"]
+
+_FIELDS: list[tuple[str, pa.DataType]] = [
+    ("series_id", pa.string()),
+    ("ds", pa.timestamp("us", tz="UTC")),
+    ("y", pa.float64()),
+]
+OBSERVATION_SCHEMA = pa.schema(_FIELDS)
+
+
+def observation_table(
+    series_id: Sequence[str], ds: Sequence[datetime], y: Sequence[float]
+) -> pa.Table:
+    """Build an observation table with the exact port schema.
+
+    Args:
+        series_id: Series identifiers.
+        ds: Timezone-aware timestamps.
+        y: Observed values.
+
+    Returns:
+        Table with schema OBSERVATION_SCHEMA (not sorted).
+    """
+    return pa.table(
+        {"series_id": list(series_id), "ds": list(ds), "y": list(y)}, schema=OBSERVATION_SCHEMA
+    )
+
+
+class FeatureSource(Protocol):
+    """Read access to observations, as known at a point in time."""
+
+    def history(
+        self,
+        dataset: str,
+        *,
+        start: datetime | None,
+        end: datetime,
+        as_of: datetime,
+        series: Sequence[str] | None = None,
+    ) -> pa.Table:
+        """Observations with start <= ds <= end, as known at as_of.
+
+        Point-in-time: for each (series_id, ds), the row with the latest loaded_at <= as_of
+        (corrections are new rows). Schema: series_id string, ds timestamp[us, UTC], y float64,
+        sorted by (series_id, ds). ``start=None`` means from the first observation.
+        """
+        ...
+
+    def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
+        """Distinct series ids known at as_of, sorted."""
+        ...

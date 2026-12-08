@@ -1,0 +1,139 @@
+"""Postgres adapter for FeatureSource (features.observations on the feature-store DB)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from typing import Any, TypeVar
+
+import psycopg
+import pyarrow as pa
+
+from peyto.features.port import observation_table
+
+__all__ = ["PostgresFeatureSource", "load_observations"]
+
+_HISTORY_SQL = """
+SELECT DISTINCT ON (series_id, ds) series_id, ds, y
+FROM features.observations
+WHERE dataset = %s AND ds <= %s AND (%s::timestamptz IS NULL OR ds >= %s)
+  AND loaded_at <= %s{series_clause}
+ORDER BY series_id, ds, loaded_at DESC
+"""
+_SERIES_SQL = """
+SELECT DISTINCT series_id FROM features.observations
+WHERE dataset = %s AND loaded_at <= %s ORDER BY series_id
+"""
+_INSERT_SQL = (
+    "INSERT INTO features.observations (dataset, series_id, ds, y, loaded_at) "
+    "VALUES (%s, %s, %s, %s, %s)"
+)
+
+
+_T = TypeVar("_T")
+
+
+class PostgresFeatureSource:
+    """Point-in-time reads from features.observations.
+
+    Built from either a fixed connection (used as is) or a ``connect`` factory. With a factory
+    the connection is opened lazily, reopened when it is closed, and a read that fails with
+    ``OperationalError`` is retried once on a fresh connection.
+    """
+
+    def __init__(
+        self,
+        conn: psycopg.Connection[Any] | None = None,
+        *,
+        connect: Callable[[], psycopg.Connection[Any]] | None = None,
+    ) -> None:
+        if (conn is None) == (connect is None):
+            raise ValueError("pass exactly one of conn and connect")
+        self._conn = conn
+        self._connect = connect
+
+    def _connection(self) -> psycopg.Connection[Any]:
+        if self._conn is None or (self._connect is not None and self._conn.closed):
+            assert self._connect is not None
+            self._conn = self._connect()
+        return self._conn
+
+    def _read(self, run: Callable[[psycopg.Connection[Any]], _T]) -> _T:
+        try:
+            return run(self._connection())
+        except psycopg.OperationalError:
+            if self._connect is None:
+                raise
+            if self._conn is not None:
+                self._conn.close()
+            self._conn = None
+            return run(self._connection())
+
+    def history(
+        self,
+        dataset: str,
+        *,
+        start: datetime | None,
+        end: datetime,
+        as_of: datetime,
+        series: Sequence[str] | None = None,
+    ) -> pa.Table:
+        """See FeatureSource.history."""
+        params: list[Any] = [dataset, end, start, start, as_of]
+        clause = ""
+        if series is not None:
+            clause = " AND series_id = ANY(%s)"
+            params.append(list(series))
+        sql = _HISTORY_SQL.format(series_clause=clause)
+
+        def fetch(conn: psycopg.Connection[Any]) -> list[tuple[Any, ...]]:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchall()
+
+        rows = self._read(fetch)
+        series_id, ds, y = zip(*rows, strict=True) if rows else ((), (), ())
+        return observation_table(series_id, ds, y)
+
+    def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
+        """See FeatureSource.series."""
+
+        def fetch(conn: psycopg.Connection[Any]) -> tuple[str, ...]:
+            with conn.cursor() as cur:
+                cur.execute(_SERIES_SQL, (dataset, as_of))
+                return tuple(r[0] for r in cur.fetchall())
+
+        return self._read(fetch)
+
+
+def load_observations(
+    conn: psycopg.Connection[Any],
+    dataset: str,
+    table: pa.Table,
+    *,
+    loaded_at: datetime | None = None,
+) -> int:
+    """Insert observations (series_id, ds, y) as new rows.
+
+    Args:
+        conn: Connection with INSERT on features.observations.
+        dataset: Dataset name (spec.data.target.feature_view).
+        table: Observations with columns series_id, ds, y.
+        loaded_at: Load timestamp; defaults to now (UTC).
+
+    Returns:
+        Number of rows inserted.
+    """
+    stamp = loaded_at or datetime.now(UTC)
+    rows = [
+        (dataset, sid, ds, y, stamp)
+        for sid, ds, y in zip(
+            table.column("series_id").to_pylist(),
+            table.column("ds").to_pylist(),
+            table.column("y").to_pylist(),
+            strict=True,
+        )
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(_INSERT_SQL, rows)
+    return len(rows)

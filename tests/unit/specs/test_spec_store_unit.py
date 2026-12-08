@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import canonical_json, content_hash, load_spec_yaml
+from peyto.specs.store import canonical_json, config_hash, content_hash, load_spec_yaml
 
 
 def test_load_spec_yaml_parses_doc_example(doc_dict: dict[str, Any]) -> None:
@@ -46,3 +46,16 @@ def test_canonical_json_is_compact_sorted_and_round_trips(spec_dict: dict[str, A
     assert ", " not in text and ": " not in text
     assert json.loads(text)["apiVersion"] == "forecast.platform/v0"
     assert ForecastSpec.model_validate(json.loads(text)) == spec
+
+
+def test_config_hash_ignores_non_scoring_changes_and_tracks_model_and_backtest(
+    spec_dict: dict[str, Any],
+) -> None:
+    base = ForecastSpec.model_validate(spec_dict)
+    renamed = copy.deepcopy(spec_dict)
+    renamed["horizon"]["steps"] += 1
+    assert config_hash(base) == config_hash(ForecastSpec.model_validate(renamed))
+    seeded = copy.deepcopy(spec_dict)
+    seeded["model"]["seed"] = (seeded["model"].get("seed") or 0) + 1
+    assert config_hash(base) != config_hash(ForecastSpec.model_validate(seeded))
+    assert len(config_hash(base)) == 64

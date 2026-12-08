@@ -205,13 +205,18 @@ class FilesystemRegistry:
             raise VersionNotFound(f"unknown model {name!r}")
         return tuple(self.get_version(name, n) for n in numbers)
 
-    def load(self, name: str, version: int) -> LoadedModel:
+    def load(
+        self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
+    ) -> LoadedModel:
         """Restore the forecaster of a version via the plugin loader."""
         info = self.get_version(name, version)
         directory = self._version_dir(name, version)
         artifact = _artifact_from_json(_read_json(directory / _ARTIFACT))
         forecaster = load_forecaster(
-            str(directory / _MODEL), artifact, image_tag=info.tags.get("image_tag")
+            str(directory / _MODEL),
+            artifact,
+            image_tag=info.tags.get("image_tag"),
+            plugins=plugins,
         )
         return LoadedModel(name=name, version=version, artifact=artifact, forecaster=forecaster)
 

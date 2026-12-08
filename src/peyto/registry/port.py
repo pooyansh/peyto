@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALIAS_CHALLENGER",
+    "ALIAS_CHAMPION",
     "ModelRegistry",
     "ModelVersion",
     "ReadOnlyRegistry",
@@ -27,6 +28,7 @@ __all__ = [
 ]
 
 ALIAS_CHALLENGER = "challenger"
+ALIAS_CHAMPION = "champion"
 _ALIAS_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -169,8 +171,13 @@ class ModelRegistry(Protocol):
         """Set or overwrite a version tag."""
         ...
 
-    def load(self, name: str, version: int) -> LoadedModel:
+    def load(
+        self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
+    ) -> LoadedModel:
         """Load the forecaster of a version.
+
+        ``plugins`` are the installed plugins by name (default: discovered); pass them when
+        loading several versions so discovery runs once.
 
         Raises:
             VersionNotFound: If the name or version is unknown.
@@ -203,9 +210,11 @@ class ReadOnlyRegistry:
         """See :meth:`ModelRegistry.list_versions`."""
         return self._inner.list_versions(name)
 
-    def load(self, name: str, version: int) -> LoadedModel:
+    def load(
+        self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
+    ) -> LoadedModel:
         """See :meth:`ModelRegistry.load`."""
-        return self._inner.load(name, version)
+        return self._inner.load(name, version, plugins=plugins)
 
     def __getattr__(self, attr: str) -> Any:
         # Only reached for attributes not defined above, so write access fails loudly.

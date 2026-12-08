@@ -16,6 +16,8 @@ dependencies = [
 [project.scripts]
 peyto-console = "peyto.console.app:main"
 peyto-api = "peyto.api.app:main"
+peyto-worker = "peyto.worker.cli:main"
+peyto-migrate = "peyto.migrate:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -41,6 +43,10 @@ api = [
     "uvicorn>=0.30",
 ]
 
+worker = [
+    "psycopg[binary]>=3.2",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8",
@@ -64,6 +70,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/peyto"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"db" = "peyto/_db"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

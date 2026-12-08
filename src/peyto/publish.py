@@ -23,13 +23,15 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from peyto.jobqueue.client import Lease
+from peyto.jobqueue.client import Lease, LeaseLost
 
 __all__ = [
+    "FORECAST_COLUMNS",
     "PublishResult",
     "create_staging",
     "discard_staging",
     "ensure_partitions",
+    "insert_adhoc",
     "insert_staged",
     "publish",
     "register_spec",
@@ -41,7 +43,7 @@ PublishResult = Literal["published", "lease_lost", "already_published", "spec_no
 # core.stage_name's output before the connection is touched at all.
 _STAGE_TABLE = re.compile(r"^forecast_stage\.stage_[0-9a-f]{32}_a\d+$")
 
-_COLUMNS = (
+FORECAST_COLUMNS = (
     "spec",
     "origin",
     "job_id",
@@ -102,14 +104,17 @@ def create_staging(conn: psycopg.Connection[Any], lease: Lease) -> str | None:
     return None if value is None else str(value)
 
 
-def publish(conn: psycopg.Connection[Any], lease: Lease) -> PublishResult:
+def publish(conn: psycopg.Connection[Any], lease: Lease, *, strict: bool = False) -> PublishResult:
     """inf_role: fenced publish + finish in one transaction. Stop the keeper first.
 
     'published' finishes the job SUCCEEDED; 'already_published' and
     'spec_not_registered' finish it FAILED. 'lease_lost' means the token no longer
     matches: stop working — the job stays with whoever holds it now.
+
+    Raises:
+        LeaseLost: If the result is 'lease_lost' and ``strict`` is set.
     """
-    return cast(
+    result = cast(
         PublishResult,
         _scalar(
             conn,
@@ -117,6 +122,9 @@ def publish(conn: psycopg.Connection[Any], lease: Lease) -> PublishResult:
             (lease.job.id, lease.worker_id, lease.attempt),
         ),
     )
+    if strict and result == "lease_lost":
+        raise LeaseLost(f"publish refused: job={lease.job.id} attempt={lease.attempt}")
+    return result
 
 
 def discard_staging(conn: psycopg.Connection[Any], lease: Lease) -> bool:
@@ -150,13 +158,34 @@ def insert_staged(
     if not rows:
         return 0
     schema, name = table.split(".", 1)
-    columns = sql.SQL(", ").join(sql.Identifier(c) for c in _COLUMNS)
-    one_row = sql.SQL("({})").format(sql.SQL(", ").join([sql.Placeholder()] * len(_COLUMNS)))
+    columns = sql.SQL(", ").join(sql.Identifier(c) for c in FORECAST_COLUMNS)
+    one_row = sql.SQL("({})").format(
+        sql.SQL(", ").join([sql.Placeholder()] * len(FORECAST_COLUMNS))
+    )
     values = sql.SQL(", ").join([one_row] * len(rows))
     stmt = sql.SQL("INSERT INTO {}.{} ({}) VALUES {}").format(
         sql.Identifier(schema), sql.Identifier(name), columns, values
     )
-    params = [row[c] for row in rows for c in _COLUMNS]
+    params = [row[c] for row in rows for c in FORECAST_COLUMNS]
     with conn.cursor() as cur:
         cur.execute(stmt, params)
         return cur.rowcount
+
+
+def insert_adhoc(
+    conn: psycopg.Connection[Any], purpose: str, rows: Sequence[Mapping[str, Any]]
+) -> int:
+    """inf_role: store non-official forecast rows in ``forecast.adhoc_forecasts`` atomically.
+
+    Each row must carry the :data:`FORECAST_COLUMNS`; ``purpose`` is added to every row.
+    Returns the number of rows inserted.
+    """
+    columns = ("purpose", *FORECAST_COLUMNS)
+    stmt = sql.SQL("INSERT INTO forecast.adhoc_forecasts ({}) VALUES ({})").format(
+        sql.SQL(", ").join(sql.Identifier(c) for c in columns),
+        sql.SQL(", ").join([sql.Placeholder()] * len(columns)),
+    )
+    params = [(purpose, *(row[c] for c in FORECAST_COLUMNS)) for row in rows]
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(stmt, params)
+    return len(params)

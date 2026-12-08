@@ -1146,6 +1146,9 @@ console = [
 mlflow = [
     { name = "mlflow" },
 ]
+worker = [
+    { name = "psycopg", extra = ["binary"] },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -1173,6 +1176,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'api'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'console'", specifier = ">=3.2" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'worker'", specifier = ">=3.2" },
     { name = "pyarrow", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -1180,7 +1184,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.30" },
 ]
-provides-extras = ["mlflow", "console", "api"]
+provides-extras = ["mlflow", "console", "api", "worker"]
 
 [package.metadata.requires-dev]
 dev = [

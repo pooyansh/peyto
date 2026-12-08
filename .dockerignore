@@ -1,0 +1,15 @@
+.git
+.venv
+.worktrees
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.hypothesis
+__pycache__
+*.pyc
+.env
+.env.*
+.DS_Store
+tests
+docs
+notes

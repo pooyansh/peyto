@@ -124,3 +124,33 @@ def _insert_job(conn: psycopg.Connection[Any], **overrides: Any) -> UUID:
 def insert_job() -> Callable[..., UUID]:
     """Test helper: insert_job(conn, **overrides) -> job id (see _insert_job)."""
     return _insert_job
+
+
+FEATURES_DIR = Path(__file__).resolve().parents[2] / "db" / "features"
+FEATURES_DB = "peyto_features"
+
+
+@pytest.fixture(scope="session")
+def features_db(postgres_container: PostgresContainer) -> Iterator[str]:
+    """Create peyto_features in the shared container and apply db/features/*.sql."""
+    with _connect(postgres_container, "postgres", "postgres") as conn:
+        conn.execute(f"CREATE DATABASE {FEATURES_DB}")
+    with _connect(postgres_container, "postgres", FEATURES_DB, autocommit=False) as conn:
+        for path in sorted(FEATURES_DIR.glob("*.sql")):
+            with conn.transaction():
+                conn.execute(path.read_text(encoding="utf-8"))
+    yield FEATURES_DB
+
+
+@pytest.fixture
+def features_conns(
+    postgres_container: PostgresContainer, features_db: str
+) -> Iterator[dict[str, psycopg.Connection[Any]]]:
+    """Autocommit connections to the feature DB as reader, loader and superuser."""
+    users = {"reader": "feature_reader", "loader": "feature_loader", "super": "postgres"}
+    conns = {k: _connect(postgres_container, u, features_db) for k, u in users.items()}
+    try:
+        yield conns
+    finally:
+        for conn in conns.values():
+            conn.close()

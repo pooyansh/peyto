@@ -39,6 +39,7 @@ from peyto.api.deps import (
 from peyto.jobqueue import STEP_TARGETS, job_key
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import (
+    ALIAS_CHAMPION,
     ModelRegistry,
     PluginNotInstalled,
     RegistryError,
@@ -51,7 +52,6 @@ __all__ = ["insert_job", "router"]
 
 router = APIRouter()
 
-ALIAS_CHAMPION = "champion"
 OFFICIAL_ROLES = (SERVICE, ADMIN)
 NEEDS_MODEL = ("predict", "evaluate")
 RunKind = Literal["backtest", "train", "predict", "evaluate"]

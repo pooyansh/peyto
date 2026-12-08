@@ -11,7 +11,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from psycopg.rows import dict_row
+from api_job_support import job_row
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.jobqueue import Lease, LeaseKeeper, LeaseLost, QueueClient
@@ -19,14 +19,6 @@ from peyto.jobqueue import Lease, LeaseKeeper, LeaseLost, QueueClient
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
-
-
-def _job(db: Db, job_id: UUID) -> dict[str, Any]:
-    with db["super"].cursor(row_factory=dict_row) as cur:
-        cur.execute("SELECT * FROM core.jobs WHERE id = %s", (job_id,))
-        row = cur.fetchone()
-    assert row is not None
-    return row
 
 
 def _db_now(db: Db) -> datetime:
@@ -51,7 +43,7 @@ def test_finish_succeeds_and_records_run(db: Db, insert_job: Callable[..., UUID]
     lease = inf.claim("inference", "w1")
     assert lease is not None
     assert inf.finish(lease, "SUCCEEDED") is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["state"] == "SUCCEEDED"
     assert row["finished_at"] is not None
     assert _runs(db, job_id) == [(1, "SUCCEEDED")]
@@ -69,7 +61,7 @@ def test_finish_with_wrong_worker_or_stale_attempt_refused(
     assert inf.finish(impostor, "SUCCEEDED") is False
     assert inf.finish(stale, "SUCCEEDED") is False
     assert inf.heartbeat(impostor) is False
-    assert _job(db, job_id)["state"] == "RUNNING"
+    assert job_row(db["super"], job_id)["state"] == "RUNNING"
     assert inf.finish(lease, "SUCCEEDED") is True
 
 
@@ -96,8 +88,8 @@ def test_finish_failed_propagates_transitively(db: Db, insert_job: Callable[...,
     lease = inf.claim("inference", "w")
     assert lease is not None and lease.job.id == a
     assert inf.finish(lease, "FAILED", "boom") is True
-    assert _job(db, b)["state"] == "UPSTREAM_FAILED"
-    assert _job(db, c)["state"] == "UPSTREAM_FAILED"
+    assert job_row(db["super"], b)["state"] == "UPSTREAM_FAILED"
+    assert job_row(db["super"], c)["state"] == "UPSTREAM_FAILED"
     assert QueueClient(db["monitor"]).claim("monitoring", "mon") is None
 
 
@@ -106,8 +98,8 @@ def test_cancel_pending_propagates_running_refused(db: Db, insert_job: Callable[
     b = insert_job(db["api"], kind="evaluate", queue="monitoring", depends_on=[a])
     api = QueueClient(db["api"])
     assert api.cancel(a) is True
-    assert _job(db, a)["state"] == "CANCELLED"
-    assert _job(db, b)["state"] == "UPSTREAM_FAILED"
+    assert job_row(db["super"], a)["state"] == "CANCELLED"
+    assert job_row(db["super"], b)["state"] == "UPSTREAM_FAILED"
     running = insert_job(db["api"])
     lease = QueueClient(db["inf"]).claim("inference", "w")
     assert lease is not None and lease.job.id == running
@@ -121,7 +113,7 @@ def test_defer_backoff_and_retry_reads_later_as_of(db: Db, insert_job: Callable[
     assert first is not None
     deadline = _db_now(db) + timedelta(seconds=30)
     assert inf.defer(first, delay_seconds=1, reason="stale history", deadline=deadline) is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["state"] == "PENDING"
     assert row["worker_id"] is None
     assert row["deferrals"] == 1
@@ -138,7 +130,7 @@ def test_defer_backoff_and_retry_reads_later_as_of(db: Db, insert_job: Callable[
     assert second is not None
     assert second.attempt == 2  # deferral didn't consume the retry budget position
     assert second.as_of > first.as_of  # the retry reads whatever was loaded since
-    assert _job(db, job_id)["deferrals"] == 1
+    assert job_row(db["super"], job_id)["deferrals"] == 1
 
 
 def test_defer_clamped_to_deadline(db: Db, insert_job: Callable[..., UUID]) -> None:
@@ -148,7 +140,7 @@ def test_defer_clamped_to_deadline(db: Db, insert_job: Callable[..., UUID]) -> N
     assert lease is not None
     deadline = _db_now(db) + timedelta(seconds=2)
     assert inf.defer(lease, delay_seconds=300, reason="late load", deadline=deadline) is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert abs((row["not_before"] - deadline).total_seconds()) < 1
 
 
@@ -159,7 +151,7 @@ def test_defer_refused_after_deadline(db: Db, insert_job: Callable[..., UUID]) -
     assert lease is not None
     past = _db_now(db) - timedelta(seconds=1)
     assert inf.defer(lease, delay_seconds=10, reason="too late", deadline=past) is False
-    assert _job(db, job_id)["state"] == "RUNNING"  # caller must finish FAILED instead
+    assert job_row(db["super"], job_id)["state"] == "RUNNING"  # caller must finish FAILED instead
     assert inf.finish(lease, "FAILED", "deadline passed") is True
 
 
@@ -174,7 +166,7 @@ def test_defer_refused_when_as_of_pinned(db: Db, insert_job: Callable[..., UUID]
         inf.defer(lease, delay_seconds=5, reason="waiting cannot heal a rerun", deadline=deadline)
         is False
     )
-    assert _job(db, job_id)["state"] == "RUNNING"
+    assert job_row(db["super"], job_id)["state"] == "RUNNING"
 
 
 def test_deferrals_do_not_use_up_attempts(db: Db, insert_job: Callable[..., UUID]) -> None:
@@ -185,7 +177,7 @@ def test_deferrals_do_not_use_up_attempts(db: Db, insert_job: Callable[..., UUID
         assert lease is not None, f"deferral {i} consumed an attempt"
         deadline = _db_now(db) + timedelta(seconds=30)
         assert inf.defer(lease, delay_seconds=0, reason="backoff", deadline=deadline) is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["deferrals"] == 4
     assert row["attempts"] == 4
     assert row["state"] == "PENDING"
@@ -218,7 +210,7 @@ def test_keeper_keeps_lease_alive(
         time.sleep(2.5)  # well past the 1 s lease; only the heartbeats keep it alive
         assert keeper.lost is False
         assert QueueClient(db["exp"]).claim("inference", "w2", lease_seconds=1) is None
-        row = _job(db, job_id)
+        row = job_row(db["super"], job_id)
         assert row["state"] == "RUNNING"
         assert row["worker_id"] == "w1"
         assert row["attempts"] == 1
@@ -238,7 +230,7 @@ def test_stopped_keeper_is_reaped(
     time.sleep(1.5)  # no heartbeats: the 1 s lease expires
     new = QueueClient(db["exp"]).claim("inference", "w2", lease_seconds=1)
     assert new is not None and new.attempt == 2
-    assert _job(db, job_id)["worker_id"] == "w2"
+    assert job_row(db["super"], job_id)["worker_id"] == "w2"
 
 
 def test_lost_lease_detected(
@@ -283,3 +275,22 @@ def test_context_manager_stops_thread(
     assert not threads[0].is_alive()  # __exit__ stopped and joined the thread
     keeper.stop()  # idempotent: a second stop is a no-op
     assert keeper.lost is False
+
+
+def test_strict_finish_and_manifest_raise_lease_lost_only_for_a_wrong_token(
+    db: Db, insert_job: Callable[..., UUID]
+) -> None:
+    insert_job(db["api"])
+    inf = QueueClient(db["inf"])
+    lease = inf.claim("inference", "w1")
+    assert lease is not None
+    impostor = Lease(lease.job, "w2", lease.attempt, lease.as_of)
+    with pytest.raises(LeaseLost, match="finish refused"):
+        inf.finish(impostor, "SUCCEEDED", strict=True)
+    with pytest.raises(LeaseLost, match="manifest refused"):
+        inf.record_manifest(impostor, {"k": 1}, strict=True)
+    assert inf.record_manifest(impostor, {"k": 1}) is False  # tolerant by default
+    assert inf.record_manifest(lease, {"k": 1}, strict=True) is True
+    assert inf.finish(lease, "SUCCEEDED", strict=True) is True
+    with pytest.raises(LeaseLost):
+        inf.finish(lease, "SUCCEEDED", strict=True)  # already finished: the fence refuses

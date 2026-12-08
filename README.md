@@ -78,7 +78,7 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 
 ## Status
 
-peyto is in **early development**: the foundations are built and the end-to-end pipeline is being assembled.
+peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store, online serving, monitoring and scheduling are next.
 
 | | Milestone | |
 |---|---|---|
@@ -88,7 +88,7 @@ peyto is in **early development**: the foundations are built and the end-to-end 
 | ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
 | ✅ | Specs with validation and retrain rules, and the HTTP control-plane API (API keys and roles) | M4 |
 | ✅ | Lightweight read-only web console | |
-| 📋 | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
+| ✅ | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
 | 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
@@ -105,6 +105,16 @@ uv run pytest -m "not integration"   # fast unit suite, no Docker
 uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow on SQLite
 uv run ruff check . && uv run mypy src
 ```
+
+### Run the stack
+
+The compose file starts Postgres, the feature-store Postgres, MLflow, the migrations, the API, an experiment worker, an inference worker and the console:
+
+```bash
+docker compose up --build
+```
+
+See [docs/deploy.md](docs/deploy.md) for migrations, the DSN each service uses and production notes.
 
 ### Watch it work: the web console
 
