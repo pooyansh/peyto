@@ -87,20 +87,50 @@ def resolve_lag(grid: TimeGrid, t: datetime, lag: Lag) -> datetime | None:
 def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datetime) -> int:
     """How many periods back the oldest needed value lies, plus ``window``.
 
-    Computes the depth **exactly** over every period in the 366-day scan window before ``at``.
-    For each period and each lag, uses resolve_lag() to find the resolved datetime, then
-    counts the number of periods between resolved and original. The result is the deepest
-    value over all lags and periods plus ``window``.
+    Integer lags are always ``k`` periods deep (no resolution needed). Duration lags are
+    computed **exactly** over every period in the 366-day scan window before ``at``, using
+    bisect over precomputed period starts. The result is the deepest value over all lags
+    plus ``window``.
     """
     for lag in lags:
         _validate_lag(lag)
     at = to_utc(at)
     scan_start = at - _SCAN
-    periods = grid.periods(scan_start, at)
-    deepest = 0
-    for p in periods:
-        for lag in lags:
-            r = resolve_lag(grid, p.start, lag)
-            if r is not None:
-                deepest = max(deepest, len(grid.periods(r, p.start)))
+    
+    # Integer lags: always k periods deep
+    int_lags = [lag for lag in lags if isinstance(lag, int)]
+    deepest = max(int_lags) if int_lags else 0
+    
+    # Duration lags: exact computation over all periods
+    duration_lags = [lag.every for lag in lags if isinstance(lag, DurationLag)]
+    if duration_lags:
+        periods = grid.periods(scan_start, at)
+        starts = [p.start for p in periods]
+        for every in duration_lags:
+            deepest = max(deepest, _duration_depth_exact(starts, every, grid.tz))
+    
     return deepest + window
+
+
+def _duration_depth_exact(starts: list[datetime], every: timedelta, tz: Any) -> int:
+    """Compute the maximum depth for a duration lag over all periods exactly."""
+    from bisect import bisect_left
+    
+    deepest = 0
+    for i, start in enumerate(starts):
+        # Resolve the target time (start - every in local time, then back to UTC)
+        target_local = start.astimezone(tz) - every
+        target = target_local.astimezone(tz).replace(tzinfo=None)
+        target_utc = target.replace(tzinfo=tz).astimezone(start.tzinfo)
+        
+        # Find where target would be in the sorted starts list
+        j = bisect_left(starts, target_utc)
+        
+        # If target exists exactly, depth is i - j
+        if j < len(starts) and starts[j] == target_utc:
+            deepest = max(deepest, i - j)
+        # If target is in a gap, find the nearest period before it
+        elif j > 0:
+            deepest = max(deepest, i - (j - 1))
+    
+    return deepest

@@ -6,7 +6,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from peyto.timegrid import CalendarGrid, DurationLag, max_resolved_lag
+from peyto.timegrid import CalendarGrid, DurationLag, build_grid, max_resolved_lag
+from peyto.timegrid.calendar import InMemoryCalendarSource
 
 
 def test_calendar_holiday_missed_by_stride() -> None:
@@ -17,6 +18,9 @@ def test_calendar_holiday_missed_by_stride() -> None:
     It would NOT sample index 151 (day 152), which is right after the holiday.
     At index 151, the target (day 151) doesn't exist, so we resolve to day 150.
     The depth is 151 - 150 = 1, plus window = 1, total = 2.
+
+    The old stride-based implementation would return 1 (missing the gap).
+    The new exact implementation returns 2 (correctly detecting the gap).
     """
     base = datetime(2025, 1, 1, tzinfo=UTC)
     days = [base + timedelta(days=i) for i in range(365)]
@@ -30,8 +34,8 @@ def test_calendar_holiday_missed_by_stride() -> None:
     # New exact code should check every period
     depth = max_resolved_lag(grid, [lag], window, at)
 
-    # The depth should be at least 2 (1 for lag resolution + 1 for window)
-    assert depth >= 2, f"Expected depth >= 2, got {depth}"
+    # Old implementation would return 1, new returns 2
+    assert depth == 2, f"Expected depth == 2, got {depth}"
 
 
 def test_holiday_90_days_ago_now_covered() -> None:
@@ -49,22 +53,37 @@ def test_holiday_90_days_ago_now_covered() -> None:
 
     # The holiday at day 90 means the lag from day 91 resolves to day 89 (1 period back)
     # Plus window = 1, total = 2
-    assert depth >= 2, f"Expected depth >= 2, got {depth}"
+    assert depth == 2, f"Expected depth == 2, got {depth}"
 
 
-@pytest.mark.slow
 def test_session_grid_performance() -> None:
     """A 10-minute session grid over 366 days with {every: "1d"} lag finishes in under 2 s."""
-    # Build a 10-minute session grid: 9:30-16:00, 39 bars per day
-    base = datetime(2025, 1, 1, tzinfo=UTC)
-    days = []
-    for day_offset in range(366):
-        day_start = base + timedelta(days=day_offset)
-        for bar in range(39):  # 9:30 to 16:00, 10-min bars
-            days.append(day_start + timedelta(hours=9, minutes=30 + bar * 10))
+    # Use build_grid with a real session grid configuration
+    calendar_source = InMemoryCalendarSource(
+        {
+            "x": [
+                datetime(2025, 1, 1, tzinfo=UTC).date() + timedelta(days=i)
+                for i in range(366)
+            ]
+        }
+    )
+    grid = build_grid(
+        {
+            "kind": "calendar",
+            "calendar": "x",
+            "every": "10m",
+            "session": {"open": "09:30", "close": "16:00"},
+        },
+        "America/Toronto",
+        calendar_source,
+    )
 
-    grid = CalendarGrid(days=days, tz="UTC")
-    at = days[-1]
+    # Get all periods to find the last one
+    base = datetime(2025, 1, 1, tzinfo=UTC)
+    end = base + timedelta(days=365)
+    periods = grid.periods(base, end)
+    at = periods[-1].start
+
     lag = DurationLag(timedelta(days=1))
     window = 1
 
@@ -100,10 +119,10 @@ def test_mixed_integer_and_duration_lags() -> None:
     at = days[-1]
 
     # Integer lag 3 = 3 periods deep
-    # Duration lag 1d near the gap = 2 periods deep (gap at day 50)
-    # Max should be 3 + window
+    # Duration lag 1d near the gap = 1 period deep (gap at day 50)
+    # Max should be 3 + window = 4
     depth = max_resolved_lag(grid, [3, DurationLag(timedelta(days=1))], window=1, at=at)
-    assert depth >= 4, f"Expected depth >= 4 (3 for int lag + 1 for window), got {depth}"
+    assert depth == 4, f"Expected depth == 4 (3 for int lag + 1 for window), got {depth}"
 
 
 def test_empty_lags_returns_window() -> None:
