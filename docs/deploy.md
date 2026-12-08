@@ -112,7 +112,15 @@ ends the process (exit 1) so the supervisor restarts it; alert state lives in Po
 `webhook`); `${VAR}` and `${VAR:-default}` are expanded from the environment. Checks:
 `job_failed`, `heartbeat_age_s`, `queue_oldest_pending_s`, `deadline_missed`, `online_freshness`
 and `online_skew`. `deploy/monitoring.yaml` is the default set and is mounted by compose.
-A rule opens one alert per breach and posts once; it posts once more when it recovers.
+A rule opens one alert per breach and posts once; it posts once more when it recovers, never
+before the open post was delivered. The count of a rule's consecutive breaching cycles (`for`) is
+kept in `monitoring.streaks`, so a restart does not reset it. Each cycle resolves, with one post
+and a `reason` (`rule removed`, `check not running`), the open alerts of a rule that is no longer
+in the file or whose check is not running at all (a check that failed this cycle keeps its
+alerts). `job_failed` reports failures since the newest `job_failed` row in
+`monitoring.data_checks`, so a restart does not re-alert; `queue_oldest_pending_s` counts from
+when a job became runnable (creation, `not_before` and its upstream jobs' finish, whichever is
+last); `deadline_missed` is one alert per spec and rule, listing up to 20 missed origins.
 
 **Decay-triggered retrain.** A spec's retrain rule with `on: {skill_below, for_origins}` fires when
 the last `for_origins` origins forecast by the current champion are all below the threshold; only
