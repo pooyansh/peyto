@@ -1,4 +1,5 @@
-"""End-to-end slice: backtest -> train -> gate -> promote -> materialize -> predict -> published.
+"""End-to-end slice: backtest -> train -> gate -> promote -> materialize -> predict -> published,
+then evaluate -> accuracy and a decayed series -> retrain chain -> auto-promotion.
 
 Runs the workers in-process (``run_once`` until idle) against a real queue, a filesystem
 registry and each feature source (Postgres table, Feast), on a daily market grid and a
@@ -7,6 +8,7 @@ registry and each feature source (Postgres table, Feast), on a daily market grid
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -35,6 +37,8 @@ from peyto.features.postgres import (
     load_observations,
 )
 from peyto.jobqueue.chains import create_chain
+from peyto.monitor import PostgresSink
+from peyto.monitor.decay import AUTO_APPROVER, DecayRetrain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
 from peyto.promotion.gate import evaluate as gate_evaluate
@@ -52,7 +56,14 @@ from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
 from peyto.testing.calendars import MARKET_HOLIDAYS, MARKET_TZ, weekdays
 from peyto.testing.synthetic import make_inputs
-from peyto.timegrid import CalendarGrid, FixedGrid, TimeGrid, last_complete, period_starting
+from peyto.timegrid import (
+    CalendarGrid,
+    FixedGrid,
+    TimeGrid,
+    last_complete,
+    period_starting,
+    previous_periods,
+)
 from peyto.timegrid.period import next_periods
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import build_inputs
@@ -132,6 +143,17 @@ def _spec_content(case: Case, name: str, calendar: str | None, dataset: str) -> 
         "coverage_band": None,
         "approval": "required",
     }
+    # Three evaluated origins below zero skill retrain from the last 20 days, and the result is
+    # promoted without a human when the gate passes.
+    content["retrain"] = [
+        {
+            "name": "decay",
+            "strategy": "full",
+            "on": {"skill_below": 0.0, "for_origins": 3},
+            "window": "20d",
+            "promotion": "auto",
+        }
+    ]
     return content
 
 
@@ -407,6 +429,167 @@ def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -
         .fetchall()
     )
     assert [h for (h,) in steps] == list(range(1, case.horizon + 1))
+
+
+# --- monitoring: evaluate -> accuracy, and decay -> retrain -> auto-promotion ---
+
+DECAY_SKILL = -0.4
+
+
+def _connect_as(sl: Slice, user: str) -> psycopg.Connection[Any]:
+    return psycopg.connect(
+        host=sl.container.get_container_host_ip(),
+        port=int(sl.container.get_exposed_port(5432)),
+        user=user,
+        dbname=APP_DB,
+        autocommit=True,
+    )
+
+
+def _evaluate_published(sl: Slice, after: pa.Table) -> tuple[Any, datetime]:
+    """Mature the actuals of the published origin and run the evaluate step on the monitoring
+    queue as monitor_role. Returns the chain and the as_of the step was pinned to."""
+    sl.load(after)
+    as_of = next_periods(sl.grid, sl.origin, sl.case.horizon)[-1].end + _delay(sl.case)
+    chain = create_chain(
+        sl.db["api"],
+        spec_name=sl.name,
+        steps=["evaluate"],
+        grid=sl.grid,
+        data_lag=_delay(sl.case),
+        origin=sl.origin,
+        purpose="official",
+    )
+    sl.db["super"].execute(
+        "UPDATE core.jobs SET as_of = %s, pin_as_of = true WHERE id = ANY(%s)",
+        (as_of, list(chain.job_ids)),
+    )
+    ctx = sl.ctx("monitor_role", readonly=True)
+    ctx = replace(ctx, sink=PostgresSink(ctx.connect))
+    assert run_once(ctx, "monitoring")
+    assert sl.states(chain.job_ids) == [("SUCCEEDED", None)]
+    return chain, as_of
+
+
+def _inject_decayed_evaluations(sl: Slice, as_of: datetime) -> None:
+    """Three evaluated origins (the published one and the two before) with skill < 0.
+
+    The synthetic series cannot make a model genuinely lose to seasonal-naive, so the skill is
+    written the way the evaluate handler records it, in the manifest of a later evaluate run.
+    """
+    earlier = previous_periods(sl.grid, sl.origin, 2)
+    assert earlier is not None
+    origins = [p.start for p in earlier] + [sl.origin]
+    manifest = {"skill_vs_snaive_by_origin": {o.isoformat(): DECAY_SKILL for o in origins}}
+    job = (
+        sl.db["super"]
+        .execute(
+            "INSERT INTO core.jobs"
+            " (queue, kind, spec_name, origin, state, attempts, idempotency_key)"
+            " VALUES ('monitoring', 'evaluate', %s, %s, 'SUCCEEDED', 1, gen_random_uuid()::text)"
+            " RETURNING id",
+            (sl.name, sl.origin),
+        )
+        .fetchone()
+    )
+    assert job is not None
+    sl.db["super"].execute(
+        "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, outcome, manifest)"
+        " VALUES (%s, 1, 'decay-test', %s, 'SUCCEEDED', %s)",
+        (job[0], as_of + timedelta(minutes=1), json.dumps(manifest)),
+    )
+
+
+def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_promotes(
+    sl: Slice,
+) -> None:
+    case, db = sl.case, sl.db
+    upto_origin, after = _split_at_origin(_history(sl, case.horizon), sl.origin)
+    _train_promote_publish(sl, upto_origin)
+
+    # evaluate: matured actuals become accuracy rows (and a skill per origin in the manifest)
+    chain, as_of = _evaluate_published(sl, after)
+    assert sl.scalar("SELECT count(*) FROM monitoring.accuracy WHERE spec = %s", sl.name) == (
+        N_SERIES * case.horizon
+    )
+    horizons = (
+        db["super"]
+        .execute(
+            "SELECT h, n FROM monitoring.accuracy_summary"
+            " WHERE spec = %s AND grain = 'h' ORDER BY h",
+            (sl.name,),
+        )
+        .fetchall()
+    )
+    assert horizons == [(h, N_SERIES) for h in range(1, case.horizon + 1)]
+    manifest = (
+        db["super"]
+        .execute("SELECT manifest FROM core.runs WHERE job_id = %s", (chain.job_ids[0],))
+        .fetchone()
+    )
+    assert manifest is not None
+    assert sl.origin.isoformat() in manifest[0]["skill_vs_snaive_by_origin"]
+
+    # decay: three evaluated origins below zero skill create a backtest -> train chain
+    _inject_decayed_evaluations(sl, as_of)
+    registry = FilesystemRegistry(sl.tmp_path / "reg")
+    decay = DecayRetrain(
+        PostgresSink(lambda: _connect_as(sl, "monitor_role")),
+        lambda: _connect_as(sl, "api_role"),
+        registry,
+    )
+    decay.run_cycle(db["monitor"], AT)
+    [(steps, submitted_by, key)] = (
+        db["super"]
+        .execute(
+            "SELECT steps, submitted_by, idempotency_key FROM core.chains"
+            " WHERE starts_with(idempotency_key, 'retrain:')"
+        )
+        .fetchall()
+    )
+    assert steps == ["backtest", "train"] and submitted_by == "system:decay"
+    assert key == f"retrain:{sl.name}:decay:{sl.origin.isoformat()}"
+
+    # the experiment worker runs it; the train honours the rule's window
+    assert sl.drain("experiment", "exp_role") == 2
+    jobs = (
+        db["super"]
+        .execute(
+            "SELECT kind, state, payload FROM core.jobs"
+            " WHERE starts_with(idempotency_key, 'retrain:') ORDER BY kind"
+        )
+        .fetchall()
+    )
+    assert [(k, st) for k, st, _ in jobs] == [("backtest", "SUCCEEDED"), ("train", "SUCCEEDED")]
+    assert jobs[1][2]["window"] == "20d" and jobs[1][2]["strategy"] == "full"
+    assert registry.resolve(sl.name, "champion") == 1  # nothing promoted yet
+
+    # the monitor loop promotes it through the full gate, audited as system:auto
+    decay.run_cycle(db["monitor"], AT)
+    assert registry.resolve(sl.name, "champion") == 2
+    assert registry.resolve(sl.name, "previous_champion") == 1
+    audit = (
+        db["super"]
+        .execute(
+            "SELECT actor, to_version, state, gate ->> 'approver', (gate ->> 'passed')::bool"
+            " FROM core.promotions WHERE model_name = %s ORDER BY created_at",
+            (sl.name,),
+        )
+        .fetchall()
+    )
+    assert audit == [
+        ("approver", 1, "DONE", "approver", True),
+        (AUTO_APPROVER, 2, "DONE", AUTO_APPROVER, True),
+    ]
+    again = sl.scalar(
+        "SELECT count(*) FROM core.chains WHERE starts_with(idempotency_key, 'retrain:')"
+    )
+    decay.run_cycle(db["monitor"], AT)
+    assert (
+        sl.scalar("SELECT count(*) FROM core.chains WHERE starts_with(idempotency_key, 'retrain:')")
+        == again
+    )
+    assert sl.scalar("SELECT count(*) FROM core.promotions WHERE model_name = %s", sl.name) == 2
 
 
 # --- online serving parity (CMP-6): serve answers what the official batch run published ---
