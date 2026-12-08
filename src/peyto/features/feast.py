@@ -26,10 +26,11 @@ __all__ = ["FeastFeatureSource"]
 
 _FEATURE = "y"
 _SERIES_SQL = "SELECT DISTINCT entity_id FROM {table} WHERE event_timestamp <= %s ORDER BY 1"
-_PERIODS_SQL = (
-    "SELECT DISTINCT target_ts FROM {table} WHERE event_timestamp <= %s"
+_KEYS_SQL = (
+    "SELECT DISTINCT entity_id, target_ts FROM {table} WHERE event_timestamp <= %s"
     " AND target_ts::timestamptz <= %s"
     " AND (%s::timestamptz IS NULL OR target_ts::timestamptz >= %s)"
+    " AND (%s::text[] IS NULL OR entity_id = ANY(%s::text[]))"
 )
 
 
@@ -96,19 +97,22 @@ class FeastFeatureSource:
         with self._read_only() as conn:
             return tuple(self._series(conn, table, as_of))
 
-    def _candidate_periods(
+    def _known_keys(
         self,
         conn: psycopg.Connection[Any],
         table: sql.SQL,
         start: datetime | None,
         end: datetime,
         as_of: datetime,
-    ) -> list[datetime]:
-        query = sql.SQL(_PERIODS_SQL).format(table=table)
-        rows = self._query(conn, query, [as_of, end, start, start])
-        return [parse_target_key(r[0]) for r in rows]
+        series: Sequence[str] | None,
+    ) -> pd.DataFrame:
+        """Distinct (entity_id, target_ts) known at ``as_of`` within ``[start, end]``."""
+        query = sql.SQL(_KEYS_SQL).format(table=table)
+        ids = None if series is None else list(series)
+        rows = self._query(conn, query, [as_of, end, start, start, ids, ids])
+        return pd.DataFrame(rows, columns=["entity_id", "target_ts"])
 
-    def _resolve_entities(
+    def _entity_frame(
         self,
         table: sql.SQL,
         *,
@@ -117,17 +121,20 @@ class FeastFeatureSource:
         as_of: datetime,
         series: Sequence[str] | None,
         periods: Sequence[datetime] | None,
-    ) -> tuple[list[str], list[str]]:
-        """Series ids and sorted join keys to read; the database is only opened if needed."""
-        if series is not None and periods is not None:
-            return list(series), self._keys(self._clip(periods, start, end))
-        with self._read_only() as conn:
-            ids = list(series) if series is not None else self._series(conn, table, as_of)
-            if periods is None:
-                wanted = self._candidate_periods(conn, table, start, end, as_of)
-            else:
-                wanted = self._clip(periods, start, end)
-        return ids, self._keys(wanted)
+    ) -> pd.DataFrame:
+        """The (entity_id, target_ts) rows to read; the database is only opened if needed."""
+        if periods is None:
+            with self._read_only() as conn:
+                return self._known_keys(conn, table, start, end, as_of, series)
+        keys = self._keys(self._clip(periods, start, end))
+        if series is None:
+            with self._read_only() as conn:
+                ids = self._series(conn, table, as_of)
+        else:
+            ids = list(series)
+        return pd.MultiIndex.from_product([ids, keys], names=["entity_id", "target_ts"]).to_frame(
+            index=False
+        )
 
     @staticmethod
     def _keys(periods: Sequence[datetime]) -> list[str]:
@@ -149,24 +156,22 @@ class FeastFeatureSource:
     ) -> pa.Table:
         """See FeatureSource.history.
 
-        Feast joins an entity frame, it cannot scan. The frame is series x periods with
-        ``event_timestamp = as_of``, so Feast picks, per key, the latest value known at
-        ``as_of`` and corrections stay invisible earlier. ``periods`` come from the caller
-        (the time grid) and are clipped to ``[start, end]``. Without them the candidates are
-        the distinct ``target_ts`` in ``[start, end]`` known at ``as_of`` in the offline table,
-        read with SQL; cells with no value come back null and are dropped.
+        Feast joins an entity frame, it cannot scan. The frame has ``event_timestamp = as_of``,
+        so Feast picks, per key, the latest value known at ``as_of`` and corrections stay
+        invisible earlier. ``periods`` come from the caller (the time grid, so bounded): they
+        are clipped to ``[start, end]`` and crossed with the series. Without them the frame is
+        exactly the distinct (entity_id, target_ts) pairs in ``[start, end]`` known at ``as_of``
+        in the offline table, read with SQL, so sparse series are not crossed with each other's
+        periods. Cells with no value at ``as_of`` come back null and are dropped.
         """
         table = self._table(dataset)
         if table is None:
             return OBSERVATION_SCHEMA.empty_table()
-        ids, keys = self._resolve_entities(
+        entity_df = self._entity_frame(
             table, start=start, end=end, as_of=as_of, series=series, periods=periods
         )
-        if not ids or not keys:
+        if entity_df.empty:
             return OBSERVATION_SCHEMA.empty_table()
-        entity_df = pd.MultiIndex.from_product(
-            [ids, keys], names=["entity_id", "target_ts"]
-        ).to_frame(index=False)
         entity_df["event_timestamp"] = pd.Timestamp(as_of)
         # Feast drops its feast_entity_df_* upload table once the frame is materialized
         # (to_df); test_reads_leave_no_entity_frame_tables guards that.

@@ -71,3 +71,41 @@ def test_explicit_periods_limit_the_entity_frame(source: FeastFeatureSource) -> 
 def test_periods_without_values_are_dropped(source: FeastFeatureSource) -> None:
     got = source.history(DATASET, start=None, end=T0 + 9 * DAY, as_of=KNOWN, periods=[T0 + 9 * DAY])
     assert got.num_rows == 0
+
+
+class _FrameSpy:
+    """Delegates to a FeatureStore and remembers the entity frames sent to Feast."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+        self.frames: list[Any] = []
+
+    def get_historical_features(self, *, entity_df: Any, **kwargs: Any) -> Any:
+        self.frames.append(entity_df)
+        return self._store.get_historical_features(entity_df=entity_df, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
+def test_sparse_series_send_only_existing_keys_to_feast(
+    feast_source_for: Callable[..., FeastFeatureSource],
+    feast_store: Any,
+    features_conns: dict[str, psycopg.Connection[Any]],
+) -> None:
+    features_conns["super"].execute("TRUNCATE features.target_values")
+    sids = ["a"] * 3 + ["b"] * 3
+    stamps = [T0 + i * DAY for i in range(6)]
+    load_feast_observations(
+        features_conns["loader"],
+        observation_table(sids, stamps, [float(i) for i in range(6)]),
+        KNOWN,
+    )
+    spy = _FrameSpy(feast_store)
+    got = feast_source_for("feature_reader", store=spy).history(
+        DATASET, start=None, end=T0 + 9 * DAY, as_of=KNOWN
+    )
+    assert [len(f) for f in spy.frames] == [6]
+    assert got.column("series_id").to_pylist() == sids
+    assert got.column("ds").to_pylist() == stamps
+    assert got.column("y").to_pylist() == [float(i) for i in range(6)]
