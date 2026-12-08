@@ -65,8 +65,15 @@ def validate_tz(name: str) -> ZoneInfo:
 
 
 def local_midnight(d: date, tz: ZoneInfo) -> datetime:
-    """Midnight at the start of local date ``d`` in ``tz``."""
-    return datetime.combine(d, time(0), tzinfo=tz)
+    """Midnight at the start of local date ``d`` in ``tz``.
+
+    When DST starts at 00:00 (e.g., America/Santiago, Asia/Beirut), 00:00 doesn't exist.
+    This function returns the first valid instant of the date (e.g., 01:00).
+    When 00:00 is ambiguous (fall-back), returns the first occurrence (fold=0).
+    """
+    # PEP 495: nonexistent wall time with fold=0 maps to pre-transition offset,
+    # which is exactly the instant the clock jumps to
+    return datetime.combine(d, time(0), tzinfo=tz).astimezone(UTC).astimezone(tz)
 
 
 @dataclass(frozen=True, order=True)
