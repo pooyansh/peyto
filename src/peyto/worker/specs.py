@@ -49,9 +49,19 @@ def plugin_class(
     return cls
 
 
-def fit_model(cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs) -> Forecaster:
-    """Build the spec's plugin and fit it on ``inputs`` (unfitted when it needs no fit)."""
-    model = build_plugin(cls, spec.model.params)
+def fit_model(
+    cls: type[Forecaster],
+    spec: ForecastSpec,
+    inputs: ForecastInputs,
+    *,
+    params: Mapping[str, Any] | None = None,
+) -> Forecaster:
+    """Build the plugin and fit it on ``inputs`` (unfitted when it needs no fit).
+
+    ``params`` default to the spec's model params; pass another model's saved params to refit
+    it (the seed is always the spec's).
+    """
+    model = build_plugin(cls, dict(spec.model.params if params is None else params))
     return model.fit(inputs, seed=spec.model.seed) if cls.capabilities.requires_fit else model
 
 

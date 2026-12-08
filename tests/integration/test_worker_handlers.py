@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.api._gate_evidence import assemble_evidence
+from peyto.contracts import Capabilities
 from peyto.features import InMemoryFeatureSource
 from peyto.plugins.discovery import discover_plugins
 from peyto.plugins.seasonal_naive import SeasonalNaive
@@ -175,7 +177,7 @@ def test_backtest_reads_the_feature_source_once_per_job(
     assert len(reads) == 1
 
 
-def test_backtest_scores_the_current_champion_without_refitting(env: Env, tmp_path: Path) -> None:
+def test_backtest_scores_the_current_champion(env: Env, tmp_path: Path) -> None:
     version = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
     job_id = env.backtest()
     champ = env.scalar(
@@ -194,6 +196,110 @@ def test_backtest_scores_the_current_champion_without_refitting(env: Env, tmp_pa
     assert row is not None
     assert row[0] == version
     assert "wape" in row[1]
+
+
+class _Spy(SeasonalNaive):
+    """Needs a fit; records every fit as (season_length, newest history ds)."""
+
+    capabilities: ClassVar[Capabilities] = dataclasses.replace(
+        SeasonalNaive.capabilities, requires_fit=True
+    )
+    fits: ClassVar[list[tuple[Any, datetime]]] = []
+    fail_season: ClassVar[int | None] = None
+
+    def fit(self, inputs: Any, *, seed: int | None = None) -> Self:
+        if self.params.season_length == type(self).fail_season:
+            raise RuntimeError("champion cannot fit")
+        type(self).fits.append((self.params.season_length, max(inputs.history["ds"].to_pylist())))
+        return self
+
+
+@pytest.fixture
+def spy_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Spy]:
+    _Spy.fits = []
+    _Spy.fail_season = None
+    plugins = {"seasonal_naive": _Spy}
+    monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.worker.handlers.backtest.discover_plugins", lambda: plugins)
+    return _Spy
+
+
+def _season_3(content: dict[str, Any]) -> None:
+    content["model"]["params"]["season_length"] = 3  # the champion was saved with 5
+
+
+def test_backtest_refits_the_champion_at_every_origin_with_its_saved_params(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+    spy_plugin: type[_Spy],
+) -> None:
+    env = _make_env(db, postgres_container, tmp_path, insert_job, content_edit=_season_3)
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    job_id = env.backtest()
+    origins = env.scalar("SELECT origins FROM forecast.backtests WHERE job_id = %s", job_id)
+    champion_fits = [ds for season, ds in spy_plugin.fits if season == 5]
+    candidate_fits = [ds for season, ds in spy_plugin.fits if season == 3]
+    assert champion_fits == origins  # one fit per origin, on data up to that origin only
+    assert candidate_fits == origins
+
+
+def test_backtest_skips_a_champion_whose_plugin_is_not_installed(env: Env, tmp_path: Path) -> None:
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path, plugin_version="9.9.9")
+    job_id = env.backtest()
+    row = (
+        env.db["super"]
+        .execute(
+            "SELECT champion_version, champion_metrics FROM forecast.backtests WHERE job_id = %s",
+            (job_id,),
+        )
+        .fetchone()
+    )
+    assert row == (None, None)
+    assert (
+        env.scalar(
+            "SELECT count(*) FROM forecast.backtest_cells WHERE job_id = %s"
+            " AND scored = 'champion'",
+            job_id,
+        )
+        == 0
+    )
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert "not installed" in manifest["champion_skipped"]
+
+
+def test_backtest_skips_a_champion_that_fails_to_fit(
+    db: Db,
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    insert_job: Callable[..., UUID],
+    spy_plugin: type[_Spy],
+) -> None:
+    env = _make_env(db, postgres_container, tmp_path, insert_job, content_edit=_season_3)
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    spy_plugin.fail_season = 5
+    job_id = env.backtest()
+    row = (
+        env.db["super"]
+        .execute(
+            "SELECT champion_version, champion_metrics FROM forecast.backtests WHERE job_id = %s",
+            (job_id,),
+        )
+        .fetchone()
+    )
+    assert row == (None, None)
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert "champion cannot fit" in manifest["champion_skipped"]
+    assert (
+        env.scalar(
+            "SELECT count(*) FROM forecast.backtest_cells"
+            " WHERE job_id = %s AND scored = 'candidate'",
+            job_id,
+        )
+        == N_CELLS
+    )
 
 
 def test_backtest_without_history_fails_with_message(

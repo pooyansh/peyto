@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -16,7 +18,7 @@ from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
 from peyto.plugins.discovery import discover_plugins
-from peyto.registry import ALIAS_CHAMPION
+from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.timegrid import TimeGrid
@@ -26,6 +28,8 @@ from peyto.worker.inputs import backtest_origins, build_inputs, training_window
 from peyto.worker.specs import build_plugin, fit_model, load_job_spec, plugin_class
 
 __all__ = ["handle_backtest"]
+
+log = logging.getLogger(__name__)
 
 BENCHMARK_PLUGIN = "seasonal_naive"
 DEFAULT_SEASON = 1
@@ -41,6 +45,25 @@ _BACKTEST_SQL = (
 )
 
 
+@dataclass(frozen=True)
+class _Champion:
+    """The champion's registered version, plugin class and the params it was saved with."""
+
+    version: int
+    cls: type[Forecaster]
+    params: Mapping[str, Any]
+
+
+@dataclass
+class _Walk:
+    """Forecasts per scored label, the target span, and why the champion was dropped (if so)."""
+
+    forecasts: dict[str, list[pa.Table]]
+    first: datetime
+    last: datetime
+    champion_skipped: str | None = field(default=None)
+
+
 def _predict_candidate(
     cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs
 ) -> pa.Table:
@@ -52,6 +75,12 @@ def _predict_benchmark(
 ) -> pa.Table:
     season = spec.model.params.get("season_length", DEFAULT_SEASON)
     model = build_plugin(benchmark, {"season_length": season})
+    return model.predict(inputs, quantiles=spec.model.quantiles).table
+
+
+def _predict_champion(champion: _Champion, spec: ForecastSpec, inputs: ForecastInputs) -> pa.Table:
+    """Refit the champion's plugin with its saved params on this origin's inputs, then predict."""
+    model = fit_model(champion.cls, spec, inputs, params=champion.params)
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
 
@@ -131,10 +160,11 @@ def _run_origins(
     origins: tuple[datetime, ...],
     cls: type[Forecaster],
     benchmark: type[Forecaster],
-    champion: Forecaster | None,
-) -> tuple[dict[str, list[pa.Table]], datetime, datetime]:
+    champion: _Champion | None,
+) -> _Walk:
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
     first = last = None
+    skipped: str | None = None
     for origin in origins:
         keeper.check()
         inputs = build_inputs(
@@ -150,21 +180,33 @@ def _run_origins(
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
         forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs))
         if champion is not None:
-            table = champion.predict(inputs, quantiles=spec.model.quantiles).table
-            forecasts["champion"].append(table)
+            try:
+                forecasts["champion"].append(_predict_champion(champion, spec, inputs))
+            except Exception as exc:
+                # An incompatible champion must not block the candidate's backtest.
+                skipped = f"{type(exc).__name__}: {exc}"
+                log.warning("champion v%s skipped: %s", champion.version, skipped, exc_info=True)
+                champion = None
+                forecasts["champion"] = []
         first = inputs.targets[0] if first is None else min(first, inputs.targets[0])
         last = inputs.targets[-1] if last is None else max(last, inputs.targets[-1])
     assert first is not None and last is not None
-    return forecasts, first, last
+    return _Walk(forecasts, first, last, skipped)
 
 
 def _load_champion(
     ctx: WorkerContext, name: str, plugins: Mapping[str, type[Forecaster]]
-) -> tuple[int | None, Forecaster | None]:
+) -> tuple[_Champion | None, str | None]:
+    """The champion to score, or ``None`` with the reason when it cannot be loaded here."""
     version = ctx.registry.resolve(name, ALIAS_CHAMPION)
     if version is None:
         return None, None
-    return version, ctx.registry.load(name, version, plugins=plugins).forecaster
+    try:
+        artifact = ctx.registry.load(name, version, plugins=plugins).artifact
+    except (PluginNotInstalled, VersionNotFound) as exc:
+        log.warning("champion v%s skipped: %s", version, exc)
+        return None, str(exc)
+    return _Champion(version, plugins[artifact.plugin], artifact.params), None
 
 
 def handle_backtest(
@@ -172,10 +214,13 @@ def handle_backtest(
 ) -> None:
     """Score the model on walk-forward origins, store the cells and summary, finish SUCCEEDED.
 
-    The benchmark is seasonal naive. The current champion (if any) is loaded and scored on
-    the same origins without refitting. Features are read once: the full history known at the
-    job's ``as_of`` (the origins depend on the last observation, so the read cannot be bounded
-    sooner); each origin's window and the actuals are slices of that one table.
+    The benchmark is seasonal naive. The current champion (if any) is scored like the
+    candidate: at every origin its plugin is refitted with its saved params on that origin's
+    inputs, so it is never scored on data it trained on. A champion that cannot be loaded or run
+    here is skipped (no champion metrics) and the reason goes to the run manifest. Features are
+    read once: the full history known at the job's ``as_of`` (the origins depend on the last
+    observation, so the read cannot be bounded sooner); each origin's window and the actuals
+    are slices of that one table.
     """
     spec, grid, spec_version = load_job_spec(conn, lease.job)
     plugins = discover_plugins()
@@ -186,8 +231,8 @@ def handle_backtest(
     last_observed: datetime = pc.max(history["ds"]).as_py()
     origins = backtest_origins(spec, grid, last_observed)
 
-    champion_version, champion = _load_champion(ctx, name, plugins)
-    forecasts, first, last = _run_origins(
+    champion, skipped = _load_champion(ctx, name, plugins)
+    walk = _run_origins(
         ctx,
         spec,
         grid,
@@ -200,10 +245,12 @@ def handle_backtest(
         champion=champion,
     )
 
-    actuals = _between(history, first, last)
+    skipped = walk.champion_skipped or skipped
+    champion_version = champion.version if champion and not walk.champion_skipped else None
+    actuals = _between(history, walk.first, walk.last)
     scored = {
         label: score_forecasts(pa.concat_tables(tables), actuals)
-        for label, tables in forecasts.items()
+        for label, tables in walk.forecasts.items()
         if tables
     }
     if scored["candidate"].num_rows == 0:
@@ -235,7 +282,8 @@ def handle_backtest(
                 "spec_version": spec_version,
                 "config_hash": config_hash(spec),
                 "champion_version": champion_version,
-            }
+            },
+            **({"champion_skipped": skipped} if skipped else {}),
         },
         strict=True,
     )
