@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -56,6 +56,8 @@ class BacktestResult:
         origins: Backtest origins, ascending.
         champion_metrics: Finite champion summary metrics, or ``None`` with no champion cells.
         champion_skipped: Why the champion was dropped mid-walk, if it was.
+        champion_version: Version of the champion that was scored, ``None`` when there was none
+            or it was dropped.
     """
 
     cells: pa.Table
@@ -64,7 +66,8 @@ class BacktestResult:
     metrics: dict[str, float]
     origins: tuple[datetime, ...]
     champion_metrics: dict[str, float] | None = None
-    champion_skipped: str | None = field(default=None)
+    champion_skipped: str | None = None
+    champion_version: int | None = None
 
 
 @dataclass
@@ -116,7 +119,11 @@ def _predict_champion(champion: Champion, spec: ForecastSpec, inputs: ForecastIn
 def _read_history(
     spec: ForecastSpec, source: FeatureSource, as_of: datetime, end: datetime
 ) -> pa.Table:
-    """The one feature read: all history known at ``as_of`` up to ``end``."""
+    """The one feature read: all history known at ``as_of`` up to ``end``.
+
+    Not given the grid's ``periods``: the read starts at the first observation, which only the
+    source knows, so the adapter derives its own candidates.
+    """
     history = source.history(spec.data.target.feature_view, start=None, end=end, as_of=as_of)
     if history.num_rows == 0:
         raise ValueError("no observations known at the job's as_of")
@@ -252,4 +259,7 @@ def run_backtest(
             None if champion_cells is None else finite_metrics(summarize(champion_cells, None))
         ),
         champion_skipped=walk.champion_skipped,
+        champion_version=(
+            champion.version if champion is not None and walk.champion_skipped is None else None
+        ),
     )

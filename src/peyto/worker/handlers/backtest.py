@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator, Mapping
-from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -18,11 +17,11 @@ from peyto.plugins.discovery import discover_plugins
 from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
-from peyto.worker.backtest_core import BENCHMARK_PLUGIN, Champion, benchmark_season, run_backtest
+from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, Champion, run_backtest
 from peyto.worker.context import WorkerContext
 from peyto.worker.specs import load_job_spec, plugin_class
 
-__all__ = ["benchmark_season", "handle_backtest"]
+__all__ = ["handle_backtest"]
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +43,13 @@ def _cell_rows(lease: Lease, scored: str, cells: pa.Table) -> Iterator[tuple[Any
         yield (lease.job.id, lease.attempt, scored, origin, sid, ds, h, y, mean, err)
 
 
+def _labeled_cells(result: BacktestResult) -> Iterator[tuple[str, pa.Table]]:
+    yield "candidate", result.cells
+    yield "benchmark", result.bench_cells
+    if result.champion_cells is not None:
+        yield "champion", result.champion_cells
+
+
 def _store(
     conn: psycopg.Connection[Any],
     lease: Lease,
@@ -51,11 +57,7 @@ def _store(
     spec: ForecastSpec,
     spec_version: int,
     cls: type[Forecaster],
-    origins: tuple[datetime, ...],
-    scored: dict[str, pa.Table],
-    metrics: dict[str, float],
-    champion_version: int | None,
-    champion_metrics: dict[str, float] | None,
+    result: BacktestResult,
     manifest: Mapping[str, Any],
 ) -> None:
     """Write the cells and summary and the run manifest in one transaction.
@@ -65,7 +67,7 @@ def _store(
     """
     with conn.transaction(), conn.cursor() as cur:
         QueueClient(conn).record_manifest(lease, manifest, strict=True)
-        for label, cells in scored.items():
+        for label, cells in _labeled_cells(result):
             with cur.copy(_CELL_COPY) as copy:
                 for row in _cell_rows(lease, label, cells):
                     copy.write_row(row)
@@ -79,10 +81,10 @@ def _store(
                 config_hash(spec),
                 cls.name,
                 cls.version,
-                list(origins),
-                Jsonb(metrics),
-                champion_version,
-                None if champion_metrics is None else Jsonb(champion_metrics),
+                list(result.origins),
+                Jsonb(result.metrics),
+                result.champion_version,
+                None if result.champion_metrics is None else Jsonb(result.champion_metrics),
             ),
         )
 
@@ -130,14 +132,7 @@ def handle_backtest(
         history_end=lease.job.origin or lease.as_of,
         benchmark_cls=plugins[BENCHMARK_PLUGIN],
     )
-    origins = result.origins
     skipped = result.champion_skipped or skipped
-    champion_version = champion.version if champion and not result.champion_skipped else None
-    scored = {"candidate": result.cells, "benchmark": result.bench_cells}
-    if result.champion_cells is not None:
-        scored["champion"] = result.champion_cells
-    metrics = result.metrics
-    champion_metrics = result.champion_metrics
     keeper.check()
     _store(
         conn,
@@ -145,18 +140,14 @@ def handle_backtest(
         spec=spec,
         spec_version=spec_version,
         cls=cls,
-        origins=origins,
-        scored=scored,
-        metrics=metrics,
-        champion_version=champion_version,
-        champion_metrics=champion_metrics,
+        result=result,
         manifest={
             "backtest": {
-                "origins": len(origins),
-                "cells": scored["candidate"].num_rows,
+                "origins": len(result.origins),
+                "cells": result.cells.num_rows,
                 "spec_version": spec_version,
                 "config_hash": config_hash(spec),
-                "champion_version": champion_version,
+                "champion_version": result.champion_version,
             },
             **({"champion_skipped": skipped} if skipped else {}),
         },

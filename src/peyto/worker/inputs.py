@@ -109,8 +109,19 @@ def build_inputs(
     origin = to_utc(origin)
     start = None if window is None else history_start(grid, origin, window)
     if history is None:
+        # The grid's periods bound what a joining adapter (Feast) has to ask for; with no
+        # window (all history) there is no lower bound, so the adapter derives candidates.
+        # ``grid.periods`` is half-open, so the origin period itself is added.
+        periods = (
+            None if start is None else [*(p.start for p in grid.periods(start, origin)), origin]
+        )
         observed = source.history(
-            spec.data.target.feature_view, start=start, end=origin, as_of=as_of, series=series
+            spec.data.target.feature_view,
+            start=start,
+            end=origin,
+            as_of=as_of,
+            series=series,
+            periods=periods,
         )
     else:
         observed = _slice_history(history, start, origin, series)
