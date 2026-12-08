@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pyarrow as pa
 import pytest
 
-from peyto.metrics import coverage, mae, score_forecasts, skill, summarize, wape
+from peyto.metrics import bias, coverage, mae, mase, score_forecasts, skill, summarize, wape
 
 T0 = datetime(2025, 1, 1, tzinfo=UTC)
 D = [T0 + timedelta(days=i) for i in range(1, 4)]
@@ -101,3 +101,28 @@ def test_score_forecasts_output_sorted_regardless_of_input_order() -> None:
     out = score_forecasts(fc.take([5, 0, 3, 1, 4, 2]), act)
     assert out["series_id"].to_pylist() == ["a"] * 3 + ["b"] * 3
     assert out["ds"].to_pylist() == D + D
+
+
+def test_bias_is_mean_of_yhat_minus_y_positive_when_over_forecast() -> None:
+    assert bias([3.0, 5.0], [2.0, 7.0]) == pytest.approx(0.5, abs=1e-9)
+    assert bias([1.0, 2.0], [3.0, 4.0]) == pytest.approx(2.0, abs=1e-9)
+
+
+def test_bias_ignores_nan_pairs_and_all_nan_is_nan() -> None:
+    assert bias([3.0, math.nan, 5.0], [2.0, 9.0, 7.0]) == pytest.approx(0.5, abs=1e-9)
+    assert math.isnan(bias([math.nan], [1.0]))
+
+
+def test_mase_hand_computed_for_season_1_and_2() -> None:
+    history = [1.0, 2.0, 4.0, 7.0, 11.0]
+    # forecast MAE = (|3-2| + |5-7|) / 2 = 1.5
+    assert mase([3.0, 5.0], [2.0, 7.0], history, 1) == pytest.approx(1.5 / 2.5, abs=1e-9)
+    # season 2 scale = (3 + 5 + 7) / 3 = 5
+    assert mase([3.0, 5.0], [2.0, 7.0], history, 2) == pytest.approx(0.3, abs=1e-9)
+
+
+def test_mase_degenerate_scales_are_nan() -> None:
+    assert math.isnan(mase([1.0], [2.0], [5.0, 5.0, 5.0], 1))
+    assert math.isnan(mase([1.0], [2.0], [1.0, 2.0], 2))
+    with pytest.raises(ValueError, match="season"):
+        mase([1.0], [2.0], [1.0, 2.0, 3.0], 0)

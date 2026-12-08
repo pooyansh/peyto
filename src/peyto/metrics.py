@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-__all__ = ["coverage", "mae", "score_forecasts", "skill", "summarize", "wape"]
+__all__ = ["bias", "coverage", "mae", "mase", "score_forecasts", "skill", "summarize", "wape"]
 
 _CELL_KEY = ("series_id", "origin", "ds")
 _LO, _HI = "q10", "q90"
@@ -49,6 +49,50 @@ def mae(y: Sequence[float] | np.ndarray, yhat: Sequence[float] | np.ndarray) -> 
     if not ok.any():
         return float("nan")
     return float(np.abs(a[ok] - b[ok]).mean())
+
+
+def bias(y: Sequence[float] | np.ndarray, yhat: Sequence[float] | np.ndarray) -> float:
+    """Mean error ``mean(yhat - y)`` (positive means over-forecast), ignoring NaN pairs.
+
+    Returns:
+        The bias, or ``nan`` when no valid pairs remain.
+
+    Raises:
+        ValueError: If the inputs differ in length.
+    """
+    a, b = _arrays(y, yhat)
+    ok = ~(np.isnan(a) | np.isnan(b))
+    if not ok.any():
+        return float("nan")
+    return float((b[ok] - a[ok]).mean())
+
+
+def mase(
+    y: Sequence[float] | np.ndarray,
+    yhat: Sequence[float] | np.ndarray,
+    history: Sequence[float] | np.ndarray,
+    season: int = 1,
+) -> float:
+    """Mean absolute scaled error: forecast MAE over the in-sample seasonal-naive MAE.
+
+    The scale is ``mean(|history[t] - history[t - season]|)`` over the in-sample ``history``
+    (one series, oldest first, NaN pairs ignored).
+
+    Returns:
+        The MASE, or ``nan`` when the history is not longer than ``season`` or its scale is 0.
+
+    Raises:
+        ValueError: If ``season < 1`` or ``y`` and ``yhat`` differ in length.
+    """
+    if season < 1:
+        raise ValueError("season must be >= 1")
+    train = np.asarray(history, dtype=np.float64)
+    if train.size <= season:
+        return float("nan")
+    scale = mae(train[season:], train[:-season])
+    if np.isnan(scale) or scale == 0.0:
+        return float("nan")
+    return mae(y, yhat) / scale
 
 
 def coverage(
