@@ -9,7 +9,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pytest
 
-from peyto.contracts import ForecastOutput, output_schema
+from peyto.contracts import ForecastOutput, output_schema, quantile_column
 from peyto.worker.output import sanity_check, to_rows
 
 ORIGIN = datetime(2026, 12, 8, 12, tzinfo=UTC)
@@ -30,7 +30,7 @@ def _output(
         "h": [],
         "mean": [],
     }
-    qcols = {f"q{round(q * 100)}": [] for q in quantiles}
+    qcols = {quantile_column(q): [] for q in quantiles}
     for sid in series:
         for h in range(1, horizon + 1):
             cols["series_id"].append(sid)
@@ -109,3 +109,29 @@ def test_sanity_check_flags_duplicates() -> None:
     out = _output(["a", "a"], 2)
     problems = sanity_check(out, n_series=2, horizon=2)
     assert any("duplicate" in p for p in problems)
+
+
+def test_sanity_check_covers_every_quantile_not_just_the_published_three() -> None:
+    quantiles = (0.05, 0.5, 0.95)
+    out = _output(["a"], 2, quantiles, q_values={"q05": 1.0, "q50": 5.0, "q95": math.inf})
+    assert any("finite" in p for p in sanity_check(out, n_series=1, horizon=2))
+    swapped = _output(["a"], 2, quantiles, q_values={"q05": 1.0, "q50": 5.0, "q95": 4.0})
+    assert any("row 0" in p for p in sanity_check(swapped, n_series=1, horizon=2))
+
+
+def test_sanity_check_reports_the_first_non_monotone_row() -> None:
+    out = _output(["a"], 3)
+    table = out.table.set_column(
+        out.table.schema.get_field_index("q10"), "q10", pa.array([1.0, 7.0, 1.0], pa.float64())
+    )
+    problems = sanity_check(ForecastOutput(table, out.quantiles), n_series=1, horizon=3)
+    assert problems == ["quantiles not monotone at row 1"]
+
+
+def test_to_rows_keys_are_the_published_columns() -> None:
+    from peyto.publish import FORECAST_COLUMNS
+
+    rows = to_rows(
+        _output(["a"], 1), spec="s", origin=ORIGIN, job_id=uuid4(), attempt=1, model_version=1
+    )
+    assert set(rows[0]) == set(FORECAST_COLUMNS)

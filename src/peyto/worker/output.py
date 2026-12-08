@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import itertools
-import math
+import re
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from peyto.contracts import ForecastOutput
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from peyto.contracts import ForecastOutput, value_columns
+from peyto.publish import FORECAST_COLUMNS
 
 __all__ = ["sanity_check", "to_rows"]
 
-_QUANTILE_COLUMNS = ("q10", "q50", "q90")
+_QUANTILE_COLUMN = re.compile(r"q\d{2}")
+# Published quantile columns, straight from the published column list.
+_QUANTILE_COLUMNS = tuple(c for c in FORECAST_COLUMNS if _QUANTILE_COLUMN.fullmatch(c))
+_KEY_COLUMNS = ["series_id", "ds"]
 
 
 def to_rows(
@@ -24,7 +31,7 @@ def to_rows(
     attempt: int,
     model_version: int,
 ) -> list[dict[str, Any]]:
-    """Map ``mean`` to ``yhat`` and ``q10``/``q50``/``q90`` when present (else None).
+    """Map ``mean`` to ``yhat`` and the published ``q..`` columns when present (else None).
 
     Args:
         output: The model's forecast table.
@@ -35,53 +42,71 @@ def to_rows(
         model_version: Registry version that produced the forecast.
 
     Returns:
-        One dict per forecast row with the twelve published columns.
+        One dict per forecast row, keyed by :data:`peyto.publish.FORECAST_COLUMNS`.
     """
     data = output.table.to_pydict()
-    present = [c for c in _QUANTILE_COLUMNS if c in data]
-    rows: list[dict[str, Any]] = []
-    for i, series_id in enumerate(data["series_id"]):
-        row: dict[str, Any] = {
-            "spec": spec,
-            "origin": origin,
-            "job_id": job_id,
-            "attempt": attempt,
-            "model_version": model_version,
-            "series_id": series_id,
-            "ds": data["ds"][i],
-            "h": data["h"][i],
-            "yhat": data["mean"][i],
-        }
-        for col in _QUANTILE_COLUMNS:
-            row[col] = data[col][i] if col in present else None
-        rows.append(row)
+    constants = {
+        "spec": spec,
+        "origin": origin,
+        "job_id": job_id,
+        "attempt": attempt,
+        "model_version": model_version,
+    }
+    n_rows = output.table.num_rows
+    per_row = {"series_id": data["series_id"], "ds": data["ds"], "h": data["h"]}
+    per_row["yhat"] = data["mean"]
+    for col in _QUANTILE_COLUMNS:
+        per_row[col] = data.get(col, [None] * n_rows)
+    rows = [{**constants, **{c: values[i] for c, values in per_row.items()}} for i in range(n_rows)]
     return rows
+
+
+def _non_finite(table: pa.Table, columns: tuple[str, ...]) -> bool:
+    """True if any value column has a null, NaN or infinity."""
+    for name in columns:
+        checked: Any = pc.is_finite(table[name])
+        finite: Any = pc.fill_null(checked, False)
+        if not pc.all(finite).as_py():
+            return True
+    return False
+
+
+def _first_non_monotone(table: pa.Table, columns: tuple[str, ...]) -> int | None:
+    """Index of the first row whose quantile columns decrease (or are null), or None."""
+    bad: Any = None
+    for lower, upper in itertools.pairwise(columns):
+        greater: Any = pc.greater(table[lower], table[upper])
+        decreasing: Any = pc.fill_null(greater, True)
+        bad = decreasing if bad is None else pc.or_(bad, decreasing)
+    if bad is None:
+        return None
+    index: int = pc.index(bad, True).as_py()
+    return None if index < 0 else index
+
+
+def _has_duplicate_keys(table: pa.Table) -> bool:
+    counts = table.group_by(_KEY_COLUMNS).aggregate([(_KEY_COLUMNS[0], "count")])
+    most = pc.max(counts[f"{_KEY_COLUMNS[0]}_count"]).as_py()
+    return most is not None and most > 1
 
 
 def sanity_check(output: ForecastOutput, *, n_series: int, horizon: int) -> list[str]:
     """Return the reasons the output is unfit to publish (empty list = fine).
 
-    Checks: row count equals ``n_series * horizon``, all values finite, quantiles monotone
-    per row, and no duplicate ``(series_id, ds)``.
+    Checks: row count equals ``n_series * horizon``, every value column (the mean and each
+    requested quantile) finite, quantiles monotone per row, and no duplicate
+    ``(series_id, ds)``.
     """
-    data = output.table.to_pydict()
+    table = output.table
     problems: list[str] = []
-    n_rows = output.table.num_rows
-    if n_rows != n_series * horizon:
-        problems.append(f"row count {n_rows} != {n_series} series x {horizon} steps")
-
-    value_names = [c for c in ("mean", *_QUANTILE_COLUMNS) if c in data]
-    if any(v is None or not math.isfinite(v) for c in value_names for v in data[c]):
+    if table.num_rows != n_series * horizon:
+        problems.append(f"row count {table.num_rows} != {n_series} series x {horizon} steps")
+    if _non_finite(table, value_columns(output.quantiles)):
         problems.append("non-finite values: forecast values must be finite")
-
-    quantile_names = [c for c in _QUANTILE_COLUMNS if c in data]
-    for i in range(n_rows):
-        values = [data[c][i] for c in quantile_names]
-        if any(a is None or b is None or a > b for a, b in itertools.pairwise(values)):
-            problems.append(f"quantiles not monotone at row {i}")
-            break
-
-    keys = list(zip(data["series_id"], data["ds"], strict=True))
-    if len(set(keys)) != len(keys):
+    ascending = value_columns(sorted(output.quantiles))[1:]
+    bad_row = _first_non_monotone(table, ascending)
+    if bad_row is not None:
+        problems.append(f"quantiles not monotone at row {bad_row}")
+    if _has_duplicate_keys(table):
         problems.append("duplicate (series_id, ds) rows")
     return problems

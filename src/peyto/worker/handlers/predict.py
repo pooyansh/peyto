@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -14,7 +13,13 @@ from peyto.contracts import ForecastInputs, ForecastOutput
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
 from peyto.plugins.discovery import discover_plugins
-from peyto.publish import create_staging, discard_staging, insert_staged, publish
+from peyto.publish import (
+    create_staging,
+    discard_staging,
+    insert_adhoc,
+    insert_staged,
+    publish,
+)
 from peyto.registry import PluginNotInstalled, VersionNotFound, runnable
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
@@ -32,12 +37,6 @@ MAX_BACKOFF = timedelta(seconds=300)
 BACKOFF_FRACTION = 10  # backoff = period length / 10, clamped
 INSERT_BATCH = 2000  # 12 columns per row stays well below the 65535 bind-parameter limit
 OFFICIAL = "official"
-
-_ADHOC_SQL = (
-    "INSERT INTO forecast.adhoc_forecasts (spec, origin, job_id, attempt, purpose, model_version,"
-    " series_id, ds, h, yhat, q10, q50, q90)"
-    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-)
 
 
 def defer_backoff(period_length: timedelta) -> int:
@@ -76,27 +75,6 @@ def _defer_or_fail(
 
 def _n_series(inputs: ForecastInputs) -> int:
     return len(pc.unique(inputs.history["series_id"]))
-
-
-def _adhoc_rows(rows: Sequence[dict[str, Any]], purpose: str) -> list[tuple[Any, ...]]:
-    return [
-        (
-            r["spec"],
-            r["origin"],
-            r["job_id"],
-            r["attempt"],
-            purpose,
-            r["model_version"],
-            r["series_id"],
-            r["ds"],
-            r["h"],
-            r["yhat"],
-            r["q10"],
-            r["q50"],
-            r["q90"],
-        )
-        for r in rows
-    ]
 
 
 def _discard_quietly(conn: psycopg.Connection[Any], lease: Lease) -> None:
@@ -140,8 +118,7 @@ def _publish_official(
 
 
 def _store_adhoc(conn: psycopg.Connection[Any], lease: Lease, rows: list[dict[str, Any]]) -> None:
-    with conn.transaction(), conn.cursor() as cur:
-        cur.executemany(_ADHOC_SQL, _adhoc_rows(rows, lease.job.purpose))
+    insert_adhoc(conn, lease.job.purpose, rows)
     QueueClient(conn).finish(lease, "SUCCEEDED", strict=True)
 
 
