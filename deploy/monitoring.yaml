@@ -1,7 +1,7 @@
 # Alert rules for peyto-monitor. Each rule matches a check by name and opens ONE alert per
 # breach (and posts to the webhook once); it resolves, and posts once more, on recovery.
 # Without a `threshold` the check's own default decides (job failures: any; heartbeat age:
-# 180 s; queue age: 600 s; deadline: past due and unpublished; online freshness: older than
+# 180 s; queue age: 600 s; deadline: past due and unpublished (one alert per spec and rule); online freshness: older than
 # the spec's `monitoring.online_staleness`, else 2 periods; online skew: any mismatching cell).
 #
 # ${VAR} / ${VAR:-default} are expanded from the environment. With no webhook the alerts are

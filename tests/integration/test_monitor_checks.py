@@ -194,7 +194,9 @@ def _publish(db: Db, spec: str, origin: datetime) -> None:
     )
 
 
-def test_deadline_missed_lists_unpublished_origins_past_deadline(clean: Db) -> None:
+def test_deadline_missed_is_one_observation_per_rule_listing_the_unpublished_origins(
+    clean: Db,
+) -> None:
     SpecStore().register(
         clean["api"], _spec("dl"), submitted_by="t", plugins=discover_plugins(), at=NOW
     )
@@ -203,22 +205,53 @@ def test_deadline_missed_lists_unpublished_origins_past_deadline(clean: Db) -> N
     )
     _publish(clean, "dl", datetime(2026, 12, 6, tzinfo=UTC))
     # Origin d is due at d + 1 day + 1h + 30m. now = 12-08 12:00, lookback 3 days.
-    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW, _specs(clean))
-    assert {o.key for o in got} == {
-        "dl/2026-12-05T00:00:00+00:00",
-        "dl/2026-12-07T00:00:00+00:00",
-    }
-    by_key = {o.key: o for o in got}
-    late = by_key["dl/2026-12-07T00:00:00+00:00"]
-    assert late.value == (NOW - datetime(2026, 12, 8, 1, 30, tzinfo=UTC)).total_seconds()
-    assert late.breached
-    assert late.spec == "dl"
-    assert late.details["rule"] == "daily"
+    check = DeadlineMissedCheck(lookback=timedelta(days=3))
+    [obs] = check.run(clean["monitor"], NOW, _specs(clean))
+    assert (obs.check, obs.key, obs.spec, obs.breached) == (
+        "deadline_missed",
+        "dl/daily",
+        "dl",
+        True,
+    )
+    assert obs.value == 2.0
+    assert [m["origin"] for m in obs.details["missed"]] == [  # newest first
+        "2026-12-07T00:00:00+00:00",
+        "2026-12-05T00:00:00+00:00",
+    ]
+    assert obs.details["rule"] == "daily" and not obs.details["truncated"]
+    assert obs.details["missed"][0]["deadline"] == "2026-12-08T01:30:00+00:00"
+    assert (
+        obs.details["max_overdue_s"]
+        == (NOW - datetime(2026, 12, 6, 1, 30, tzinfo=UTC)).total_seconds()
+    )
+
     _publish(clean, "dl", datetime(2026, 12, 7, tzinfo=UTC))
-    after = DeadlineMissedCheck(lookback=timedelta(days=3)).run(
+    [after] = check.run(clean["monitor"], NOW, _specs(clean))
+    assert after.value == 1.0
+    assert [m["origin"] for m in after.details["missed"]] == ["2026-12-05T00:00:00+00:00"]
+    _publish(clean, "dl", datetime(2026, 12, 5, tzinfo=UTC))
+    assert check.run(clean["monitor"], NOW, _specs(clean)) == []
+
+
+def test_deadline_work_is_bounded_and_the_listing_is_capped(
+    clean: Db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.monitor.checks import deadlines
+
+    SpecStore().register(
+        clean["api"], _spec("dl"), submitted_by="t", plugins=discover_plugins(), at=NOW
+    )
+    clean["super"].execute(
+        "UPDATE core.spec_versions SET created_at = %s", (NOW - timedelta(days=400),)
+    )
+    monkeypatch.setattr(deadlines, "MAX_PERIODS", 30)
+    monkeypatch.setattr(deadlines, "MAX_LISTED", 5)
+    [obs] = DeadlineMissedCheck(lookback=timedelta(days=365)).run(
         clean["monitor"], NOW, _specs(clean)
     )
-    assert {o.key for o in after} == {"dl/2026-12-05T00:00:00+00:00"}
+    assert 29.0 <= obs.value <= 30.0  # the newest 30 periods (one not due yet), not the year
+    assert len(obs.details["missed"]) == 5 and obs.details["truncated"] is True
+    assert obs.details["missed"][0]["origin"] == "2026-12-07T00:00:00+00:00"
 
 
 def test_deadline_ignores_history_before_the_spec_was_registered(clean: Db) -> None:
@@ -228,8 +261,10 @@ def test_deadline_ignores_history_before_the_spec_was_registered(clean: Db) -> N
     clean["super"].execute(
         "UPDATE core.spec_versions SET created_at = %s", (datetime(2026, 12, 7, 12, tzinfo=UTC),)
     )
-    got = DeadlineMissedCheck(lookback=timedelta(days=3)).run(clean["monitor"], NOW, _specs(clean))
-    assert {o.key for o in got} == {"dl/2026-12-07T00:00:00+00:00"}
+    [obs] = DeadlineMissedCheck(lookback=timedelta(days=3)).run(
+        clean["monitor"], NOW, _specs(clean)
+    )
+    assert [m["origin"] for m in obs.details["missed"]] == ["2026-12-07T00:00:00+00:00"]
 
 
 def test_job_failures_alert_once_across_restarts(clean: Db, insert_job: InsertJob) -> None:
