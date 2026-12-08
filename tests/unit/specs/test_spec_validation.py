@@ -203,20 +203,13 @@ def test_unresolvable_lag_in_list(
 
 
 def test_ar_int_lags_covered_by_history_window(spec_dict: dict[str, Any], check: Check) -> None:
-    """Test that unresolvable lags are caught during validation.
-    
-    With my fix to max_resolved_lag, lag=30 is correctly detected as unresolvable
-    on the calendar grid, so the error is caught at layer 1 (model.params.lags)
-    rather than layer 3 (data.features.history_window).
-    """
     spec_dict["model"] = {
         "plugin": "ar_recursive",
         "plugin_version": ">=0.1",
         "params": {"lags": 30},
     }
     spec_dict["data"]["features"]["history_window"] = 10
-    # My fix correctly catches unresolvable lags at layer 1
-    assert (1, "model.params.lags") in _pairs(check(spec_dict))
+    assert (1, "data.features.history_window") in _pairs(check(spec_dict))
 
 
 def test_ar_bad_params(spec_dict: dict[str, Any], check: Check) -> None:
