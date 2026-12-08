@@ -283,6 +283,51 @@ services:
     depends_on:
       api: {condition: service_started}
 
+  # --- Optional Prefect profile (`docker compose --profile prefect up`) -------------------------
+  # An alternative to the `scheduler` service, not an addition: run only one of them, or every
+  # chain is created twice (harmless, the API collapses repeats, but pointless). Prefect only
+  # owns the timing; the flow runs call the same planner and POST /v1/chains.
+  prefect-server:
+    image: prefecthq/prefect:3.9.6-python3.12
+    profiles: ["prefect"]
+    restart: unless-stopped
+    command: ["prefect", "server", "start", "--host", "0.0.0.0", "--port", "4200"]
+    environment:
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    volumes:
+      - prefectdata:/root/.prefect
+    ports: ["4200:4200"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4200/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  prefect-scheduler:
+    # Same Dockerfile with the prefect extra: one deployment per schedule rule of the API,
+    # served by this process. Needs the scheduler's API key like the built-in loop.
+    image: peyto/platform-prefect:${PEYTO_VERSION:-local}
+    build:
+      context: .
+      args:
+        PEYTO_EXTRAS: >-
+          --extra api --extra console --extra worker --extra monitor --extra scheduler
+          --extra mlflow --extra feast --extra lineage --extra prefect
+    profiles: ["prefect"]
+    restart: unless-stopped
+    command: ["peyto-scheduler-prefect"]
+    environment:
+      PEYTO_SCHEDULER_API: http://api:8000
+      PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
+      PEYTO_SCHEDULER_KEY_FILE: /var/lib/peyto/scheduler/key
+      PEYTO_PREFECT_POLL_SECONDS: ${PEYTO_PREFECT_POLL_SECONDS:-60}
+      PREFECT_API_URL: http://prefect-server:4200/api
+    volumes:
+      - schedulerdata:/var/lib/peyto/scheduler
+    depends_on:
+      api: {condition: service_started}
+      prefect-server: {condition: service_healthy}
+
   console:
     <<: *peyto
     command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
@@ -301,3 +346,4 @@ volumes:
   workdir-inf:
   workdir-mon:
   schedulerdata:
+  prefectdata:

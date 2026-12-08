@@ -25,7 +25,12 @@ EXPECTED_SERVICES = {
     "console", "serve", "monitor", "scheduler", "marquez", "marquez-db", "marquez-web",
 }  # fmt: skip
 LINEAGE_EMITTERS = ("api", "worker-exp", "worker-inf", "monitor")
-OPT_IN_PROFILES = {"serve": ["serve"], "marquez-web": ["lineage-ui"]}
+OPT_IN_PROFILES = {
+    "serve": ["serve"],
+    "marquez-web": ["lineage-ui"],
+    "prefect-server": ["prefect"],
+    "prefect-scheduler": ["prefect"],
+}
 
 
 @pytest.fixture(scope="module")
@@ -125,7 +130,7 @@ def test_scheduler_only_talks_to_the_api_with_its_own_key(
     assert scheduler["depends_on"]["api"]["condition"] == "service_started"
 
 
-def test_only_serve_and_the_lineage_ui_are_opt_in_through_compose_profiles(
+def test_only_serve_the_lineage_ui_and_prefect_are_opt_in_through_compose_profiles(
     services: dict[str, dict[str, Any]],
 ) -> None:
     # serve exits 2 without PEYTO_SERVE_SPECS, so a plain `docker compose up` must not start it.

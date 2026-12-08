@@ -10,7 +10,7 @@ from peyto.scheduler.client import ApiClient, ApiRejected, ApiUnavailable, Chain
 from peyto.scheduler.plan import Fire, Schedule, due_fires
 from peyto.scheduler.state import FireState
 
-__all__ = ["BackfillError", "TickReport", "backfill", "run_tick"]
+__all__ = ["BackfillError", "TickReport", "backfill", "run_rule", "run_tick"]
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,48 @@ def _send(client: ApiClient, fire: Fire) -> ChainCreated:
     )
 
 
+def _handle(client: ApiClient, fire: Fire, report: TickReport) -> bool:
+    """Send one fire (or log it as superseded) and count it; False when the API is unavailable.
+
+    A 4xx answer is counted as rejected and the fire is dropped for good: resending cannot
+    change the answer.
+    """
+    if fire.superseded_by is not None:
+        report.superseded += 1
+        log.info(
+            "superseded spec=%s rule=%s at=%s by=%s (RET-5: full wins over incremental)",
+            fire.spec,
+            fire.rule,
+            fire.scheduled_at.isoformat(),
+            fire.superseded_by,
+        )
+        return True
+    try:
+        result = _send(client, fire)
+    except ApiRejected as exc:
+        report.rejected += 1
+        log.error(
+            "rejected spec=%s rule=%s at=%s: %s", fire.spec, fire.rule, fire.scheduled_at, exc
+        )
+    except ApiUnavailable as exc:
+        report.unavailable = True
+        log.error("api unavailable, tick stopped: %s", exc)
+        return False
+    else:
+        report.created += result.created
+        report.collapsed += not result.created
+        log.info(
+            "fired spec=%s rule=%s at=%s chain=%s origin=%s created=%s",
+            fire.spec,
+            fire.rule,
+            fire.scheduled_at.isoformat(),
+            result.chain_id,
+            result.origin.isoformat(),
+            result.created,
+        )
+    return True
+
+
 def run_tick(client: ApiClient, state: FireState, now: datetime, catch_up: timedelta) -> TickReport:
     """Plan what is due at ``now`` and send it; remember what was handled.
 
@@ -54,45 +96,35 @@ def run_tick(client: ApiClient, state: FireState, now: datetime, catch_up: timed
     report = TickReport()
     schedules = client.schedules()
     for fire in due_fires(schedules, state.last_fired, now, catch_up):
-        if fire.superseded_by is not None:
-            report.superseded += 1
-            log.info(
-                "superseded spec=%s rule=%s at=%s by=%s (RET-5: full wins over incremental)",
-                fire.spec,
-                fire.rule,
-                fire.scheduled_at.isoformat(),
-                fire.superseded_by,
-            )
-            state.advance(fire.key, fire.scheduled_at)
-            continue
-        try:
-            result = _send(client, fire)
-        except ApiRejected as exc:
-            report.rejected += 1
-            log.error(
-                "rejected spec=%s rule=%s at=%s: %s", fire.spec, fire.rule, fire.scheduled_at, exc
-            )
-        except ApiUnavailable as exc:
-            report.unavailable = True
-            log.error("api unavailable, tick stopped: %s", exc)
+        if not _handle(client, fire, report):
             break
-        else:
-            report.created += result.created
-            report.collapsed += not result.created
-            log.info(
-                "fired spec=%s rule=%s at=%s chain=%s origin=%s created=%s",
-                fire.spec,
-                fire.rule,
-                fire.scheduled_at.isoformat(),
-                result.chain_id,
-                result.origin.isoformat(),
-                result.created,
-            )
         state.advance(fire.key, fire.scheduled_at)
     if not report.unavailable:
         for schedule in schedules:
             state.advance(schedule.key, now)
     state.save()
+    return report
+
+
+def run_rule(
+    client: ApiClient, spec: str, rule: str, now: datetime, catch_up: timedelta
+) -> TickReport:
+    """Plan and send what one rule of one spec has due in ``(now - catch_up, now]``.
+
+    The stateless variant of ``run_tick`` for an external scheduler that owns the timing (a
+    Prefect deployment per rule): the same planner and the same ``POST /v1/chains``. All rules
+    of the spec are planned together so RET-5 (one retrain per instant) still holds, and only
+    ``rule``'s fires are sent. Overlapping windows are harmless: the API collapses a repeat.
+
+    Raises:
+        ApiRejected: If ``GET /v1/schedules`` is refused.
+        ApiUnavailable: If the API cannot be reached.
+    """
+    report = TickReport()
+    schedules = [s for s in client.schedules() if s.spec == spec]
+    for fire in due_fires(schedules, {}, now, catch_up):
+        if fire.rule == rule and not _handle(client, fire, report):
+            break
     return report
 
 

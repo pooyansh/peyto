@@ -193,13 +193,39 @@ An official predict created by a chain has no model version: the inference worke
 (`predict.resolved_from`). With no champion the job fails with "no model version pinned and
 SPEC has no champion"; resend the chain (`POST /v1/chains`, same origin) after promoting one.
 
+**Which scheduler to use.** All three send the same `POST /v1/chains` calls with the same
+instants, so you can switch between them without touching specs or data.
+
+| | Built-in loop (default) | Prefect profile | Plain cron |
+|---|---|---|---|
+| Runs as | the `scheduler` service | `prefect-server` + `prefect-scheduler` (profile `prefect`) | your crontab |
+| Good for | most installs: nothing else to run | teams that already run Prefect and want run history, retries and a UI for schedules | hosts that already have cron and few rules |
+| Catches up after downtime | yes, the last `--catch-up` | per Prefect's late-run handling; longer gaps need a backfill | no; run `peyto-scheduler --backfill` for the gap |
+| New rules or specs | picked up on the next tick | restart `prefect-scheduler` (deployments are built at start) | edit the crontab |
+| Cost | none | a Prefect server and a second image with Prefect | none |
+
+Run only one of them against a stack. Two would only create each chain twice, which the API
+collapses, but there is no reason to.
+
+**Prefect profile.** `docker compose --profile prefect up -d prefect-server prefect-scheduler`
+(Prefect 3.9.6, `prefecthq/prefect:3.9.6-python3.12` for the server; the UI is on
+http://localhost:4200). Stop the built-in `scheduler` first (`docker compose stop scheduler`).
+`prefect-scheduler` is the platform Dockerfile built with the `prefect` extra
+(`PEYTO_EXTRAS` build argument; the platform image has no Prefect and never imports it). It uses
+the same key as the built-in scheduler (`PEYTO_SCHEDULER_KEY` or the key file in the
+`schedulerdata` volume). On start it reads `GET /v1/schedules` and serves one deployment per
+rule named `<spec>--<rule>`: a cron rule runs on its own cron and time zone, an `on: period`
+rule polls every `PEYTO_PREFECT_POLL_SECONDS` (60) and plans the last two polls. Each flow run
+calls the same planner and `post_chain` as one built-in tick for that rule, so RET-5 and the
+idempotency are unchanged; a run fails and is retried (twice, 30 s apart) when the API is
+unavailable. Outside Compose: `pip install 'peyto[prefect]'`, set `PREFECT_API_URL` and run
+`peyto-scheduler-prefect`.
+
 **Cron instead of the loop.** Any scheduler that makes the same calls works: one crontab line per
 rule of `GET /v1/schedules`, for example
 `* * * * * curl -fsS -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d "{\"spec\":\"s\",\"steps\":[\"predict\"],\"scheduled_at\":\"$(date -u +\%FT\%TZ)\"}" http://api:8000/v1/chains`
 for an `on: period` rule (a minute tick; the API turns each tick into at most one chain per period)
-and the rule's own cron expression for a `cron` rule. Cron does not catch up after downtime;
-run `peyto-scheduler --backfill` for the gap. A Prefect deployment per rule that calls the same
-`POST /v1/chains` is the optional third form.
+and the rule's own cron expression for a `cron` rule.
 
 ## Lineage (OpenLineage, Marquez)
 
