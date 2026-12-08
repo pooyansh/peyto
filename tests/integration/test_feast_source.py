@@ -121,3 +121,14 @@ def test_values_older_than_ten_years_are_still_read(
     load_feast_observations(features_conns["loader"], rows, old)
     got = feast_source_for("feature_reader").history(DATASET, start=None, end=T0 + DAY, as_of=KNOWN)
     assert got.column("y").to_pylist() == [7.0]
+
+
+def test_offline_queries_run_read_only_even_for_a_login_that_can_write(
+    feast_source_for: Callable[..., FeastFeatureSource],
+) -> None:
+    source = feast_source_for("feature_loader")
+    with source._read_only() as conn, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        conn.execute(
+            "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
+            " VALUES ('x', 't', 1, now())"
+        )

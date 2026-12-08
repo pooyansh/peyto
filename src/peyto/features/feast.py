@@ -90,7 +90,8 @@ class FeastFeatureSource:
 
     def _read_only(self) -> psycopg.Connection[Any]:
         conn = self._connect()
-        conn.read_only = True
+        # conn.read_only is ignored on an autocommit connection, so set the session default.
+        conn.execute("SET default_transaction_read_only = on")
         return conn
 
     def _series(self, conn: psycopg.Connection[Any], table: sql.SQL, as_of: datetime) -> list[str]:
