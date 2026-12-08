@@ -392,6 +392,25 @@ def test_history_duplicate_series_ds_rejected() -> None:
         make(history=table)
 
 
+def test_history_duplicate_subdaily_shows_time_in_message() -> None:
+    """On sub-daily grids, duplicates on the same day should show different times in error."""
+    ds = [
+        datetime(2026, 12, 6, 10, 10, tzinfo=UTC),
+        datetime(2026, 12, 6, 10, 20, tzinfo=UTC),
+        datetime(2026, 12, 6, 10, 10, tzinfo=UTC),  # duplicate
+        datetime(2026, 12, 6, 10, 20, tzinfo=UTC),  # duplicate
+    ]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", "a", "a", "a"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, 2.0, 3.0, 4.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match=r"duplicate.*10:10:00.*10:20:00"):
+        make(history=table)
+
+
 def test_history_valid_large_table_is_fast() -> None:
     """1M rows should validate in well under 1 second (vectorised pyarrow compute)."""
     import time

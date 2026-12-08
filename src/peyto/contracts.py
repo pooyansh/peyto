@@ -67,8 +67,14 @@ class ForecastInputs:
 
     ``origin`` and ``targets`` are normalised to UTC on construction.
 
+    History rules:
+    - ``series_id`` must be string-typed with no nulls
+    - ``y`` must be float-typed with no nulls (missing values are absent rows)
+    - ``(series_id, ds)`` pairs must be unique
+
     Raises:
-        ValueError: On naive datetimes, malformed history, bad targets/steps or unknown tz.
+        ValueError: On naive datetimes, malformed history, bad targets/steps, unknown tz,
+            or history hygiene violations (see rules above).
         LeakageError: If any history row is after the origin.
     """
 
@@ -179,14 +185,17 @@ def _check_unique_series_ds(table: pa.Table) -> None:
     # Sort for deterministic output
     order = pc.sort_indices(dup_keys, sort_keys=[("series_id", "ascending"), ("ds", "ascending")])
     dup_keys = dup_keys.take(order)
-    sids = dup_keys["series_id"].to_pylist()
-    ds_vals = dup_keys["ds"].to_pylist()
+    total = dup_keys.num_rows
+    # Slice to first _MAX_REPORTED before converting to Python
+    shown_keys = dup_keys.slice(0, _MAX_REPORTED)
+    sids = shown_keys["series_id"].to_pylist()
+    ds_vals = shown_keys["ds"].to_pylist()
     pairs = []
     for sid, ds in zip(sids, ds_vals, strict=True):
-        ds_str = ds.strftime("%Y-%m-%d") if ds is not None and hasattr(ds, "strftime") else str(ds)
+        ds_str = ds.isoformat() if ds is not None and hasattr(ds, "isoformat") else str(ds)
         pairs.append(f"({sid}, {ds_str})")
-    shown = ", ".join(pairs[:_MAX_REPORTED])
-    more = f" (+{len(pairs) - _MAX_REPORTED} more)" if len(pairs) > _MAX_REPORTED else ""
+    shown = ", ".join(pairs)
+    more = f" (+{total - _MAX_REPORTED} more)" if total > _MAX_REPORTED else ""
     raise ValueError(f"history has duplicate (series_id, ds) pairs: {shown}{more}")
 
 
