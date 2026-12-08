@@ -26,7 +26,9 @@ __all__ = [
     "BacktestResult",
     "Champion",
     "benchmark_season",
+    "predict_benchmark",
     "run_backtest",
+    "shortest_series",
 ]
 
 log = logging.getLogger(__name__)
@@ -90,8 +92,8 @@ def benchmark_season(params: Mapping[str, Any], grid: TimeGrid, first_origin: da
     return max(1, len(grid.periods(to_utc(first_origin) - WEEK, to_utc(first_origin))))
 
 
-def _shortest_series(history: pa.Table, origin: datetime) -> int:
-    """Rows of the shortest series up to ``origin`` (a season cannot exceed it)."""
+def shortest_series(history: pa.Table, origin: datetime) -> int:
+    """Rows of the shortest series up to ``origin`` (a season cannot exceed it); 1 when empty."""
     known = history.filter(pc.less_equal(history["ds"], pa.scalar(origin, TS_UTC)))
     counts = known.group_by("series_id").aggregate([("ds", "count")])["ds_count"]
     return int(pc.min(counts).as_py() or 1)
@@ -103,9 +105,10 @@ def _predict_candidate(
     return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
 
 
-def _predict_benchmark(
+def predict_benchmark(
     benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs, season: Any
 ) -> pa.Table:
+    """The seasonal-naive benchmark's forecast table for ``inputs`` (no fit needed)."""
     model = build_plugin(benchmark, {"season_length": season})
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
@@ -171,7 +174,7 @@ def _walk_origins(
             history=history,
         )
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
-        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs, season))
+        forecasts["benchmark"].append(predict_benchmark(benchmark, spec, inputs, season))
         if champion is not None:
             try:
                 forecasts["champion"].append(_predict_champion(champion, spec, inputs))
@@ -231,7 +234,7 @@ def run_backtest(
 
     season = benchmark_season(spec.model.params, grid, origins[0])
     if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
-        season = min(season, _shortest_series(history, origins[0]))
+        season = min(season, shortest_series(history, origins[0]))
     walk = _walk_origins(
         spec,
         grid,

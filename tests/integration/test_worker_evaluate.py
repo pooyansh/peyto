@@ -212,3 +212,24 @@ def test_evaluate_records_per_origin_skill_and_how_much_of_the_origin_has_mature
     _evaluate(env, AS_OF_C)
     later = _origin_skill(env)[(ORIGIN_2, AS_OF_C)]
     assert later["fully_matured"] and later["matured_cells"] == 10 * N_SERIES
+
+
+def test_evaluate_only_scores_and_benchmarks_origins_that_are_not_fully_scored(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.worker.handlers import evaluate
+
+    benchmarked: list[list[datetime]] = []
+    real = evaluate._benchmark_table
+
+    def spy(spec: Any, grid: Any, ctx: Any, history: Any, origins: Any, as_of: Any) -> Any:
+        benchmarked.append(list(origins))
+        return real(spec, grid, ctx, history, origins, as_of)
+
+    monkeypatch.setattr(evaluate, "_benchmark_table", spy)
+    _evaluate(env, AS_OF_A)
+    _evaluate(env, AS_OF_B)
+    assert benchmarked == [[ORIGIN_1, ORIGIN_2], [ORIGIN_2]]  # origin 1 matured fully at A
+    _evaluate(env, AS_OF_C)
+    _evaluate(env, AS_OF_C + timedelta(hours=1))  # everything is fully scored by now
+    assert benchmarked == [[ORIGIN_1, ORIGIN_2], [ORIGIN_2], [ORIGIN_2]]
