@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 import psycopg
 import pyarrow as pa
 
+from peyto.features.keys import target_key
 from peyto.features.port import observation_table
 
-__all__ = ["PostgresFeatureSource", "load_observations"]
+__all__ = ["PostgresFeatureSource", "load_feast_observations", "load_observations"]
 
 _HISTORY_SQL = """
 SELECT DISTINCT ON (series_id, ds) series_id, ds, y
@@ -29,6 +30,11 @@ _INSERT_SQL = (
     "VALUES (%s, %s, %s, %s, %s)"
 )
 
+
+_FEAST_INSERT_SQL = (
+    "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
+    " VALUES (%s, %s, %s, %s)"
+)
 
 _T = TypeVar("_T")
 
@@ -106,6 +112,10 @@ class PostgresFeatureSource:
 
         return self._read(fetch)
 
+    def materialize(self, end: datetime) -> Mapping[str, Any]:
+        """See FeatureSource.materialize: nothing to do for a plain source."""
+        return {"materialize": "noop: plain feature source"}
+
 
 def load_observations(
     conn: psycopg.Connection[Any],
@@ -137,4 +147,31 @@ def load_observations(
     ]
     with conn.cursor() as cur:
         cur.executemany(_INSERT_SQL, rows)
+    return len(rows)
+
+
+def load_feast_observations(
+    conn: psycopg.Connection[Any], table: pa.Table, loaded_at: datetime
+) -> int:
+    """Insert observations (series_id, ds, y) into the Feast offline table as new rows.
+
+    ``event_timestamp`` is the knowledge time (``loaded_at``) and ``target_ts`` the period start
+    as the ISO-8601 UTC join key (see :func:`peyto.features.keys.target_key`).
+
+    Args:
+        conn: Connection with INSERT on features.target_values.
+        table: Observations with columns series_id, ds, y.
+        loaded_at: When the values became known.
+
+    Returns:
+        Number of rows inserted.
+    """
+    sids: list[Any] = table.column("series_id").to_pylist()
+    stamps: list[Any] = table.column("ds").to_pylist()
+    values: list[Any] = table.column("y").to_pylist()
+    rows = [
+        (sid, target_key(ds), y, loaded_at) for sid, ds, y in zip(sids, stamps, values, strict=True)
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(_FEAST_INSERT_SQL, rows)
     return len(rows)

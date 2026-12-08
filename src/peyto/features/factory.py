@@ -61,21 +61,10 @@ def _feast(env: Mapping[str, str]) -> FeatureSource:
     from peyto.feast_repo.config import DsnParts, repo_config
     from peyto.features.feast import FeastFeatureSource
 
-    try:
-        parts = DsnParts.from_env(env)
-    except KeyError as exc:
-        raise ValueError(f"{exc.args[0]} is not set") from exc
+    parts = DsnParts.from_env(env)
 
     def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=parts.host,
-            port=parts.port,
-            dbname=parts.database,
-            user=parts.user,
-            password=parts.password,
-            sslmode=parts.sslmode,
-            autocommit=True,
-        )
+        return psycopg.connect(**parts.connect_kwargs(), autocommit=True)
 
     connect().close()
     return FeastFeatureSource(FeatureStore(config=repo_config(parts)), connect)

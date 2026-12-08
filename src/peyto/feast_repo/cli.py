@@ -22,8 +22,8 @@ def main() -> int:
 
     try:
         parts = DsnParts.from_env()
-    except KeyError as exc:
-        print(f"peyto-feast-apply: {exc.args[0]} is not set", file=sys.stderr)
+    except ValueError as exc:
+        print(f"peyto-feast-apply: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     apply_repo(FeatureStore(config=repo_config(parts)))
     print("peyto-feast-apply: applied")

@@ -16,9 +16,10 @@ from peyto.experiment._spec import SpecLike, resolve_grid, resolve_spec
 from peyto.features import FeatureSource
 from peyto.features.factory import build_feature_source
 from peyto.metrics import summarize
+from peyto.plugins.discovery import discover_plugins
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid
-from peyto.worker.backtest_core import BacktestResult, run_backtest
+from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, run_backtest
 from peyto.worker.specs import plugin_class
 
 __all__ = ["LocalBacktest", "backtest_local", "summary_by_h", "with_params"]
@@ -92,9 +93,15 @@ def backtest_local(
         ValueError: If there is no history or nothing matured to score.
     """
     resolved = with_params(resolve_spec(spec), params)
-    cls = plugin_cls if plugin_cls is not None else plugin_class(resolved)
+    plugins = discover_plugins()
+    cls = plugin_cls if plugin_cls is not None else plugin_class(resolved, plugins)
     feeds = source if source is not None else build_feature_source()
     result = run_backtest(
-        resolved, resolve_grid(resolved, grid), feeds, cls, as_of or datetime.now(UTC)
+        resolved,
+        resolve_grid(resolved, grid),
+        feeds,
+        cls,
+        as_of or datetime.now(UTC),
+        benchmark_cls=plugins[BENCHMARK_PLUGIN],
     )
     return LocalBacktest(result=result, by_h=summary_by_h(result), spec=resolved)

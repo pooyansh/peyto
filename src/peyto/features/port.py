@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 import pyarrow as pa
 
@@ -63,4 +63,12 @@ class FeatureSource(Protocol):
 
     def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
         """Distinct series ids known at as_of, sorted."""
+        ...
+
+    def materialize(self, end: datetime) -> Mapping[str, Any]:
+        """Make values known up to ``end`` available for online serving.
+
+        Returns:
+            Entries for the job's run manifest. Plain sources have nothing to do and say so.
+        """
         ...

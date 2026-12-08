@@ -8,8 +8,8 @@ that is the time the value became known.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -19,7 +19,8 @@ from feast import FeatureStore
 from feast.errors import FeatureViewNotFoundException
 from psycopg import sql
 
-from peyto.features.port import OBSERVATION_SCHEMA, observation_table
+from peyto.features.keys import parse_target_key, target_key
+from peyto.features.port import OBSERVATION_SCHEMA
 
 __all__ = ["FeastFeatureSource"]
 
@@ -44,9 +45,17 @@ class FeastFeatureSource:
     def __init__(self, store: FeatureStore, connect: Callable[[], psycopg.Connection[Any]]) -> None:
         self._store = store
         self._connect = connect
+        self._tables: dict[str, sql.SQL] = {}
 
     def _table(self, dataset: str) -> sql.SQL | None:
-        """The offline table behind a feature view, or None when the view is unknown."""
+        """The offline table behind a feature view, or None when the view is unknown.
+
+        Known views are memoized per instance; an unknown one is looked up again, so a view
+        applied later is found.
+        """
+        cached = self._tables.get(dataset)
+        if cached is not None:
+            return cached
         try:
             view = self._store.get_feature_view(dataset)
         except FeatureViewNotFoundException:
@@ -54,14 +63,26 @@ class FeastFeatureSource:
         source = view.batch_source
         if source is None:
             return None
-        return sql.SQL(source.get_table_query_string())
+        table = sql.SQL(source.get_table_query_string())
+        self._tables[dataset] = table
+        return table
 
-    def _query(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
-        with self._connect() as conn:
-            conn.read_only = True
-            with conn.cursor() as cur:
-                cur.execute(query, params)
-                return cur.fetchall()
+    @staticmethod
+    def _query(
+        conn: psycopg.Connection[Any], query: sql.Composed, params: Sequence[Any]
+    ) -> list[tuple[Any, ...]]:
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchall()
+
+    def _read_only(self) -> psycopg.Connection[Any]:
+        conn = self._connect()
+        conn.read_only = True
+        return conn
+
+    def _series(self, conn: psycopg.Connection[Any], table: sql.SQL, as_of: datetime) -> list[str]:
+        rows = self._query(conn, sql.SQL(_SERIES_SQL).format(table=table), [as_of])
+        return [r[0] for r in rows]
 
     def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
         """Distinct series ids with a value known at ``as_of``, sorted.
@@ -72,15 +93,49 @@ class FeastFeatureSource:
         table = self._table(dataset)
         if table is None:
             return ()
-        rows = self._query(sql.SQL(_SERIES_SQL).format(table=table), [as_of])
-        return tuple(r[0] for r in rows)
+        with self._read_only() as conn:
+            return tuple(self._series(conn, table, as_of))
 
     def _candidate_periods(
-        self, table: sql.SQL, start: datetime | None, end: datetime, as_of: datetime
+        self,
+        conn: psycopg.Connection[Any],
+        table: sql.SQL,
+        start: datetime | None,
+        end: datetime,
+        as_of: datetime,
     ) -> list[datetime]:
         query = sql.SQL(_PERIODS_SQL).format(table=table)
-        rows = self._query(query, [as_of, end, start, start])
-        return [datetime.fromisoformat(r[0]) for r in rows]
+        rows = self._query(conn, query, [as_of, end, start, start])
+        return [parse_target_key(r[0]) for r in rows]
+
+    def _resolve_entities(
+        self,
+        table: sql.SQL,
+        *,
+        start: datetime | None,
+        end: datetime,
+        as_of: datetime,
+        series: Sequence[str] | None,
+        periods: Sequence[datetime] | None,
+    ) -> tuple[list[str], list[str]]:
+        """Series ids and sorted join keys to read; the database is only opened if needed."""
+        if series is not None and periods is not None:
+            return list(series), self._keys(self._clip(periods, start, end))
+        with self._read_only() as conn:
+            ids = list(series) if series is not None else self._series(conn, table, as_of)
+            if periods is None:
+                wanted = self._candidate_periods(conn, table, start, end, as_of)
+            else:
+                wanted = self._clip(periods, start, end)
+        return ids, self._keys(wanted)
+
+    @staticmethod
+    def _keys(periods: Sequence[datetime]) -> list[str]:
+        return sorted({target_key(p) for p in periods})
+
+    @staticmethod
+    def _clip(periods: Sequence[datetime], start: datetime | None, end: datetime) -> list[datetime]:
+        return [p for p in periods if p <= end and (start is None or p >= start)]
 
     def history(
         self,
@@ -104,35 +159,41 @@ class FeastFeatureSource:
         table = self._table(dataset)
         if table is None:
             return OBSERVATION_SCHEMA.empty_table()
-        if periods is None:
-            wanted = self._candidate_periods(table, start, end, as_of)
-        else:
-            wanted = [p for p in periods if p <= end and (start is None or p >= start)]
-        ids = list(series) if series is not None else list(self.series(dataset, as_of=as_of))
-        if not ids or not wanted:
-            return OBSERVATION_SCHEMA.empty_table()
-        keys = sorted({p.astimezone(UTC).isoformat() for p in wanted})
-        entity_df = pd.DataFrame(
-            [(sid, ts) for sid in ids for ts in keys], columns=["entity_id", "target_ts"]
+        ids, keys = self._resolve_entities(
+            table, start=start, end=end, as_of=as_of, series=series, periods=periods
         )
+        if not ids or not keys:
+            return OBSERVATION_SCHEMA.empty_table()
+        entity_df = pd.MultiIndex.from_product(
+            [ids, keys], names=["entity_id", "target_ts"]
+        ).to_frame(index=False)
         entity_df["event_timestamp"] = pd.Timestamp(as_of)
         # Feast drops its feast_entity_df_* upload table once the frame is materialized
         # (to_df); test_reads_leave_no_entity_frame_tables guards that.
         job = self._store.get_historical_features(
             entity_df=entity_df, features=[f"{dataset}:{_FEATURE}"]
         )
-        frame = job.to_df()
-        frame = frame.dropna(subset=[_FEATURE])
+        frame = job.to_df().dropna(subset=[_FEATURE])
         if frame.empty:
             return OBSERVATION_SCHEMA.empty_table()
-        stamps = [datetime.fromisoformat(t).astimezone(UTC) for t in frame["target_ts"]]
-        out = observation_table(frame["entity_id"].tolist(), stamps, frame[_FEATURE].tolist())
+        observed = pd.DataFrame(
+            {
+                "series_id": frame["entity_id"],
+                "ds": pd.to_datetime(frame["target_ts"], utc=True),
+                "y": frame[_FEATURE],
+            }
+        )
+        out = pa.Table.from_pandas(observed, schema=OBSERVATION_SCHEMA, preserve_index=False)
         return out.sort_by([("series_id", "ascending"), ("ds", "ascending")])
 
-    def materialize(self, end: datetime) -> None:
+    def materialize(self, end: datetime) -> Mapping[str, Any]:
         """Load values known up to ``end`` into the online store, from the last materialized end.
 
         Feast tracks the materialized interval per feature view, so a repeat call with nothing
         new written since is a no-op.
+
+        Returns:
+            Manifest entries: ``materialized_to`` (``end`` as ISO-8601).
         """
         self._store.materialize_incremental(end_date=end)
+        return {"materialized_to": end.isoformat()}

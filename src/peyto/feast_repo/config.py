@@ -37,16 +37,37 @@ class DsnParts:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> DsnParts:
-        """Read FEAST_PG_HOST/PORT/DB/USER/PW (the names feature_store.yaml expands)."""
+        """Read FEAST_PG_HOST/PORT/DB/USER/PW (the names feature_store.yaml expands).
+
+        Raises:
+            ValueError: If FEAST_PG_HOST, FEAST_PG_DB or FEAST_PG_USER is not set.
+        """
         e = os.environ if env is None else env
+
+        def required(name: str) -> str:
+            if name not in e:
+                raise ValueError(f"{name} is not set")
+            return e[name]
+
         return cls(
-            host=e["FEAST_PG_HOST"],
+            host=required("FEAST_PG_HOST"),
             port=int(e.get("FEAST_PG_PORT", DEFAULT_PORT)),
-            database=e["FEAST_PG_DB"],
-            user=e["FEAST_PG_USER"],
+            database=required("FEAST_PG_DB"),
+            user=required("FEAST_PG_USER"),
             password=e.get("FEAST_PG_PW", ""),
             sslmode=e.get("FEAST_PG_SSLMODE", DEFAULT_SSLMODE),
         )
+
+    def connect_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for ``psycopg.connect`` to this database."""
+        return {
+            "host": self.host,
+            "port": self.port,
+            "dbname": self.database,
+            "user": self.user,
+            "password": self.password,
+            "sslmode": self.sslmode,
+        }
 
     def sqlalchemy_url(self) -> str:
         """SQLAlchemy URL (psycopg 3 driver) used by the SQL registry."""
@@ -61,14 +82,9 @@ class DsnParts:
 
 def repo_config(dsn_parts: DsnParts) -> RepoConfig:
     """RepoConfig: SQL registry, Postgres offline and online stores, one database."""
-    conn: dict[str, Any] = {
-        "host": dsn_parts.host,
-        "port": dsn_parts.port,
-        "database": dsn_parts.database,
-        "user": dsn_parts.user,
-        "password": dsn_parts.password,
-        "sslmode": dsn_parts.sslmode,
-    }
+    conn = dsn_parts.connect_kwargs()
+    # Feast's store configs call the database "database"; psycopg calls it "dbname".
+    conn["database"] = conn.pop("dbname")
     return RepoConfig(
         project=PROJECT,
         provider="local",

@@ -11,6 +11,7 @@ from peyto.contracts import ForecastInputs
 from peyto.experiment._spec import SpecLike, resolve_grid, resolve_spec
 from peyto.features import FeatureSource
 from peyto.features.factory import build_feature_source
+from peyto.features.keys import target_key
 from peyto.timegrid import TimeGrid, period_starting, target_periods, to_utc
 from peyto.worker.inputs import build_inputs as worker_build_inputs
 from peyto.worker.inputs import training_window
@@ -62,12 +63,13 @@ def entity_frame(
     if not knowledge:
         return pd.DataFrame(columns=ENTITY_COLUMNS)
     ids = feeds.series(resolved.data.target.feature_view, as_of=max(knowledge.values()))
-    rows = [
-        (sid, origin, step, target.start.isoformat(), when)
-        for origin, when in knowledge.items()
-        for sid in ids
-        for step, target in enumerate(target_periods(the_grid, origin, steps, gap), gap + 1)
-    ]
+    rows: list[tuple[str, datetime, int, str, datetime]] = []
+    for origin, when in knowledge.items():
+        targets = [
+            (step, target_key(target.start))
+            for step, target in enumerate(target_periods(the_grid, origin, steps, gap), gap + 1)
+        ]
+        rows.extend((sid, origin, step, key, when) for sid in ids for step, key in targets)
     return pd.DataFrame(rows, columns=ENTITY_COLUMNS)
 
 
