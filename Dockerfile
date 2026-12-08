@@ -9,12 +9,14 @@ WORKDIR /app
 # Dependencies first so source edits do not invalidate this layer.
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project \
-    --extra api --extra console --extra worker --extra monitor --extra mlflow --extra feast
+    --extra api --extra console --extra worker --extra monitor --extra mlflow --extra feast \
+    --extra lineage
 
 COPY src ./src
 COPY db ./db
 RUN uv sync --frozen --no-dev \
     --extra api --extra console --extra worker --extra monitor --extra mlflow --extra feast \
+    --extra lineage \
     && useradd --system --create-home --uid 10001 peyto \
     && mkdir -p /var/lib/peyto/work && chown peyto /var/lib/peyto/work
 
