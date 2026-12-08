@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import astuple, dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -10,7 +11,7 @@ import psycopg
 import pyarrow as pa
 from psycopg.types.json import Jsonb
 
-__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "PostgresSink"]
+__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "OriginSkill", "PostgresSink"]
 
 ACCURACY_COLUMNS = (
     "spec",
@@ -37,6 +38,11 @@ _MERGE = (
     f"INSERT INTO monitoring.accuracy ({_COLS}) SELECT {_COLS} FROM accuracy_batch"
     " ON CONFLICT DO NOTHING"
 )
+_ORIGIN_SKILL_SQL = (
+    "INSERT INTO monitoring.origin_skill (spec, origin, model_version, as_of, skill,"
+    " matured_cells, total_cells, fully_matured, job_id)"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING"
+)
 _CHECK_SQL = (
     "INSERT INTO monitoring.data_checks (spec, check_name, key, value, as_of, details)"
     " VALUES (%s, %s, %s, %s, %s, %s)"
@@ -45,6 +51,26 @@ _HEARTBEAT_SQL = (
     "INSERT INTO monitoring.heartbeats (component, at, details) VALUES (%s, now(), %s)"
     " ON CONFLICT (component) DO UPDATE SET at = EXCLUDED.at, details = EXCLUDED.details"
 )
+
+
+@dataclass(frozen=True)
+class OriginSkill:
+    """One ``monitoring.origin_skill`` row: a model version's skill on one origin at ``as_of``.
+
+    ``fully_matured`` is true when every cell of the origin (all series, all horizons) had
+    matured at ``as_of``; ``skill`` is None when it cannot be computed (no benchmark, no
+    actuals).
+    """
+
+    spec: str
+    origin: datetime
+    model_version: int
+    as_of: datetime
+    skill: float | None
+    matured_cells: int
+    total_cells: int
+    fully_matured: bool
+    job_id: str
 
 
 @runtime_checkable
@@ -58,6 +84,11 @@ class MetricsSink(Protocol):
         Returns:
             The number of rows newly written.
         """
+        ...
+
+    def write_origin_skills(self, rows: Sequence[OriginSkill]) -> None:
+        """Append per-origin skill rows; ones whose ``(spec, origin, model_version, as_of)``
+        exists are skipped."""
         ...
 
     def write_data_check(
@@ -125,6 +156,12 @@ class PostgresSink:
                     cur.execute("DROP TABLE accuracy_batch")
         return written
 
+    def write_origin_skills(self, rows: Sequence[OriginSkill]) -> None:
+        if not rows:
+            return
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.executemany(_ORIGIN_SKILL_SQL, [astuple(r) for r in rows])
+
     def write_data_check(
         self,
         spec: str,
@@ -148,6 +185,7 @@ class InMemorySink:
 
     def __init__(self) -> None:
         self.accuracy: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.origin_skills: dict[tuple[Any, ...], OriginSkill] = {}
         self.data_checks: list[dict[str, Any]] = []
         self.heartbeats: dict[str, dict[str, Any]] = {}
 
@@ -160,6 +198,10 @@ class InMemorySink:
                 self.accuracy[key] = record
                 written += 1
         return written
+
+    def write_origin_skills(self, rows: Sequence[OriginSkill]) -> None:
+        for r in rows:
+            self.origin_skills.setdefault((r.spec, r.origin, r.model_version, r.as_of), r)
 
     def write_data_check(
         self,

@@ -8,7 +8,6 @@ registry and each feature source (Postgres table, Feast), on a daily market grid
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -475,29 +474,19 @@ def _inject_decayed_evaluations(sl: Slice, as_of: datetime) -> None:
     """Three evaluated origins (the published one and the two before) with skill < 0.
 
     The synthetic series cannot make a model genuinely lose to seasonal-naive, so the skill is
-    written the way the evaluate handler records it, in the manifest of a later evaluate run.
+    written the way the evaluate handler records it, in ``monitoring.origin_skill`` (version 1
+    is the champion; the published origin is re-scored by a later run).
     """
     earlier = previous_periods(sl.grid, sl.origin, 2)
     assert earlier is not None
     origins = [p.start for p in earlier] + [sl.origin]
-    manifest = {"skill_vs_snaive_by_origin": {o.isoformat(): DECAY_SKILL for o in origins}}
-    job = (
-        sl.db["super"]
-        .execute(
-            "INSERT INTO core.jobs"
-            " (queue, kind, spec_name, origin, state, attempts, idempotency_key)"
-            " VALUES ('monitoring', 'evaluate', %s, %s, 'SUCCEEDED', 1, gen_random_uuid()::text)"
-            " RETURNING id",
-            (sl.name, sl.origin),
+    for origin in origins:
+        sl.db["super"].execute(
+            "INSERT INTO monitoring.origin_skill (spec, origin, model_version, as_of, skill,"
+            " matured_cells, total_cells, fully_matured, job_id)"
+            " VALUES (%s, %s, 1, %s, %s, 10, 10, true, gen_random_uuid())",
+            (sl.name, origin, as_of + timedelta(minutes=1), DECAY_SKILL),
         )
-        .fetchone()
-    )
-    assert job is not None
-    sl.db["super"].execute(
-        "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, outcome, manifest)"
-        " VALUES (%s, 1, 'decay-test', %s, 'SUCCEEDED', %s)",
-        (job[0], as_of + timedelta(minutes=1), json.dumps(manifest)),
-    )
 
 
 def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_promotes(

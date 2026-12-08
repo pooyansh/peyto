@@ -45,7 +45,7 @@ def _origin(i: int) -> datetime:
 def clean(db: Db) -> Iterator[Db]:
     db["super"].execute(
         "TRUNCATE core.spec_versions, core.specs, core.calendars, core.promotions,"
-        " monitoring.data_checks CASCADE"
+        " monitoring.data_checks, monitoring.origin_skill CASCADE"
     )
     yield db
 
@@ -62,26 +62,22 @@ def _register(db: Db, *rules: dict[str, Any]) -> None:
     )
 
 
-def _evaluated(db: Db, skills: dict[int, float | None], *, as_of: datetime = AT) -> None:
-    """One SUCCEEDED evaluate run whose manifest scores origins ``_origin(i)``."""
-    job = (
-        db["super"]
-        .execute(
-            "INSERT INTO core.jobs"
-            " (queue, kind, spec_name, origin, state, attempts, idempotency_key)"
-            " VALUES ('monitoring', 'evaluate', %s, %s, 'SUCCEEDED', 1, gen_random_uuid()::text)"
-            " RETURNING id",
-            (SPEC, as_of),
+def _evaluated(
+    db: Db,
+    skills: dict[int, float | None],
+    *,
+    as_of: datetime = AT,
+    version: int = 1,
+    matured: bool = True,
+) -> None:
+    """What an evaluate run at ``as_of`` records for origins ``_origin(i)`` of ``version``."""
+    for i, skill in skills.items():
+        db["super"].execute(
+            "INSERT INTO monitoring.origin_skill (spec, origin, model_version, as_of, skill,"
+            " matured_cells, total_cells, fully_matured, job_id)"
+            " VALUES (%s, %s, %s, %s, %s, %s, 10, %s, gen_random_uuid())",
+            (SPEC, _origin(i), version, as_of, skill, 10 if matured else 4, matured),
         )
-        .fetchone()
-    )
-    assert job is not None
-    manifest = {"skill_vs_snaive_by_origin": {_origin(i).isoformat(): v for i, v in skills.items()}}
-    db["super"].execute(
-        "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, outcome, manifest)"
-        " VALUES (%s, 1, 'w', %s, 'SUCCEEDED', %s)",
-        (job[0], as_of, json.dumps(manifest)),
-    )
 
 
 @pytest.fixture
@@ -143,6 +139,9 @@ def _decay(
     *,
     auto: bool = True,
 ) -> DecayRetrain:
+    if registry is None:
+        registry = FakeRegistry(versions=1)
+        registry.aliases["champion"] = 1
     return DecayRetrain(sink, connect, registry, auto_promotion=auto)
 
 
@@ -196,6 +195,41 @@ def test_decay_fires_only_after_n_consecutive_bad_origins(
     [(key, steps, purpose, submitted_by)] = _chains(clean)
     assert key == f"retrain:{SPEC}:full-on-decay:{_origin(3).isoformat()}"
     assert (steps, purpose, submitted_by) == (["backtest", "train"], "adhoc", "system:decay")
+
+
+def test_origins_forecast_by_a_replaced_champion_do_not_count(
+    clean: Db, sink: ReadableSink, api_connect: Any
+) -> None:
+    _register(clean, FULL)
+    registry = FakeRegistry(versions=2)
+    registry.aliases["champion"] = 2  # v1 was promoted over since its origins were scored
+    decay = _decay(sink, api_connect, registry)
+    _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3}, version=1)
+    decay.run_cycle(clean["monitor"], AT)
+    assert _chains(clean) == []
+
+    _evaluated(clean, {3: -0.4, 4: -0.4}, version=2)  # two origins of the new champion: not enough
+    decay.run_cycle(clean["monitor"], AT)
+    assert _chains(clean) == []
+
+    _evaluated(clean, {5: -0.4}, version=2)
+    decay.run_cycle(clean["monitor"], AT)
+    assert len(_chains(clean)) == 1
+
+
+def test_partially_matured_origins_do_not_count(
+    clean: Db, sink: ReadableSink, api_connect: Any
+) -> None:
+    _register(clean, FULL)
+    decay = _decay(sink, api_connect)
+    _evaluated(clean, {0: -0.2, 1: -0.1})
+    _evaluated(clean, {2: -0.3}, matured=False)  # only some horizons of origin 2 have actuals
+    decay.run_cycle(clean["monitor"], AT)
+    assert _chains(clean) == []
+
+    _evaluated(clean, {2: -0.3}, as_of=AT + timedelta(hours=1))  # now every horizon has matured
+    decay.run_cycle(clean["monitor"], AT)
+    assert len(_chains(clean)) == 1
 
 
 def test_the_chain_carries_the_rule_payload_and_the_train_waits_on_the_backtest(
@@ -371,7 +405,8 @@ def _retrain_once(
     db: Db, sink: ReadableSink, connect: Any, registry: FakeRegistry, **kw: Any
 ) -> DecayRetrain:
     decay = _decay(sink, connect, registry, **kw)
-    _evaluated(db, {0: -0.2, 1: -0.1, 2: -0.3})
+    champion = registry.aliases.setdefault("champion", 1)
+    _evaluated(db, {0: -0.2, 1: -0.1, 2: -0.3}, version=champion)
     decay.run_cycle(db["monitor"], AT)
     _finish_retrain(db, 7)
     return decay
@@ -386,7 +421,7 @@ def test_auto_rule_promotes_when_the_gate_passes_and_audits_system_auto(
     decay = _retrain_once(clean, sink, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
-    assert registry.aliases == {"champion": 7}
+    assert registry.aliases == {"champion": 7, "previous_champion": 1}
     assert _promotions(clean) == [(AUTO_APPROVER, 7, "promote", "DONE", AUTO_APPROVER)]
     assert approvers == [AUTO_APPROVER]
     [done] = [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
@@ -405,7 +440,7 @@ def test_auto_rule_does_not_promote_when_the_gate_fails(
     decay = _retrain_once(clean, sink, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
-    assert registry.aliases == {}
+    assert registry.aliases == {"champion": 1}
     assert _promotions(clean) == []
     [row] = [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
     assert row["details"]["outcome"] == "gate_failed"
@@ -421,7 +456,7 @@ def test_flag_off_behaves_like_approve(
     decay = _retrain_once(clean, sink, api_connect, registry, auto=False)
 
     decay.run_cycle(clean["monitor"], AT)
-    assert registry.aliases == {} and _promotions(clean) == [] and approvers == []
+    assert registry.aliases == {"champion": 1} and _promotions(clean) == [] and approvers == []
     assert not [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
 
 
@@ -434,7 +469,7 @@ def test_approve_rule_never_auto_promotes(
     decay = _retrain_once(clean, sink, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
-    assert registry.aliases == {} and _promotions(clean) == [] and approvers == []
+    assert registry.aliases == {"champion": 1} and _promotions(clean) == [] and approvers == []
 
 
 def test_a_system_auto_promotion_can_be_rolled_back_with_the_usual_call(

@@ -1,7 +1,7 @@
--- Monitoring: scored accuracy, data checks, alerts and component heartbeats.
--- monitor_role appends accuracy and data checks (INSERT/SELECT only: no UPDATE/DELETE, so a
--- re-score at a later as_of is a new row, never an update), opens/resolves alerts and upserts
--- heartbeats (UPDATE on those two tables only). api_role and console_role read.
+-- Monitoring: scored accuracy, per-origin skill, data checks, alerts and component heartbeats.
+-- monitor_role appends accuracy, origin skill and data checks (INSERT/SELECT only: no
+-- UPDATE/DELETE, so a re-score at a later as_of is a new row, never an update), opens/resolves
+-- alerts and upserts heartbeats (UPDATE on those two tables only). api_role and console_role read.
 CREATE SCHEMA IF NOT EXISTS monitoring;
 
 CREATE TABLE monitoring.accuracy (
@@ -17,6 +17,24 @@ CREATE TABLE monitoring.accuracy (
   as_of         timestamptz NOT NULL,
   job_id        uuid        NOT NULL,
   PRIMARY KEY (spec, origin, model_version, series_id, ds, as_of)
+);
+
+-- One row per (spec, origin, model_version, as_of) of an evaluate run: the skill of that model
+-- version's forecasts of the origin against seasonal-naive, over the cells matured at as_of.
+-- fully_matured: every cell of the origin (all series, all horizons) had matured. The decay
+-- trigger counts only fully matured origins of the current champion's version; the latest as_of
+-- of an origin wins.
+CREATE TABLE monitoring.origin_skill (
+  spec          text        NOT NULL,
+  origin        timestamptz NOT NULL,
+  model_version int         NOT NULL,
+  as_of         timestamptz NOT NULL,
+  skill         float8,
+  matured_cells int         NOT NULL,
+  total_cells   int         NOT NULL,
+  fully_matured boolean     NOT NULL,
+  job_id        uuid        NOT NULL,
+  PRIMARY KEY (spec, origin, model_version, as_of)
 );
 
 CREATE TABLE monitoring.data_checks (
@@ -76,7 +94,8 @@ SELECT spec, model_version,
   FROM agg;
 
 GRANT USAGE ON SCHEMA monitoring TO monitor_role, api_role, console_role;
-GRANT SELECT, INSERT ON monitoring.accuracy, monitoring.data_checks TO monitor_role;
+GRANT SELECT, INSERT ON monitoring.accuracy, monitoring.origin_skill, monitoring.data_checks
+  TO monitor_role;
 GRANT SELECT, INSERT, UPDATE ON monitoring.alerts, monitoring.heartbeats TO monitor_role;
 GRANT USAGE ON SEQUENCE monitoring.data_checks_id_seq TO monitor_role;
 GRANT SELECT ON monitoring.accuracy_summary TO monitor_role;

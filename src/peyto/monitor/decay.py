@@ -3,8 +3,14 @@
 Trigger
     A retrain rule with ``on: {skill_below, for_origins}`` fires when the newest
     ``for_origins`` evaluated origins of its spec all have ``skill_vs_snaive`` below the
-    threshold. The skill per origin comes from the manifests of the ``evaluate`` runs (the
-    latest run that scored an origin wins); an origin without a skill never counts as bad.
+    threshold. The skill per origin comes from ``monitoring.origin_skill`` (written by the
+    ``evaluate`` runs; the latest run that scored an origin wins), and only origins that
+
+    * the current champion's version forecast (after a promotion the old model's origins no
+      longer count, so a fresh champion gets ``for_origins`` origins of its own), and
+    * have fully matured (every horizon of every series scored)
+
+    count. An origin without a skill never counts as bad.
 
 Action
     A chain ``[backtest, train]`` (purpose ``adhoc``) is created through the job queue as
@@ -49,7 +55,7 @@ from peyto.jobqueue.chains import create_chain
 from peyto.monitor.sink import MetricsSink
 from peyto.promotion import service
 from peyto.promotion.gate import evaluate as evaluate_gate
-from peyto.registry import ModelRegistry, VersionNotFound
+from peyto.registry import ALIAS_CHAMPION, ModelRegistry, VersionNotFound
 from peyto.registry.settings import FALSE_VALUES
 from peyto.specs import loading
 from peyto.specs.model import ForecastSpec, RetrainRule
@@ -80,10 +86,10 @@ LOOKBACK_DAYS = 14  # finished retrains older than this are not considered for p
 Skill = tuple[datetime, float | None]
 
 _SKILL_SQL = (
-    "SELECT o.key, o.value, r.as_of FROM core.runs r JOIN core.jobs j ON j.id = r.job_id,"
-    " jsonb_each(r.manifest -> 'skill_vs_snaive_by_origin') AS o"
-    " WHERE j.kind = 'evaluate' AND j.spec_name = %s AND r.outcome = 'SUCCEEDED'"
-    " AND jsonb_typeof(r.manifest -> 'skill_vs_snaive_by_origin') = 'object'"
+    "SELECT origin, skill FROM ("
+    " SELECT DISTINCT ON (origin) origin, skill, fully_matured FROM monitoring.origin_skill"
+    " WHERE spec = %s AND model_version = %s ORDER BY origin, as_of DESC) latest"
+    " WHERE fully_matured ORDER BY origin DESC LIMIT %s"
 )
 _CHAIN_EXISTS_SQL = "SELECT 1 FROM core.chains WHERE idempotency_key = %s"
 _IN_FLIGHT_SQL = (
@@ -112,18 +118,17 @@ def auto_promotion_enabled(env: Mapping[str, str] | None = None) -> bool:
     return source.get(AUTO_PROMOTION_ENV, "1").strip().lower() not in FALSE_VALUES
 
 
-def recent_origin_skills(conn: psycopg.Connection[Any], spec: str, n: int) -> list[Skill]:
-    """The ``n`` newest evaluated origins of ``spec`` with their skill, newest first.
+def recent_origin_skills(
+    conn: psycopg.Connection[Any], spec: str, model_version: int, n: int
+) -> list[Skill]:
+    """The ``n`` newest fully matured origins ``model_version`` forecast, newest first.
 
-    Where several evaluate runs scored an origin, the one with the latest ``as_of`` counts.
+    Reads ``monitoring.origin_skill``; where several evaluate runs scored an origin, the one
+    with the latest ``as_of`` counts, and it only counts when every cell of the origin had
+    matured by then. An origin forecast by another model version is not the champion's.
     """
-    latest: dict[datetime, tuple[datetime, float | None]] = {}
-    for key, value, as_of in conn.execute(_SKILL_SQL, (spec,)).fetchall():
-        origin = to_utc(datetime.fromisoformat(key))
-        if origin not in latest or as_of > latest[origin][0]:
-            latest[origin] = (as_of, None if value is None else float(value))
-    newest = sorted(latest, reverse=True)[:n]
-    return [(origin, latest[origin][1]) for origin in newest]
+    rows = conn.execute(_SKILL_SQL, (spec, model_version, n)).fetchall()
+    return [(to_utc(origin), None if skill is None else float(skill)) for origin, skill in rows]
 
 
 def decayed(skills: list[Skill], skill_below: float, for_origins: int) -> bool:
@@ -177,7 +182,8 @@ class DecayRetrain:
         sink: Receives the ``retrain_*`` rows (``monitor_role``).
         connect_actions: Opens a connection as ``api_role`` (the control plane: chains, jobs and
             promotions); autocommit.
-        registry: Writable model registry for auto-promotion; None disables it.
+        registry: Writable model registry: names the champion whose origins count, and
+            auto-promotion moves its aliases.
         auto_promotion: Whether ``promotion: auto`` rules may promote (``PEYTO_AUTO_PROMOTION``).
     """
 
@@ -185,7 +191,7 @@ class DecayRetrain:
         self,
         sink: MetricsSink,
         connect_actions: Callable[[], psycopg.Connection[Any]],
-        registry: ModelRegistry | None = None,
+        registry: ModelRegistry,
         *,
         auto_promotion: bool = True,
     ) -> None:
@@ -231,13 +237,16 @@ class DecayRetrain:
             return
         self._submit(conn, version, spec, winner, now)
 
-    @staticmethod
-    def _fired(conn: psycopg.Connection[Any], spec: ForecastSpec) -> list[_Fired]:
+    def _fired(self, conn: psycopg.Connection[Any], spec: ForecastSpec) -> list[_Fired]:
+        name = spec.metadata.name
+        champion = self._registry.resolve(name, ALIAS_CHAMPION)
+        if champion is None:
+            return []
         fired: list[_Fired] = []
         for rule in spec.retrain or []:
             if rule.on is None:
                 continue
-            skills = recent_origin_skills(conn, spec.metadata.name, rule.on.for_origins)
+            skills = recent_origin_skills(conn, name, champion, rule.on.for_origins)
             if decayed(skills, rule.on.skill_below, rule.on.for_origins):
                 fired.append(_Fired(rule, skills[0][0]))
         return fired
@@ -307,7 +316,7 @@ class DecayRetrain:
         log.info("decay retrain %s/%s submitted: chain %s", name, fired.rule.name, result.chain_id)
 
     def _promote_finished(self, conn: psycopg.Connection[Any], now: datetime) -> None:
-        if not self._auto or self._registry is None:
+        if not self._auto:
             return
         rows = conn.execute(
             _UNPROMOTED_SQL, (f"{KEY_PREFIX}:", now, LOOKBACK_DAYS, CHECK_PROMOTION)

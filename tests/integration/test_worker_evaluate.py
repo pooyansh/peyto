@@ -39,6 +39,7 @@ AS_OF_B = ORIGIN + timedelta(minutes=150)  # matures period ends <= ORIGIN+90m
 LOAD_A = AS_OF_A - timedelta(minutes=1)
 LOAD_B = AS_OF_B - timedelta(minutes=1)
 LAST_ACTUAL_A = ORIGIN + timedelta(minutes=30)
+AS_OF_C = ORIGIN + timedelta(minutes=180)  # matures period ends <= ORIGIN+120m: all of origin 2
 N_A = (10 + 2) * N_SERIES  # all of origin 1 and the first two targets of origin 2
 N_B = 6 * N_SERIES  # origin 2's targets ORIGIN+30m .. ORIGIN+80m
 
@@ -189,3 +190,25 @@ def test_evaluate_without_a_sink_fails_with_a_message(env: Env) -> None:
     row = env.row(job_id)
     assert row["state"] == "FAILED"
     assert "sink" in row["error"]
+
+
+def _origin_skill(env: Env) -> dict[tuple[datetime, datetime], dict[str, Any]]:
+    """Rows of monitoring.origin_skill by (origin, as_of)."""
+    with env.db["super"].cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM monitoring.origin_skill WHERE spec = %s", (env.spec,))
+        return {(r["origin"], r["as_of"]): r for r in cur.fetchall()}
+
+
+def test_evaluate_records_per_origin_skill_and_how_much_of_the_origin_has_matured(env: Env) -> None:
+    job_id = _evaluate(env, AS_OF_A)
+    rows = _origin_skill(env)
+    first, second = rows[(ORIGIN_1, AS_OF_A)], rows[(ORIGIN_2, AS_OF_A)]
+    assert (first["matured_cells"], first["total_cells"]) == (10 * N_SERIES, 10 * N_SERIES)
+    assert first["fully_matured"] and first["model_version"] == 1 and first["job_id"] == job_id
+    assert isinstance(first["skill"], float)
+    assert (second["matured_cells"], second["total_cells"]) == (2 * N_SERIES, 10 * N_SERIES)
+    assert not second["fully_matured"]
+
+    _evaluate(env, AS_OF_C)
+    later = _origin_skill(env)[(ORIGIN_2, AS_OF_C)]
+    assert later["fully_matured"] and later["matured_cells"] == 10 * N_SERIES

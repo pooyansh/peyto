@@ -1,5 +1,11 @@
-"""Monitoring: accuracy scoring output, data checks, alerts and heartbeats."""
+"""Monitoring: scored accuracy, data checks, alerts and component heartbeats."""
 
-from peyto.monitor.sink import ACCURACY_COLUMNS, InMemorySink, MetricsSink, PostgresSink
+from peyto.monitor.sink import (
+    ACCURACY_COLUMNS,
+    InMemorySink,
+    MetricsSink,
+    OriginSkill,
+    PostgresSink,
+)
 
-__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "PostgresSink"]
+__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "OriginSkill", "PostgresSink"]

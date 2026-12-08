@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
@@ -23,7 +24,7 @@ from peyto.contracts import TS_UTC
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
-from peyto.monitor import ACCURACY_COLUMNS
+from peyto.monitor import ACCURACY_COLUMNS, OriginSkill
 from peyto.plugins.discovery import discover_plugins
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, to_utc
@@ -41,8 +42,7 @@ SELECT f.series_id, f.origin, f.ds, f.h, f.model_version, f.yhat
   FROM forecast.forecasts f
   JOIN forecast.published p
     ON p.spec = f.spec AND p.origin = f.origin AND p.job_id = f.job_id AND p.attempt = f.attempt
- WHERE f.spec = %s AND f.ds <= %s AND (%s::timestamptz IS NULL OR f.origin <= %s)
-   AND f.yhat IS NOT NULL
+ WHERE f.spec = %s AND (%s::timestamptz IS NULL OR f.origin <= %s) AND f.yhat IS NOT NULL
 """
 _SCORED_SQL = """
 SELECT DISTINCT ON (series_id, origin, model_version, ds) series_id, origin, model_version, ds, y
@@ -62,9 +62,9 @@ _Cell = tuple[str, datetime, int, datetime]  # series_id, origin, model_version,
 
 
 def _published_cells(
-    conn: psycopg.Connection[Any], spec: str, latest_ds: datetime, origin: datetime | None
+    conn: psycopg.Connection[Any], spec: str, origin: datetime | None
 ) -> list[tuple[Any, ...]]:
-    return conn.execute(_FORECAST_SQL, (spec, latest_ds, origin, origin)).fetchall()
+    return conn.execute(_FORECAST_SQL, (spec, origin, origin)).fetchall()
 
 
 def _matured(
@@ -135,6 +135,33 @@ def _skill_by_origin(
         value = summarize(scored.filter(mask), bench_scored.filter(bench_mask))["skill_vs_snaive"]
         out[key] = None if math.isnan(value) else value
     return out
+
+
+def _origin_skills(
+    rows: list[tuple[Any, ...]],
+    matured: list[tuple[Any, ...]],
+    skills: Mapping[str, float | None],
+    spec: str,
+    lease: Lease,
+) -> list[OriginSkill]:
+    """One row per origin with matured cells: its skill and how much of it has matured."""
+    total = Counter(r[1] for r in rows)
+    done = Counter(r[1] for r in matured)
+    version = {r[1]: r[4] for r in matured}
+    return [
+        OriginSkill(
+            spec=spec,
+            origin=origin,
+            model_version=version[origin],
+            as_of=lease.as_of,
+            skill=skills.get(to_utc(origin).isoformat()),
+            matured_cells=done[origin],
+            total_cells=total[origin],
+            fully_matured=done[origin] == total[origin],
+            job_id=str(lease.job.id),
+        )
+        for origin in sorted(done)
+    ]
 
 
 def _accuracy_rows(
@@ -211,7 +238,7 @@ def handle_evaluate(
     spec, grid, _ = load_job_spec(conn, job)
     name = spec.metadata.name
     data_lag = spec.time.data_lag
-    rows = _published_cells(conn, name, lease.as_of - data_lag, job.origin)
+    rows = _published_cells(conn, name, job.origin)
     matured = _matured(rows, grid, lease.as_of, data_lag)
     if not matured:
         _finish(conn, lease, 0, [], {})
@@ -238,4 +265,5 @@ def handle_evaluate(
     present = set(scored["origin"].to_pylist())
     scored_origins = [o for o in origins if o in present]
     skills = _skill_by_origin(scored, bench_scored, scored_origins)
+    ctx.sink.write_origin_skills(_origin_skills(rows, matured, skills, name, lease))
     _finish(conn, lease, written, scored_origins, skills)
