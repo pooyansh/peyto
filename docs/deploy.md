@@ -147,6 +147,58 @@ that is already champion is recorded `promoted` without promoting again. Run
 `GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
 Accuracy page read the scored forecasts.
 
+## Scheduler
+
+`peyto-scheduler` is the built-in scheduler and runs as the `scheduler` service of the default
+stack. It reads `GET /v1/schedules` and creates chains through `POST /v1/chains`, and does nothing
+else: no database, feature store or registry access (SCH-1 to SCH-4). It fires
+`on: period` rules at `period end + data_lag` of each period of the spec's grid, `cron` rules at
+their own times (in the spec's time zone), and the cron retrain rules as a `backtest` + `train`
+chain that carries the rule's strategy, window, budget and replay. It always sends the scheduled
+instant (`scheduled_at`), never "now"; the API derives the origin and collapses repeats, so a
+duplicate or replayed tick creates no new chain. When two retrain rules fall on the same instant,
+a `full` rule wins over an `incremental` one (RET-5) and the log shows the other as
+`superseded`. After downtime it catches up the missed instants of the last `--catch-up` (default
+1 h); a longer outage needs a backfill. A request is retried with backoff on a connection error
+or a 5xx answer, never on a 4xx (the fire is logged as rejected and skipped). The optional state
+file (`--state`, in the `schedulerdata` volume) only avoids re-sending; losing it is harmless.
+
+**Its API key.** The scheduler has its own key with the `service` role, which may create chains
+and nothing administrative. Create it once, after the API is up, and give it to the scheduler:
+
+```sh
+docker compose exec api peyto-api create-key --principal scheduler --roles service \
+  | docker compose exec -T scheduler sh -c 'umask 077; cat > /var/lib/peyto/scheduler/key'
+```
+
+The file is re-read on every tick, so no restart is needed; until a key exists the scheduler
+stays up and idle. Alternatively set `PEYTO_SCHEDULER_KEY` (for example in `.env`), which takes
+precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_FILE` at a secret mounted by your
+platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
+
+| Variable or option | Meaning |
+|---|---|
+| `--api`, `PEYTO_SCHEDULER_API` | API URL (compose: `http://api:8000`) |
+| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_FILE` | where the key comes from |
+| `--tick`, `PEYTO_SCHEDULER_TICK` | seconds between ticks (default `60s`) |
+| `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`) |
+| `--state`, `PEYTO_SCHEDULER_STATE` | the last-fired JSON file (optional) |
+| `--once` | run one tick and exit (exit 1 if the API was unreachable) |
+| `--backfill SPEC --start T --end T [--rule NAME]` | one chain per grid period of `SPEC` in `[start, end)` through `/v1/specs/{name}/origins`; `--rule` picks the `on: period` rule when a spec has several |
+
+An official predict created by a chain has no model version: the inference worker resolves
+`@champion` when it runs it and records the version on the job and in the run manifest
+(`predict.resolved_from`). With no champion the job fails with "no model version pinned and
+SPEC has no champion"; resend the chain (`POST /v1/chains`, same origin) after promoting one.
+
+**Cron instead of the loop.** Any scheduler that makes the same calls works: one crontab line per
+rule of `GET /v1/schedules`, for example
+`* * * * * curl -fsS -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d "{\"spec\":\"s\",\"steps\":[\"predict\"],\"scheduled_at\":\"$(date -u +\%FT\%TZ)\"}" http://api:8000/v1/chains`
+for an `on: period` rule (a minute tick; the API turns each tick into at most one chain per period)
+and the rule's own cron expression for a `cron` rule. Cron does not catch up after downtime;
+run `peyto-scheduler --backfill` for the gap. A Prefect deployment per rule that calls the same
+`POST /v1/chains` is the optional third form.
+
 ## Registry settings
 
 The API, serve, the monitor and both workers read the registry location from the same variables:
@@ -159,8 +211,10 @@ read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
 ## Smoke-test the stack
 
 Brings up every service in its own container, pushes one forecast through them (spec, observations
-in the feature store, backtest, train, promote, materialize, predict) and checks that the API,
-serve and the console agree. It prints a PASS/FAIL line per service.
+in the feature store, backtest, train, promote, then a materialize and predict chain whose predict
+resolves the champion) and checks that the API, serve and the console agree. At the end it creates
+the scheduler's `service` key, writes it into the `scheduler` container and waits for the
+scheduler's first fired chain. It prints a PASS/FAIL line per service.
 
 ```sh
 PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
