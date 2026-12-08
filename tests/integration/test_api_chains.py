@@ -212,3 +212,69 @@ def test_spec_whose_grid_cannot_be_rebuilt_is_422(api_client: ApiClientFactory, 
     )
     assert r.status_code == 422
     assert "cannot build grid" in r.json()["detail"]
+
+
+RETRAIN = {
+    "rule": "weekly",
+    "strategy": "full",
+    "promotion": "auto",
+    "window": "30d",
+}
+
+
+def _retrain_body(spec: str, **overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "spec": spec,
+        "steps": ["backtest", "train"],
+        "scheduled_at": TICK.isoformat(),
+        "retrain": RETRAIN,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_cron_retrain_chain_carries_the_rule_payload_on_both_steps(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    first = client.post("/v1/chains", json=_retrain_body(spec))
+    assert first.status_code == 201
+    rows = (
+        db["super"]
+        .execute("SELECT kind, purpose, payload, idempotency_key FROM core.jobs ORDER BY kind")
+        .fetchall()
+    )
+    assert {r[0] for r in rows} == {"backtest", "train"}
+    for _, purpose, payload, _key in rows:
+        assert purpose == "adhoc"
+        assert payload == {
+            "retrain": True,
+            "trigger": "cron",
+            "rule": "weekly",
+            "strategy": "full",
+            "promotion": "auto",
+            "window": "30d",
+        }
+    assert all(key.startswith(f"retrain:{spec}:cron:weekly:") for *_, key in rows)
+    again = client.post("/v1/chains", json=_retrain_body(spec))
+    assert (again.status_code, again.json()["created"]) == (200, False)
+    assert again.json()["chain_id"] == first.json()["chain_id"]
+
+
+def test_two_retrain_rules_in_one_slot_are_two_chains(
+    api_client: ApiClientFactory, spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    a = client.post("/v1/chains", json=_retrain_body(spec))
+    other = {**RETRAIN, "rule": "nightly", "strategy": "incremental", "budget": {"epochs": 3}}
+    b = client.post("/v1/chains", json=_retrain_body(spec, retrain=other))
+    assert (a.status_code, b.status_code) == (201, 201)
+    assert a.json()["chain_id"] != b.json()["chain_id"]
+
+
+@pytest.mark.parametrize("steps", [["predict"], ["backtest", "predict"], ["evaluate"]])
+def test_retrain_chains_only_backtest_and_train(
+    api_client: ApiClientFactory, spec: str, steps: list[str]
+) -> None:
+    r = api_client(roles=("service",)).post("/v1/chains", json=_retrain_body(spec, steps=steps))
+    assert r.status_code == 422

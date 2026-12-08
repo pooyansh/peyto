@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Any
 
 import psycopg
@@ -25,6 +25,7 @@ from peyto.timegrid import (
     TimeGrid,
     build_grid,
     cron_times,
+    format_duration,
     require_aware,
     run_times,
     to_utc,
@@ -99,8 +100,25 @@ class RuleTimes(BaseModel):
     truncated: bool = False
 
 
+class RetrainRuleOut(BaseModel):
+    """The retrain rule a cron retrain entry fires with (what the train job's payload carries)."""
+
+    rule: str
+    strategy: str
+    promotion: str
+    budget: dict[str, int | float] | None
+    replay: float | None
+    window: str | None
+
+
 class ScheduleEntry(BaseModel):
-    """A scheduler-neutral cron entry; ``tick`` entries are fired every minute."""
+    """A scheduler-neutral entry of a spec's run or retrain rules.
+
+    ``cron``/``timezone`` are the rule as written (``tick`` entries: every minute, UTC).
+    ``grid``, ``grid_timezone`` and ``data_lag`` let a scheduler derive the due instants of an
+    ``on: period`` rule itself (``calendars`` holds the listed days of a calendar grid, which
+    a client cannot read from the database); ``retrain`` is set on retrain entries.
+    """
 
     spec: str
     name: str
@@ -109,6 +127,11 @@ class ScheduleEntry(BaseModel):
     steps: list[str]
     tick: bool
     kind: str = Field(description="'run' or 'retrain'")
+    grid: dict[str, Any]
+    grid_timezone: str
+    data_lag: str
+    calendars: dict[str, list[date]]
+    retrain: RetrainRuleOut | None = None
 
 
 def _issues(items: Sequence[ValidationIssue]) -> list[IssueOut]:
@@ -347,34 +370,64 @@ def spec_run_times(
     return _rule_times(spec, grid, start, end)
 
 
-def _schedule_entries(spec: ForecastSpec) -> list[ScheduleEntry]:
+def _calendar_days(conn: psycopg.Connection[Any], spec: ForecastSpec) -> dict[str, list[date]]:
+    """Listed days of the spec's calendar grid (none for other grids or an unknown calendar)."""
+    name = spec.time.grid.get("calendar")
+    if spec.time.grid.get("kind") != "calendar" or not isinstance(name, str):
+        return {}
+    try:
+        return {name: list(PostgresCalendarSource(conn).days(name))}
+    except GridError:
+        return {}
+
+
+def _schedule_entries(spec: ForecastSpec, calendars: dict[str, list[date]]) -> list[ScheduleEntry]:
     name = spec.metadata.name
+    common: dict[str, Any] = {
+        "spec": name,
+        "grid": spec.time.grid,
+        "grid_timezone": spec.time.timezone,
+        "data_lag": format_duration(spec.time.data_lag),
+        "calendars": calendars,
+    }
     entries: list[ScheduleEntry] = []
     for rule in spec.time.runs:
         tick = rule.cron is None  # on: period -> the scheduler ticks every minute
         entries.append(
             ScheduleEntry(
-                spec=name,
                 name=rule.name,
                 cron=TICK_CRON if rule.cron is None else rule.cron,
                 timezone=TICK_TIMEZONE if tick else spec.time.timezone,
                 steps=list(rule.steps),
                 tick=tick,
                 kind="run",
+                **common,
             )
         )
     for retrain in spec.retrain or []:
         if retrain.cron is None:  # decay triggers are fired by monitoring, not a scheduler
             continue
+        window = retrain.window
+        window_text = (
+            window if window is None or isinstance(window, str) else format_duration(window)
+        )
         entries.append(
             ScheduleEntry(
-                spec=name,
                 name=retrain.name,
                 cron=retrain.cron,
                 timezone=spec.time.timezone,
                 steps=["retrain"],
                 tick=False,
                 kind="retrain",
+                retrain=RetrainRuleOut(
+                    rule=retrain.name,
+                    strategy=retrain.strategy,
+                    promotion=retrain.promotion,
+                    budget=retrain.budget,
+                    replay=retrain.replay,
+                    window=window_text,
+                ),
+                **common,
             )
         )
     return entries
@@ -387,5 +440,7 @@ def schedules(
 ) -> list[ScheduleEntry]:
     """Run and retrain cron rules of every spec's latest version, in a scheduler-neutral form."""
     latest = _STORE.list(conn)
+    specs = [v.to_spec() for v in latest]
+    calendars = {s.metadata.name: _calendar_days(conn, s) for s in specs}
     conn.rollback()
-    return [e for v in latest for e in _schedule_entries(v.to_spec())]
+    return [e for s in specs for e in _schedule_entries(s, calendars[s.metadata.name])]

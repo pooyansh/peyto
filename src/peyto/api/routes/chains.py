@@ -9,7 +9,7 @@ from uuid import UUID
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg.rows import dict_row
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from peyto.api._specs_access import (
     ensure_origin_partition,
@@ -19,10 +19,51 @@ from peyto.api._specs_access import (
 )
 from peyto.api.deps import ADMIN, SERVICE, VIEWER, Principal, get_conn, require_role
 from peyto.jobqueue import InvalidOriginError, create_chain, derive_chain_status
+from peyto.timegrid import parse_duration
 
 __all__ = ["router"]
 
 router = APIRouter()
+
+
+RETRAIN_STEPS = frozenset({"backtest", "train"})
+
+
+class RetrainParams(BaseModel):
+    """The retrain rule a cron-fired ``backtest`` + ``train`` chain runs with.
+
+    The same fields a decay-triggered retrain puts in its job payload, so the train job honours
+    the rule's strategy, window, budget and replay however it was fired.
+    """
+
+    rule: Annotated[str, Field(min_length=1)]
+    strategy: Literal["full", "incremental"]
+    promotion: Literal["auto", "approve"] = "auto"
+    budget: dict[str, int | float] | None = None
+    replay: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+    window: str | None = Field(default=None, description="'all' or a duration such as '30d'")
+
+    @field_validator("window")
+    @classmethod
+    def _window(cls, value: str | None) -> str | None:
+        if value is not None and value != "all":
+            parse_duration(value)
+        return value
+
+    def payload(self) -> dict[str, Any]:
+        """The job payload shared by the chain's steps."""
+        out: dict[str, Any] = {
+            "retrain": True,
+            "trigger": "cron",
+            "rule": self.rule,
+            "strategy": self.strategy,
+            "promotion": self.promotion,
+        }
+        for field in ("budget", "replay", "window"):
+            value = getattr(self, field)
+            if value is not None:
+                out[field] = value
+        return out
 
 
 class ChainCreate(BaseModel):
@@ -30,6 +71,8 @@ class ChainCreate(BaseModel):
 
     ``as_of`` is a fixed datetime, ``"at_run"`` (read at each claim) or omitted: a backfill
     (``origin``) then pins ``origin end + data_lag``; a scheduled tick reads at run time.
+    ``retrain`` marks a cron retrain chain (steps ``backtest`` and ``train`` only): it is an
+    ad hoc chain keyed by spec, rule and the instant, so each rule fires independently.
     """
 
     spec: str
@@ -38,11 +81,14 @@ class ChainCreate(BaseModel):
     origin: AwareDatetime | None = None
     as_of: AwareDatetime | Literal["at_run"] | None = None
     materialize_trigger: str | None = None
+    retrain: RetrainParams | None = None
 
     @model_validator(mode="after")
     def _one_time(self) -> Self:
         if (self.scheduled_at is None) == (self.origin is None):
             raise ValueError("exactly one of scheduled_at or origin is required")
+        if self.retrain is not None and not set(self.steps) <= RETRAIN_STEPS:
+            raise ValueError("a retrain chain may only have the steps backtest and train")
         return self
 
 
@@ -86,6 +132,23 @@ def _pin(conn: psycopg.Connection[Any], job_ids: tuple[UUID, ...], as_of: dateti
     )
 
 
+def _chain_kwargs(body: ChainCreate, spec_version: int) -> dict[str, Any]:
+    """The step, purpose and key arguments of ``create_chain`` for an official or retrain chain."""
+    if body.retrain is None:
+        return {"steps": body.steps}
+    payload = body.retrain.payload()
+    instant = body.scheduled_at or body.origin
+    assert instant is not None  # _one_time guarantees one of the two
+    key = f"retrain:{body.spec}:cron:{body.retrain.rule}:{instant.astimezone(UTC).isoformat()}"
+    return {
+        "steps": {step: payload for step in body.steps},
+        "purpose": "adhoc",
+        "chain_key": key,
+        "job_keys": {step: f"{key}:{step}" for step in body.steps},
+        "spec_version": spec_version,
+    }
+
+
 @router.post("/chains", response_model=ChainCreated, status_code=201)
 def post_chain(
     body: ChainCreate,
@@ -94,7 +157,7 @@ def post_chain(
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> ChainCreated:
     """Create the official chain of a spec and origin; 200 when it collapsed onto one."""
-    _, spec = load_spec(conn, body.spec)
+    stored, spec = load_spec(conn, body.spec)
     grid = spec_grid(conn, spec)
     data_lag = spec.time.data_lag
     try:
@@ -102,13 +165,13 @@ def post_chain(
             result = create_chain(
                 conn,
                 spec_name=body.spec,
-                steps=body.steps,
                 grid=grid,
                 data_lag=data_lag,
                 scheduled_at=body.scheduled_at,
                 origin=body.origin,
                 submitted_by=principal.name,
                 trigger=body.materialize_trigger,
+                **_chain_kwargs(body, stored.version),
             )
             row = conn.execute(
                 "SELECT origin FROM core.chains WHERE id = %s", (result.chain_id,)

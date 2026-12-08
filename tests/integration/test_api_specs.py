@@ -324,12 +324,37 @@ def test_schedules_shape_ticks_and_retrain_cron_rules(
         "steps": ["materialize", "predict"],
         "tick": True,
         "kind": "run",
+        "grid": {"kind": "calendar", "calendar": CAL},
+        "grid_timezone": "America/Toronto",
+        "data_lag": "6h",
+        "calendars": {CAL: by_name["daily"]["calendars"][CAL]},
+        "retrain": None,
     }
+    assert by_name["daily"]["calendars"][CAL][:3] == ["2026-01-01", "2026-01-02", "2026-01-05"]
     assert by_name["evaluate"]["cron"] == "0 20 * * 1-5"
     assert by_name["evaluate"]["timezone"] == "America/Toronto"
     assert by_name["evaluate"]["tick"] is False
     assert (by_name["refresh"]["kind"], by_name["refresh"]["cron"]) == ("retrain", "0 2 * * *")
     assert by_name["refresh"]["tick"] is False
+    assert by_name["refresh"]["retrain"] == {
+        "rule": "refresh",
+        "strategy": "incremental",
+        "promotion": "auto",
+        "budget": {"epochs": 3},
+        "replay": None,
+        "window": None,
+    }
+    assert by_name["refresh"]["data_lag"] == "6h"
+
+
+def test_schedule_entries_of_a_fixed_grid_carry_no_calendars(
+    api_client: ApiClientFactory, name: str
+) -> None:
+    body = _spec(name, {"kind": "fixed", "every": "10m"})
+    api_client(("modeler",)).post("/v1/specs", json=body)
+    entry = next(e for e in api_client().get("/v1/schedules").json() if e["spec"] == name)
+    assert entry["grid"] == {"kind": "fixed", "every": "10m"}
+    assert entry["calendars"] == {}
 
 
 def test_register_keeps_warnings_out_of_the_way(api_client: ApiClientFactory, name: str) -> None:
