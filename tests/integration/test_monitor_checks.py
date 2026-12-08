@@ -194,7 +194,7 @@ def test_deadline_ignores_history_before_the_spec_was_registered(clean: Db) -> N
     assert {o.key for o in got} == {"dl/2026-12-07T00:00:00+00:00"}
 
 
-def test_alert_state_survives_restart_and_posts_once(clean: Db, insert_job: InsertJob) -> None:
+def test_job_failures_alert_once_across_restarts(clean: Db, insert_job: InsertJob) -> None:
     posts: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -208,19 +208,18 @@ def test_alert_state_survives_restart_and_posts_once(clean: Db, insert_job: Inse
     clock = [NOW]
     sink = PostgresSink(lambda: _fresh(clean))
 
-    def engine() -> RuleEngine:  # a "new process": new store, notifier, check, engine
-        return RuleEngine(
+    def cycle() -> None:  # a "new process" every time: new store, notifier, check and engine
+        engine = RuleEngine(
             config,
             PostgresAlertStore(clean["monitor"]),
             WebhookNotifier(transport=httpx.MockTransport(handler)),
             sink,
             lambda: clock[0],
         )
+        engine.run_cycle(clean["monitor"], [JobFailedCheck()])
 
     _failed(clean, insert_job, "a", "predict", NOW - timedelta(minutes=1))
-    engine().run_cycle(clean["monitor"], [JobFailedCheck()])
-    clock[0] = NOW + timedelta(minutes=5)
-    engine().run_cycle(clean["monitor"], [JobFailedCheck()])  # restart: same lookback sees it again
+    cycle()
     assert [p["state"] for p in posts] == ["open"]
     assert posts[0]["key"] == "a/predict"
     assert set(posts[0]) == {
@@ -232,24 +231,32 @@ def test_alert_state_survives_restart_and_posts_once(clean: Db, insert_job: Inse
         "last_seen",
         "details",
     }
+    # The restarted check does not report the same failure again: the alert resolves once.
+    clock[0] = NOW + timedelta(minutes=5)
+    cycle()
+    assert [p["state"] for p in posts] == ["open", "resolved"]
+    clock[0] = NOW + timedelta(minutes=10)
+    cycle()
+    clock[0] = NOW + timedelta(hours=2)
+    cycle()
+    assert [p["state"] for p in posts] == ["open", "resolved"]  # never re-opened
     rows = (
         clean["super"]
-        .execute("SELECT state, first_seen, last_seen FROM monitoring.alerts")
+        .execute("SELECT state, first_seen, resolved_at FROM monitoring.alerts")
         .fetchall()
     )
-    assert rows == [("open", NOW, NOW + timedelta(minutes=5))]
-
-    clock[0] = NOW + timedelta(hours=2)  # failure aged out of the first-run lookback
-    engine().run_cycle(clean["monitor"], [JobFailedCheck()])
-    assert [p["state"] for p in posts] == ["open", "resolved"]
-    state = clean["super"].execute("SELECT state, resolved_at FROM monitoring.alerts").fetchall()
-    assert state == [("resolved", NOW + timedelta(hours=2))]
+    assert rows == [("resolved", NOW, NOW + timedelta(minutes=5))]
     count = (
         clean["super"]
         .execute("SELECT count(*) FROM monitoring.data_checks WHERE check_name = 'job_failed'")
         .fetchone()
     )
-    assert count == (2,)
+    assert count == (1,)
+
+    _failed(clean, insert_job, "a", "predict", NOW + timedelta(hours=2, minutes=-1))
+    clock[0] = NOW + timedelta(hours=2, minutes=1)
+    cycle()  # a failure after the watermark is new
+    assert [p["state"] for p in posts] == ["open", "resolved", "open"]
 
 
 def test_webhook_outage_leaves_alert_open_in_postgres(clean: Db, insert_job: InsertJob) -> None:

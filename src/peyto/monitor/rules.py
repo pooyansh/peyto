@@ -194,17 +194,24 @@ class RuleEngine:
                 log.exception("check %s failed", type(check).__name__)
             else:
                 ran.update(check.names)
-        self.evaluate(observations, ran)
+        self.evaluate(observations, ran, now)
 
-    def evaluate(self, observations: list[Observation], ran: set[str] | None = None) -> None:
+    def evaluate(
+        self,
+        observations: list[Observation],
+        ran: set[str] | None = None,
+        now: datetime | None = None,
+    ) -> None:
         """Record ``observations`` and update alerts.
 
         Args:
             observations: This cycle's measurements.
             ran: Metrics whose checks completed; an open alert whose key such a metric no
                 longer reports is resolved. Default: the metrics present in ``observations``.
+            now: The cycle's time (the one the checks ran at, which the data-check rows carry
+                as ``as_of``); default the clock.
         """
-        now = self._clock()
+        now = self._clock() if now is None else now
         ran = {o.check for o in observations} if ran is None else ran
         self._retry_undelivered()
         if self._sink is not None:

@@ -28,6 +28,7 @@ _FAILED_SQL = (
     " WHERE state = 'FAILED' AND purpose = 'official'"
     " AND finished_at > %s AND finished_at <= %s GROUP BY 1, 2"
 )
+_WATERMARK_SQL = "SELECT max(as_of) FROM monitoring.data_checks WHERE check_name = 'job_failed'"
 _HEARTBEAT_SQL = (
     "SELECT count(*), min(coalesce(heartbeat_at, started_at)) FROM core.jobs"
     " WHERE state = 'RUNNING'"
@@ -47,8 +48,13 @@ def _seconds(now: datetime, since: datetime | None) -> float:
 class JobFailedCheck:
     """``job_failed``: official jobs that FAILED since the previous run, per spec and kind.
 
+    "Previous run" survives a restart: it is the newest ``job_failed`` row in
+    ``monitoring.data_checks`` (written, with the cycle's time as ``as_of``, by the rule engine
+    for every observation), else this process's own last run. A restarted monitor therefore
+    does not report, and re-alert, failures it already reported.
+
     Args:
-        lookback: How far back the first run looks (later runs start at the previous run).
+        lookback: How far back the very first run looks when nothing was ever reported.
     """
 
     names: tuple[str, ...] = ("job_failed",)
@@ -58,7 +64,7 @@ class JobFailedCheck:
         self._last_run: datetime | None = None
 
     def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
-        since = self._last_run if self._last_run is not None else now - self._lookback
+        since = self._since(conn, now)
         rows = conn.execute(_FAILED_SQL, (since, now)).fetchall()
         self._last_run = now
         return [
@@ -72,6 +78,11 @@ class JobFailedCheck:
             )
             for spec, kind, count, error in rows
         ]
+
+    def _since(self, conn: psycopg.Connection[Any], now: datetime) -> datetime:
+        row = conn.execute(_WATERMARK_SQL).fetchone()
+        seen = [t for t in (self._last_run, None if row is None else row[0]) if t is not None]
+        return max(seen) if seen else now - self._lookback
 
 
 class HeartbeatAgeCheck:
