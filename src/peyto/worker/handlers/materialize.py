@@ -1,4 +1,4 @@
-"""materialize handler: a no-op while features come from a plain Postgres source."""
+"""materialize handler: incremental Feast materialize, a no-op for a plain Postgres source."""
 
 from __future__ import annotations
 
@@ -16,8 +16,14 @@ __all__ = ["handle_materialize"]
 def handle_materialize(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
-    """Record a no-op manifest and finish SUCCEEDED (M7 replaces this with Feast)."""
+    """Materialize the online store up to the lease's ``as_of`` and finish SUCCEEDED.
+
+    The feature source decides what that means (Feast loads the online store, a plain source
+    does nothing) and returns the manifest to record. An error from Feast propagates so the
+    loop fails the job.
+    """
     keeper.check()
     queue = QueueClient(conn)
-    queue.record_manifest(lease, {"materialize": "noop: plain feature source"}, strict=True)
+    manifest = ctx.features.materialize(lease.as_of)
+    queue.record_manifest(lease, manifest, strict=True)
     queue.finish(lease, "SUCCEEDED", strict=True)

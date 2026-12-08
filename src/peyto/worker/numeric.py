@@ -1,4 +1,4 @@
-"""Small helpers shared by the job handlers."""
+"""Small numeric helpers shared by the worker."""
 
 from __future__ import annotations
 

@@ -1,7 +1,8 @@
 """End-to-end slice: backtest -> train -> gate -> promote -> materialize -> predict -> published.
 
 Runs the workers in-process (``run_once`` until idle) against a real queue, a filesystem
-registry and the Postgres feature source, on a daily market grid and a 10-minute grid.
+registry and each feature source (Postgres table, Feast), on a daily market grid and a
+10-minute grid. The Feast case reads through the least-privilege ``feast_worker`` login.
 """
 
 from __future__ import annotations
@@ -16,11 +17,17 @@ import psycopg
 import pyarrow as pa
 import pytest
 from api_job_support import AT, scalar, spec_content, worker_ctx
+from feast import FeatureStore
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.api._gate_evidence import assemble_evidence
-from peyto.features.postgres import PostgresFeatureSource, load_observations
+from peyto.features.port import FeatureSource
+from peyto.features.postgres import (
+    PostgresFeatureSource,
+    load_feast_observations,
+    load_observations,
+)
 from peyto.jobqueue.chains import create_chain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
@@ -39,7 +46,8 @@ from peyto.worker.loop import run_once
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
-DATASET = "target_daily"
+SOURCES = ("postgres", "feast")
+DATASETS = {"postgres": "target_daily", "feast": "target_values"}  # feast: the view's name
 LOADED = datetime(2020, 1, 1, tzinfo=UTC)  # before any real claim, so as_of always sees it
 N_SERIES = 3
 FIRST_DAY = date(2024, 1, 1)  # >= history_window (400) listed days before the origin
@@ -88,9 +96,10 @@ CASES = [
 ]
 
 
-def _spec_content(case: Case, name: str, calendar: str | None) -> dict[str, Any]:
+def _spec_content(case: Case, name: str, calendar: str | None, dataset: str) -> dict[str, Any]:
     grid = {**case.grid_cfg, **({"calendar": calendar} if calendar is not None else {})}
     content = spec_content(name)
+    content["data"]["target"]["feature_view"] = dataset
     content["time"].update(timezone=case.tz, grid=grid, data_lag=case.data_lag)
     # A long deadline keeps the late-data defer window open whatever the real clock is.
     content["time"]["runs"][0]["deadline"] = "3650d"
@@ -115,9 +124,11 @@ class Slice:
     """Everything one e2e run needs."""
 
     case: Case
+    source: str
     db: Db
     container: PostgresContainer
     feature_conns: dict[str, psycopg.Connection[Any]]
+    features: FeatureSource
     tmp_path: Path
     name: str
     grid: TimeGrid
@@ -133,7 +144,7 @@ class Slice:
             self.container,
             user,
             self.tmp_path,
-            features=PostgresFeatureSource(self.feature_conns["reader"]),
+            features=self.features,
             registry=registry,
             image_tag="img:e2e",
             worker_id=f"w-{user}",
@@ -158,7 +169,11 @@ class Slice:
         return [(r["state"], r["error"]) for r in by_state]
 
     def load(self, table: pa.Table) -> None:
-        load_observations(self.feature_conns["loader"], DATASET, table, loaded_at=LOADED)
+        conn = self.feature_conns["loader"]
+        if self.source == "postgres":
+            load_observations(conn, DATASETS["postgres"], table, loaded_at=LOADED)
+            return
+        load_feast_observations(conn, table, LOADED)
 
 
 def _build_grid(case: Case, days: list[date]) -> TimeGrid:
@@ -171,7 +186,19 @@ def _delay(case: Case) -> timedelta:
     return {"6h": timedelta(hours=6), "2m": timedelta(minutes=2)}[case.data_lag]
 
 
-@pytest.fixture(params=CASES, ids=lambda c: c.id)
+@pytest.fixture(scope="session")
+def feast_worker_store(feast_store: FeatureStore, feast_dsn: Any) -> FeatureStore:
+    """A FeatureStore logged in as the workers' ``feast_worker`` role (registry applied)."""
+    from dataclasses import replace
+
+    from peyto.feast_repo.config import repo_config
+
+    return FeatureStore(config=repo_config(replace(feast_dsn, user="feast_worker")))
+
+
+@pytest.fixture(
+    params=[(c, src) for src in SOURCES for c in CASES], ids=lambda p: f"{p[0].id}-{p[1]}"
+)
 def sl(
     request: pytest.FixtureRequest,
     db: Db,
@@ -179,8 +206,14 @@ def sl(
     features_conns: dict[str, psycopg.Connection[Any]],
     tmp_path: Path,
 ) -> Slice:
-    case: Case = request.param
-    features_conns["super"].execute("TRUNCATE features.observations")
+    case, source = request.param
+    features_conns["super"].execute("TRUNCATE features.observations, features.target_values")
+    features: FeatureSource
+    if source == "feast":
+        build = request.getfixturevalue("feast_source_for")
+        features = build("feast_worker", request.getfixturevalue("feast_worker_store"))
+    else:
+        features = PostgresFeatureSource(features_conns["reader"])
     name = f"e2e_{uuid4().hex[:10]}"
     calendar = f"cal_{uuid4().hex[:8]}" if case.calendar else None
     days = weekdays(FIRST_DAY, LAST_DAY, MARKET_HOLIDAYS)
@@ -190,7 +223,7 @@ def sl(
                 "INSERT INTO core.calendars (name, day) VALUES (%s, %s)", (calendar, day)
             )
     grid = _build_grid(case, days)
-    spec = ForecastSpec.model_validate(_spec_content(case, name, calendar))
+    spec = ForecastSpec.model_validate(_spec_content(case, name, calendar, DATASETS[source]))
     SpecStore().register(
         db["api"],
         spec,
@@ -200,7 +233,19 @@ def sl(
         at=AT,
     )
     origin = last_complete(grid, AT, _delay(case)).start
-    return Slice(case, db, postgres_container, features_conns, tmp_path, name, grid, origin, spec)
+    return Slice(
+        case,
+        source,
+        db,
+        postgres_container,
+        features_conns,
+        features,
+        tmp_path,
+        name,
+        grid,
+        origin,
+        spec,
+    )
 
 
 def _history(sl: Slice, extra_periods: int) -> pa.Table:

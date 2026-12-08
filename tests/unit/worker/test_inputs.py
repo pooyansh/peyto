@@ -249,3 +249,34 @@ def test_training_window_is_the_history_window_only_for_rolling(
         update={"backtest": base.backtest.model_copy(update={"strategy": strategy})}
     )
     assert training_window(spec) == expected
+
+
+class _SpySource(InMemoryFeatureSource):
+    """Records the ``periods`` each read was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.periods_seen: list[Any] = []
+
+    def history(self, dataset: str, **kw: Any) -> Any:
+        self.periods_seen.append(kw.get("periods"))
+        return super().history(dataset, **kw)
+
+
+def test_build_inputs_passes_the_windows_grid_periods_including_the_origin(
+    grid: TimeGrid, origin: datetime
+) -> None:
+    spy = _SpySource()
+    spy.add(DATASET, make_inputs(grid, n_series=2, n_periods=30).history, LOADED)
+    _build(grid, spy, origin)
+    first = history_start(grid, origin, 10)
+    expected = [p.start for p in grid.periods(first, origin)] + [origin]
+    assert spy.periods_seen == [expected]
+    assert len(expected) == 10
+
+
+def test_build_inputs_without_a_window_passes_no_periods(grid: TimeGrid, origin: datetime) -> None:
+    spy = _SpySource()
+    spy.add(DATASET, make_inputs(grid, n_series=2, n_periods=30).history, LOADED)
+    _build(grid, spy, origin, window=None)
+    assert spy.periods_seen == [None]

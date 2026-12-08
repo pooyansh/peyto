@@ -11,11 +11,10 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
 
 import psycopg
 
-from peyto.features.postgres import PostgresFeatureSource
+from peyto.features.factory import build_feature_source
 from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
 from peyto.worker.context import WorkerContext
 from peyto.worker.loop import run, run_once
@@ -38,7 +37,6 @@ def _require(name: str) -> str:
 
 def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     app_dsn = _require("PEYTO_APP_DSN")
-    features_dsn = _require("PEYTO_FEATURES_DSN")
     try:
         registry = build_registry(RegistrySettings.from_env())
     except ValueError as exc:
@@ -49,13 +47,13 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     workdir.mkdir(parents=True, exist_ok=True)
     worker_id = os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}"
 
-    def connect_features() -> psycopg.Connection[Any]:
-        return psycopg.connect(features_dsn, autocommit=True)
-
-    connect_features().close()  # fail fast on a bad features DSN (exit 2)
+    try:
+        features = build_feature_source()  # probes the database: bad config exits 2
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     return WorkerContext(
         connect=lambda: psycopg.connect(app_dsn, autocommit=True),
-        features=PostgresFeatureSource(connect=connect_features),
+        features=features,
         registry=registry,
         image_tag=image_tag,
         workdir=workdir,

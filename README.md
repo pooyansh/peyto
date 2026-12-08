@@ -78,7 +78,7 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 
 ## Status
 
-peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store, online serving, monitoring and scheduling are next.
+peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is now Feast-backed; online serving, monitoring and scheduling are next.
 
 | | Milestone | |
 |---|---|---|
@@ -89,7 +89,8 @@ peyto is in **early development**: the end-to-end pipeline runs (backtest, train
 | ✅ | Specs with validation and retrain rules, and the HTTP control-plane API (API keys and roles) | M4 |
 | ✅ | Lightweight read-only web console | |
 | ✅ | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
-| 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
+| ✅ | Feast-backed feature store: point-in-time reads, incremental materialize | M7 |
+| 📋 | Online serving, monitoring, scheduler and lineage | M8–M10 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
 
