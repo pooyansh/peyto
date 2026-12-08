@@ -522,11 +522,7 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     # decay: three evaluated origins below zero skill create a backtest -> train chain
     _inject_decayed_evaluations(sl, as_of)
     registry = FilesystemRegistry(sl.tmp_path / "reg")
-    decay = DecayRetrain(
-        PostgresSink(lambda: _connect_as(sl, "monitor_role")),
-        lambda: _connect_as(sl, "api_role"),
-        registry,
-    )
+    decay = DecayRetrain(lambda: _connect_as(sl, "api_role"), registry)
     decay.run_cycle(db["monitor"], AT)
     [(steps, submitted_by, key)] = (
         db["super"]

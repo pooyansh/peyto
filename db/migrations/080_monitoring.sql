@@ -1,7 +1,9 @@
--- Monitoring: scored accuracy, per-origin skill, data checks, alerts and component heartbeats.
+-- Monitoring: scored accuracy, per-origin skill, data checks, alerts, the retrain ledger and
+-- component heartbeats.
 -- monitor_role appends accuracy, origin skill and data checks (INSERT/SELECT only: no
 -- UPDATE/DELETE, so a re-score at a later as_of is a new row, never an update), opens/resolves
--- alerts and upserts heartbeats (UPDATE on those two tables only). api_role and console_role read.
+-- alerts, keeps the retrain ledger and upserts heartbeats (UPDATE on those tables only).
+-- api_role and console_role read.
 CREATE SCHEMA IF NOT EXISTS monitoring;
 
 CREATE TABLE monitoring.accuracy (
@@ -61,6 +63,33 @@ CREATE TABLE monitoring.alerts (
 -- One open alert per (rule, key); resolved alerts are history and may repeat.
 CREATE UNIQUE INDEX alerts_one_open ON monitoring.alerts (rule, key) WHERE state = 'open';
 
+-- The decay-retrain ledger (monitoring schema: monitor_role is its only writer, so no grants
+-- on core are needed). One row per (spec, rule, last evaluated origin) a rule fired for.
+--   triggered         the [backtest, train] chain exists (chain_id); promotion not decided yet
+--   superseded        another rule won, or a retrain of the spec was in flight (reason); a later
+--                     cycle that finds the spec free turns it into 'triggered'
+--   promoted          the version is champion (promotion_audit_id when the monitor promoted it)
+--   gate_failed       the full gate said no; the version stays a challenger for a human
+--   skipped_disabled  auto-promotion was not permitted when the train finished (flag off, or
+--                     the spec's current rule is not 'promotion: auto'); never promoted later
+--   error             a transient failure; retried with backoff until attempts reaches the cap
+CREATE TABLE monitoring.retrains (
+  spec               text        NOT NULL,
+  rule               text        NOT NULL,
+  last_origin        timestamptz NOT NULL,
+  chain_id           uuid,
+  strategy           text        NOT NULL,
+  state              text        NOT NULL CHECK (state IN
+    ('triggered', 'superseded', 'promoted', 'gate_failed', 'skipped_disabled', 'error')),
+  attempts           int         NOT NULL DEFAULT 0,
+  last_error         text,
+  reason             text,
+  promotion_audit_id uuid,
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  updated_at         timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (spec, rule, last_origin)
+);
+
 CREATE TABLE monitoring.heartbeats (
   component text PRIMARY KEY,
   at        timestamptz NOT NULL,
@@ -96,7 +125,8 @@ SELECT spec, model_version,
 GRANT USAGE ON SCHEMA monitoring TO monitor_role, api_role, console_role;
 GRANT SELECT, INSERT ON monitoring.accuracy, monitoring.origin_skill, monitoring.data_checks
   TO monitor_role;
-GRANT SELECT, INSERT, UPDATE ON monitoring.alerts, monitoring.heartbeats TO monitor_role;
+GRANT SELECT, INSERT, UPDATE ON monitoring.alerts, monitoring.heartbeats, monitoring.retrains
+  TO monitor_role;
 GRANT USAGE ON SEQUENCE monitoring.data_checks_id_seq TO monitor_role;
 GRANT SELECT ON monitoring.accuracy_summary TO monitor_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA monitoring TO api_role, console_role;

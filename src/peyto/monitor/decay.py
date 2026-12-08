@@ -18,25 +18,34 @@ Action
     ``strategy``, ``budget``, ``replay`` and ``window`` (the train handler honours the window,
     which closes I-15 for decay triggers), the rule name, and its ``promotion`` mode. The
     backtest step gets the same payload, so the backtest evidence is of the model that gets
-    trained (the gate also rejects a backtest run on another window). The chain
-    key is ``retrain:<spec>:<rule>:<last evaluated origin>``, so a rule fires at most once per
-    last origin however often the monitor cycles.
+    trained (the gate also rejects a backtest run on another window). The chain key is
+    ``retrain:<spec>:<rule>:<last evaluated origin>``, so a rule fires at most once per last
+    origin however often the monitor cycles.
+
+Ledger
+    Every firing is a row of ``monitoring.retrains``, unique per ``(spec, rule, last_origin)``
+    and always written with ``INSERT ... ON CONFLICT`` (no read-then-write), so cycles and
+    restarts are idempotent. See ``db/migrations/080_monitoring.sql`` for the states.
 
 RET-5
     One retrain per spec at a time: nothing is submitted while a retrain job of the spec is
     PENDING or RUNNING. When several rules fire in one cycle a ``full`` rule wins over an
-    ``incremental`` one (ties: the first in the spec). Every skipped rule is recorded once per
-    ``(rule, last origin)`` as a ``retrain_superseded`` row in ``monitoring.data_checks``
-    (``key`` = ``<rule>:<last origin>``, ``details.reason`` = ``full_wins`` or ``in_flight``).
+    ``incremental`` one (ties: the first in the spec). Every skipped rule is recorded once as
+    a ``superseded`` row (``reason`` = ``full_wins`` or ``in_flight``); once the spec is free
+    that row becomes ``triggered`` when the rule still fires.
 
 Auto-promotion
-    A finished train job whose rule says ``promotion: auto`` is promoted by the monitor loop,
-    through the normal promotion service and the full gate (worker backtest evidence, beating
-    seasonal-naive and the champion on the same origins, conformance), with the approver
-    ``system:auto`` recorded in ``core.promotions``. ``PEYTO_AUTO_PROMOTION`` (default on)
-    switches it off: the challenger then waits for a human like an ``approve`` rule. Each
-    trained version is looked at once; the outcome (``promoted``, ``gate_failed`` or ``error``)
-    is a ``retrain_promotion`` row in ``monitoring.data_checks`` (``key`` = ``v<version>``).
+    A ``triggered`` retrain whose train finished is promoted by the monitor loop, through the
+    normal promotion service and the full gate (worker backtest evidence, beating seasonal-naive
+    and the champion on the same origins, conformance), with the approver ``system:auto``
+    recorded in ``core.promotions``. It is promoted only when, at the moment the monitor first
+    sees the finished train, ``PEYTO_AUTO_PROMOTION`` is on (default) AND the spec's current rule
+    of that name still says ``promotion: auto``. Otherwise the row becomes ``skipped_disabled``
+    for good: switching the flag on later never promotes old versions. A version that is already
+    champion is recorded ``promoted`` without calling promote again. A failed gate is
+    ``gate_failed`` (a human decides). A transient failure (registry 404, gate setup, promotion
+    or database error) is ``error`` with ``attempts`` + 1 and is retried every cycle after an
+    exponential backoff, up to ``MAX_ATTEMPTS`` attempts.
 """
 
 from __future__ import annotations
@@ -46,14 +55,14 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import psycopg
 from pydantic import ValidationError
 
 from peyto.jobqueue.chains import create_chain
-from peyto.monitor.sink import MetricsSink
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
 from peyto.promotion.gate import evaluate as evaluate_gate
@@ -79,10 +88,10 @@ log = logging.getLogger(__name__)
 AUTO_PROMOTION_ENV = "PEYTO_AUTO_PROMOTION"
 AUTO_APPROVER = "system:auto"
 RETRAIN_SUBMITTER = "system:decay"
-CHECK_SUPERSEDED = "retrain_superseded"
-CHECK_TRIGGERED = "retrain_triggered"
-CHECK_PROMOTION = "retrain_promotion"
 KEY_PREFIX = "retrain"
+MAX_ATTEMPTS = 5  # a promotion that keeps failing is left to a human after this many tries
+BACKOFF_BASE = timedelta(minutes=1)  # retry delay after attempt n: BACKOFF_BASE * 2 ** (n - 1)
+BACKOFF_MAX = timedelta(hours=1)
 LOOKBACK_DAYS = 14  # finished retrains older than this are not considered for promotion
 
 Skill = tuple[datetime, float | None]
@@ -93,24 +102,38 @@ _SKILL_SQL = (
     " WHERE spec = %s AND model_version = %s ORDER BY origin, as_of DESC) latest"
     " WHERE fully_matured ORDER BY origin DESC LIMIT %s"
 )
-_CHAIN_EXISTS_SQL = "SELECT 1 FROM core.chains WHERE idempotency_key = %s"
+_CHAIN_ID_SQL = "SELECT id FROM core.chains WHERE idempotency_key = %s"
 _IN_FLIGHT_SQL = (
     "SELECT 1 FROM core.jobs WHERE spec_name = %s AND starts_with(idempotency_key, %s)"
     " AND state IN ('PENDING', 'RUNNING') LIMIT 1"
 )
-_RECORDED_SQL = (
-    "SELECT 1 FROM monitoring.data_checks WHERE spec = %s AND check_name = %s AND key = %s LIMIT 1"
+_SUPERSEDED_SQL = (
+    "INSERT INTO monitoring.retrains (spec, rule, last_origin, strategy, state, reason,"
+    " created_at, updated_at) VALUES (%s, %s, %s, %s, 'superseded', %s, %s, %s)"
+    " ON CONFLICT (spec, rule, last_origin) DO NOTHING"
 )
-_UNPROMOTED_SQL = (
-    "SELECT j.spec_name, j.payload ->> 'rule', (r.manifest -> 'train' ->> 'model_version')::int"
-    " FROM core.jobs j JOIN core.runs r ON r.job_id = j.id AND r.attempt = j.attempts"
-    " WHERE j.kind = 'train' AND j.state = 'SUCCEEDED' AND r.outcome = 'SUCCEEDED'"
-    " AND starts_with(j.idempotency_key, %s) AND j.payload ->> 'promotion' = 'auto'"
-    " AND j.finished_at > %s - make_interval(days => %s)"
-    " AND r.manifest -> 'train' ? 'model_version'"
-    " AND NOT EXISTS (SELECT 1 FROM monitoring.data_checks c WHERE c.spec = j.spec_name"
-    " AND c.check_name = %s AND c.key = 'v' || (r.manifest -> 'train' ->> 'model_version'))"
-    " ORDER BY j.finished_at"
+# A superseded row becomes triggered when the rule gets its turn; any other state stays.
+_TRIGGERED_SQL = (
+    "INSERT INTO monitoring.retrains (spec, rule, last_origin, chain_id, strategy, state,"
+    " created_at, updated_at) VALUES (%s, %s, %s, %s, %s, 'triggered', %s, %s)"
+    " ON CONFLICT (spec, rule, last_origin) DO UPDATE SET chain_id = EXCLUDED.chain_id,"
+    " state = 'triggered', reason = NULL, updated_at = EXCLUDED.updated_at"
+    " WHERE monitoring.retrains.state = 'superseded'"
+)
+_PENDING_PROMOTION_SQL = (
+    "SELECT r.spec, r.rule, r.last_origin, r.state, r.attempts, r.updated_at,"
+    " (m.manifest -> 'train' ->> 'model_version')::int"
+    " FROM monitoring.retrains r"
+    " JOIN core.jobs j ON j.chain_id = r.chain_id AND j.kind = 'train' AND j.state = 'SUCCEEDED'"
+    " JOIN core.runs m ON m.job_id = j.id AND m.attempt = j.attempts AND m.outcome = 'SUCCEEDED'"
+    " WHERE r.state IN ('triggered', 'error') AND r.attempts < %s"
+    " AND m.manifest -> 'train' ? 'model_version'"
+    " AND j.finished_at > %s - make_interval(days => %s) ORDER BY j.finished_at"
+)
+_DECIDE_SQL = (
+    "UPDATE monitoring.retrains SET state = %s, attempts = attempts + %s, last_error = %s,"
+    " promotion_audit_id = %s, updated_at = %s"
+    " WHERE spec = %s AND rule = %s AND last_origin = %s AND state IN ('triggered', 'error')"
 )
 
 
@@ -177,11 +200,32 @@ def _train_payload(rule: RetrainRule, last_origin: datetime) -> dict[str, Any]:
     return payload
 
 
+@dataclass(frozen=True)
+class _Pending:
+    """A ledger row whose train finished and whose promotion is not decided yet."""
+
+    spec: str
+    rule: str
+    last_origin: datetime
+    state: str
+    attempts: int
+    updated_at: datetime
+    version: int
+
+    @property
+    def key(self) -> tuple[str, str, datetime]:
+        return (self.spec, self.rule, self.last_origin)
+
+
+def _backoff(attempts: int) -> timedelta:
+    delay: timedelta = BACKOFF_BASE * (2 ** (attempts - 1))
+    return min(delay, BACKOFF_MAX)
+
+
 class DecayRetrain:
     """Fires decay retrains and auto-promotes their results; one ``run_cycle`` per monitor cycle.
 
     Args:
-        sink: Receives the ``retrain_*`` rows (``monitor_role``).
         connect_actions: Opens a connection as ``api_role`` (the control plane: chains, jobs and
             promotions); autocommit.
         registry: Writable model registry: names the champion whose origins count, and
@@ -191,51 +235,54 @@ class DecayRetrain:
 
     def __init__(
         self,
-        sink: MetricsSink,
         connect_actions: Callable[[], psycopg.Connection[Any]],
         registry: ModelRegistry,
         *,
         auto_promotion: bool = True,
     ) -> None:
-        self._sink = sink
         self._connect = connect_actions
         self._registry = registry
         self._auto = auto_promotion
 
     def run_cycle(self, conn: psycopg.Connection[Any], now: datetime) -> None:
-        """Check every stored spec's decay rules, then promote finished ``auto`` retrains.
+        """Check every stored spec's decay rules, then settle finished retrains.
 
-        A failing spec is logged and skipped; ``conn`` is read-only (``monitor_role``).
+        A failing spec is logged and skipped; ``conn`` is ``monitor_role`` (autocommit): it
+        reads, and writes ``monitoring.retrains``.
         """
+        specs: dict[str, ForecastSpec] = {}
         for version in SpecStore().list(conn):
             try:
-                self._spec_cycle(conn, version, now)
+                spec = version.to_spec()
+            except ValidationError:
+                log.warning("decay check skips spec %s: stored content is invalid", version.name)
+                continue
+            specs[version.name] = spec
+            try:
+                self._spec_cycle(conn, version, spec, now)
             except Exception:  # one broken spec must not stop the others
                 log.exception("decay check failed for spec %s", version.name)
         try:
-            self._promote_finished(conn, now)
-        except Exception:  # retried next cycle: nothing is recorded before it completes
-            log.exception("auto-promotion failed")
+            self._settle_finished(conn, specs, now)
+        except psycopg.Error:  # retried next cycle: nothing was decided before it failed
+            log.exception("settling finished retrains failed")
 
     def _spec_cycle(
-        self, conn: psycopg.Connection[Any], version: SpecVersion, now: datetime
+        self, conn: psycopg.Connection[Any], version: SpecVersion, spec: ForecastSpec, now: datetime
     ) -> None:
-        try:
-            spec = version.to_spec()
-        except ValidationError:
-            log.warning("decay check skips spec %s: stored content is invalid", version.name)
-            return
         fired = self._fired(conn, spec)
         if not fired:
             return
+        name = spec.metadata.name
         winner = _winner(fired)
         for loser in (f for f in fired if f is not winner):
-            self._record_skipped(conn, spec, loser, winner, "full_wins", now)
-        if conn.execute(_CHAIN_EXISTS_SQL, (_chain_key(spec.metadata.name, winner),)).fetchone():
+            self._record_superseded(conn, name, loser, "full_wins", now)
+        chain = conn.execute(_CHAIN_ID_SQL, (_chain_key(name, winner),)).fetchone()
+        if chain is not None:  # fired before: make sure the ledger knows (a crash can lose it)
+            self._record_triggered(conn, name, winner, chain[0], now)
             return
-        in_flight = conn.execute(_IN_FLIGHT_SQL, (spec.metadata.name, f"{KEY_PREFIX}:")).fetchone()
-        if in_flight:
-            self._record_skipped(conn, spec, winner, winner, "in_flight", now)
+        if conn.execute(_IN_FLIGHT_SQL, (name, f"{KEY_PREFIX}:")).fetchone():
+            self._record_superseded(conn, name, winner, "in_flight", now)
             return
         self._submit(conn, version, spec, winner, now)
 
@@ -253,31 +300,33 @@ class DecayRetrain:
                 fired.append(_Fired(rule, skills[0][0]))
         return fired
 
-    def _record_skipped(
-        self,
-        conn: psycopg.Connection[Any],
-        spec: ForecastSpec,
-        skipped: _Fired,
-        by: _Fired,
-        reason: str,
-        now: datetime,
+    @staticmethod
+    def _record_superseded(
+        conn: psycopg.Connection[Any], spec: str, skipped: _Fired, reason: str, now: datetime
     ) -> None:
-        name = spec.metadata.name
-        if conn.execute(_RECORDED_SQL, (name, CHECK_SUPERSEDED, skipped.key)).fetchone():
-            return
-        self._sink.write_data_check(
-            name,
-            CHECK_SUPERSEDED,
-            now,
-            key=skipped.key,
-            details={
-                "reason": reason,
-                "strategy": skipped.rule.strategy,
-                "by": by.rule.name,
-                "by_strategy": by.rule.strategy,
-            },
+        cur = conn.execute(
+            _SUPERSEDED_SQL,
+            (spec, skipped.rule.name, skipped.last_origin, skipped.rule.strategy, reason, now, now),
         )
-        log.info("retrain %s/%s superseded (%s)", name, skipped.rule.name, reason)
+        if cur.rowcount == 1:
+            log.info("retrain %s/%s superseded (%s)", spec, skipped.rule.name, reason)
+
+    @staticmethod
+    def _record_triggered(
+        conn: psycopg.Connection[Any], spec: str, fired: _Fired, chain_id: UUID, now: datetime
+    ) -> None:
+        conn.execute(
+            _TRIGGERED_SQL,
+            (
+                spec,
+                fired.rule.name,
+                fired.last_origin,
+                chain_id,
+                fired.rule.strategy,
+                now,
+                now,
+            ),
+        )
 
     def _submit(
         self,
@@ -303,62 +352,104 @@ class DecayRetrain:
                 submitted_by=RETRAIN_SUBMITTER,
                 chain_key=_chain_key(name, fired),
                 spec_version=version.version,
-                # The same payload for both steps: the backtest that becomes the gate's evidence
-                # must use the window, strategy, budget and replay of the model being trained.
+                # The same payload for both steps: the backtest that becomes the gate's
+                # evidence must use the window, strategy, budget and replay of the model
+                # being trained.
                 step_payloads={"backtest": payload, "train": payload},
             )
-        self._sink.write_data_check(
-            name,
-            CHECK_TRIGGERED,
-            now,
-            key=fired.key,
-            details={"chain_id": str(result.chain_id), "strategy": fired.rule.strategy},
-        )
+        self._record_triggered(conn, name, fired, result.chain_id, now)
         log.info("decay retrain %s/%s submitted: chain %s", name, fired.rule.name, result.chain_id)
 
-    def _promote_finished(self, conn: psycopg.Connection[Any], now: datetime) -> None:
-        if not self._auto:
-            return
-        rows = conn.execute(
-            _UNPROMOTED_SQL, (f"{KEY_PREFIX}:", now, LOOKBACK_DAYS, CHECK_PROMOTION)
-        ).fetchall()
-        for spec_name, rule, model_version in rows:
-            outcome, details = self._promote(spec_name, rule, model_version, self._registry)
-            self._sink.write_data_check(
-                spec_name,
-                CHECK_PROMOTION,
-                now,
-                key=f"v{model_version}",
-                value=1.0 if outcome == "promoted" else 0.0,
-                details={"outcome": outcome, "rule": rule, **details},
-            )
+    def _settle_finished(
+        self, conn: psycopg.Connection[Any], specs: Mapping[str, ForecastSpec], now: datetime
+    ) -> None:
+        """Decide every retrain whose train has finished and that is due (not backing off)."""
+        rows = conn.execute(_PENDING_PROMOTION_SQL, (MAX_ATTEMPTS, now, LOOKBACK_DAYS)).fetchall()
+        for row in rows:
+            pending = _Pending(*row)
+            if pending.state == "error" and now < pending.updated_at + _backoff(pending.attempts):
+                continue
+            try:
+                self._settle(conn, pending, specs.get(pending.spec), now)
+            except Exception as exc:  # unattended retry boundary: never lose the row's state
+                log.exception("settling retrain %s/%s failed", pending.spec, pending.rule)
+                self._decide(conn, pending, "error", now, attempt=True, error=repr(exc))
 
-    def _promote(
-        self, spec_name: str, rule: str, version: int, registry: ModelRegistry
-    ) -> tuple[str, dict[str, Any]]:
-        """Run the full gate with approver ``system:auto`` and promote when it passes."""
+    def _settle(
+        self,
+        conn: psycopg.Connection[Any],
+        pending: _Pending,
+        spec: ForecastSpec | None,
+        now: datetime,
+    ) -> None:
+        if self._registry.resolve(pending.spec, ALIAS_CHAMPION) == pending.version:
+            self._decide(conn, pending, "promoted", now)  # promoted elsewhere: nothing to do
+            return
+        if not self._auto_permitted(spec, pending.rule):
+            self._decide(conn, pending, "skipped_disabled", now)
+            return
+        outcome, detail = self._promote(pending)
+        self._decide(
+            conn,
+            pending,
+            outcome,
+            now,
+            attempt=outcome == "error",
+            error=detail if outcome in ("error", "gate_failed") else None,
+            audit=detail if outcome == "promoted" else None,
+        )
+
+    def _auto_permitted(self, spec: ForecastSpec | None, rule_name: str) -> bool:
+        """The flag is on and the spec's current rule of that name says ``promotion: auto``."""
+        if not self._auto or spec is None:
+            return False
+        return any(r.name == rule_name and r.promotion == "auto" for r in spec.retrain or [])
+
+    @staticmethod
+    def _decide(
+        conn: psycopg.Connection[Any],
+        pending: _Pending,
+        state: str,
+        now: datetime,
+        *,
+        attempt: bool = False,
+        error: str | None = None,
+        audit: str | None = None,
+    ) -> None:
+        conn.execute(_DECIDE_SQL, (state, int(attempt), error, audit, now, *pending.key))
+
+    def _promote(self, pending: _Pending) -> tuple[str, str]:
+        """Run the full gate with approver ``system:auto`` and promote when it passes.
+
+        Returns:
+            ``(outcome, detail)``: ``promoted`` with the audit id, ``gate_failed`` with the
+            reasons, or ``error`` with the message of a transient failure.
+        """
+        spec_name, version = pending.spec, pending.version
         with contextlib.closing(self._connect()) as actions:
             try:
-                config, evidence = assemble_evidence(actions, registry, spec_name, version)
+                config, evidence = assemble_evidence(actions, self._registry, spec_name, version)
                 gate = evaluate_gate(config, evidence, approver=AUTO_APPROVER)
                 if not gate.passed:
-                    return "gate_failed", {"reasons": list(gate.reasons)}
+                    return "gate_failed", "; ".join(gate.reasons)
                 record = service.promote(
                     actions,
-                    registry,
+                    self._registry,
                     spec_name,
                     version,
                     actor=AUTO_APPROVER,
-                    reason=f"auto-promotion after decay retrain {rule}",
+                    reason=f"auto-promotion after decay retrain {pending.rule}",
                     gate=gate,
                 )
+            except service.GateFailed as exc:
+                return "gate_failed", str(exc)
             except (
-                service.GateFailed,
                 service.PromotionError,
                 GateSetupError,
                 VersionNotFound,
+                psycopg.Error,
             ) as exc:
                 log.warning("auto-promotion of %s v%s failed: %s", spec_name, version, exc)
-                return "error", {"error": str(exc)}
+                return "error", f"{type(exc).__name__}: {exc}"
         log.info("auto-promoted %s v%s (audit %s)", spec_name, version, record.id)
-        return "promoted", {"promotion_id": str(record.id)}
+        return "promoted", str(record.id)

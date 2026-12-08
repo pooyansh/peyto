@@ -12,11 +12,16 @@ import pytest
 from api_job_support import AT, spec_content
 from test_promotion import FakeRegistry
 
-from peyto.monitor import PostgresSink
 from peyto.monitor import decay as decay_module
-from peyto.monitor.decay import AUTO_APPROVER, DecayRetrain, auto_promotion_enabled
+from peyto.monitor.decay import (
+    AUTO_APPROVER,
+    MAX_ATTEMPTS,
+    DecayRetrain,
+    auto_promotion_enabled,
+)
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
+from peyto.promotion.evidence import GateSetupError
 from peyto.promotion.gate import Check, GateResult
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
@@ -45,7 +50,7 @@ def _origin(i: int) -> datetime:
 def clean(db: Db) -> Iterator[Db]:
     db["super"].execute(
         "TRUNCATE core.spec_versions, core.specs, core.calendars, core.promotions,"
-        " monitoring.data_checks, monitoring.origin_skill CASCADE"
+        " monitoring.data_checks, monitoring.origin_skill, monitoring.retrains CASCADE"
     )
     yield db
 
@@ -100,40 +105,7 @@ def api_connect(postgres_container: Any) -> Iterator[Callable[[], psycopg.Connec
         conn.close()
 
 
-class ReadableSink(PostgresSink):
-    """A ``PostgresSink`` that can list what it wrote (decay also reads its own rows back)."""
-
-    def __init__(self, connect: Callable[[], psycopg.Connection[Any]], read: Db) -> None:
-        super().__init__(connect)
-        self._read = read
-
-    @property
-    def data_checks(self) -> list[dict[str, Any]]:
-        rows = self._read["super"].execute(
-            "SELECT spec, check_name, key, value, details FROM monitoring.data_checks ORDER BY id"
-        )
-        return [
-            {"spec": s, "check": c, "key": k, "value": v, "details": d}
-            for s, c, k, v, d in rows.fetchall()
-        ]
-
-
-@pytest.fixture
-def sink(clean: Db, postgres_container: Any) -> ReadableSink:
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=postgres_container.get_container_host_ip(),
-            port=int(postgres_container.get_exposed_port(5432)),
-            user="monitor_role",
-            dbname="forecast_app",
-            autocommit=True,
-        )
-
-    return ReadableSink(connect, clean)
-
-
 def _decay(
-    sink: ReadableSink,
     connect: Callable[[], psycopg.Connection[Any]],
     registry: FakeRegistry | None = None,
     *,
@@ -142,7 +114,31 @@ def _decay(
     if registry is None:
         registry = FakeRegistry(versions=1)
         registry.aliases["champion"] = 1
-    return DecayRetrain(sink, connect, registry, auto_promotion=auto)
+    return DecayRetrain(connect, registry, auto_promotion=auto)
+
+
+def _retrains(db: Db) -> list[dict[str, Any]]:
+    cur = db["super"].execute(
+        "SELECT rule, last_origin, state, attempts, last_error, reason, chain_id IS NOT NULL,"
+        " promotion_audit_id FROM monitoring.retrains ORDER BY created_at, rule, last_origin"
+    )
+    return [
+        {
+            "rule": r,
+            "last_origin": o,
+            "state": st,
+            "attempts": a,
+            "error": e,
+            "reason": rs,
+            "chain": c,
+            "audit": au,
+        }
+        for r, o, st, a, e, rs, c, au in cur.fetchall()
+    ]
+
+
+def _states(db: Db) -> list[tuple[str, str]]:
+    return [(r["rule"], r["state"]) for r in _retrains(db)]
 
 
 def _chains(db: Db) -> list[tuple[Any, ...]]:
@@ -172,11 +168,9 @@ def _jobs(db: Db, kind: str) -> list[dict[str, Any]]:
     ]
 
 
-def test_decay_fires_only_after_n_consecutive_bad_origins(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_decay_fires_only_after_n_consecutive_bad_origins(clean: Db, api_connect: Any) -> None:
     _register(clean, FULL)
-    decay = _decay(sink, api_connect)
+    decay = _decay(api_connect)
     _evaluated(clean, {0: -0.2, 1: -0.1})
     decay.run_cycle(clean["monitor"], AT)
     assert _chains(clean) == []  # only two evaluated origins
@@ -197,13 +191,11 @@ def test_decay_fires_only_after_n_consecutive_bad_origins(
     assert (steps, purpose, submitted_by) == (["backtest", "train"], "adhoc", "system:decay")
 
 
-def test_origins_forecast_by_a_replaced_champion_do_not_count(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_origins_forecast_by_a_replaced_champion_do_not_count(clean: Db, api_connect: Any) -> None:
     _register(clean, FULL)
     registry = FakeRegistry(versions=2)
     registry.aliases["champion"] = 2  # v1 was promoted over since its origins were scored
-    decay = _decay(sink, api_connect, registry)
+    decay = _decay(api_connect, registry)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3}, version=1)
     decay.run_cycle(clean["monitor"], AT)
     assert _chains(clean) == []
@@ -217,11 +209,9 @@ def test_origins_forecast_by_a_replaced_champion_do_not_count(
     assert len(_chains(clean)) == 1
 
 
-def test_partially_matured_origins_do_not_count(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_partially_matured_origins_do_not_count(clean: Db, api_connect: Any) -> None:
     _register(clean, FULL)
-    decay = _decay(sink, api_connect)
+    decay = _decay(api_connect)
     _evaluated(clean, {0: -0.2, 1: -0.1})
     _evaluated(clean, {2: -0.3}, matured=False)  # only some horizons of origin 2 have actuals
     decay.run_cycle(clean["monitor"], AT)
@@ -233,12 +223,12 @@ def test_partially_matured_origins_do_not_count(
 
 
 def test_the_chain_carries_the_rule_payload_and_the_train_waits_on_the_backtest(
-    clean: Db, sink: ReadableSink, api_connect: Any
+    clean: Db, api_connect: Any
 ) -> None:
     window_rule = {**FULL, "window": "90d", "promotion": "approve"}
     _register(clean, window_rule)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
-    _decay(sink, api_connect).run_cycle(clean["monitor"], AT)
+    _decay(api_connect).run_cycle(clean["monitor"], AT)
 
     [backtest] = _jobs(clean, "backtest")
     [train] = _jobs(clean, "train")
@@ -267,25 +257,24 @@ def test_the_chain_carries_the_rule_payload_and_the_train_waits_on_the_backtest(
         .fetchall()
     )
     assert deps_ok
-    [trigger] = [c for c in sink.data_checks if c["check"] == "retrain_triggered"]
-    assert trigger["spec"] == SPEC
+    [row] = _retrains(clean)
+    assert (row["rule"], row["state"], row["chain"]) == ("full-on-decay", "triggered", True)
+    assert row["last_origin"] == _origin(2)
 
 
-def test_incremental_rule_payload_has_its_budget(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_incremental_rule_payload_has_its_budget(clean: Db, api_connect: Any) -> None:
     _register(clean, INC)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
-    _decay(sink, api_connect).run_cycle(clean["monitor"], AT)
+    _decay(api_connect).run_cycle(clean["monitor"], AT)
     [train] = _jobs(clean, "train")
     assert train["payload"]["strategy"] == "incremental"
     assert train["payload"]["budget"] == {"epochs": 2}
     assert "window" not in train["payload"]
 
 
-def test_a_rule_fires_once_per_last_origin(clean: Db, sink: ReadableSink, api_connect: Any) -> None:
+def test_a_rule_fires_once_per_last_origin(clean: Db, api_connect: Any) -> None:
     _register(clean, FULL)
-    decay = _decay(sink, api_connect)
+    decay = _decay(api_connect)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
     for _ in range(3):
         decay.run_cycle(clean["monitor"], AT)
@@ -300,21 +289,19 @@ def test_a_rule_fires_once_per_last_origin(clean: Db, sink: ReadableSink, api_co
     assert len(_chains(clean)) == 2  # a new last origin fires again
 
 
-def test_only_one_retrain_per_spec_at_a_time(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_only_one_retrain_per_spec_at_a_time(clean: Db, api_connect: Any) -> None:
     _register(clean, FULL)
-    decay = _decay(sink, api_connect)
+    decay = _decay(api_connect)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
     decay.run_cycle(clean["monitor"], AT)
     _evaluated(clean, {3: -0.2})
     for _ in range(2):
         decay.run_cycle(clean["monitor"], AT)  # the first retrain is still PENDING
     assert len(_chains(clean)) == 1
-    skipped = [c for c in sink.data_checks if c["check"] == "retrain_superseded"]
+    skipped = [r for r in _retrains(clean) if r["state"] == "superseded"]
     assert len(skipped) == 1  # recorded once, not every cycle
-    assert skipped[0]["details"]["reason"] == "in_flight"
-    assert skipped[0]["key"] == f"full-on-decay:{_origin(3).isoformat()}"
+    assert skipped[0]["reason"] == "in_flight"
+    assert skipped[0]["last_origin"] == _origin(3)
 
     clean["super"].execute("UPDATE core.jobs SET state = 'RUNNING' WHERE kind = 'backtest'")
     decay.run_cycle(clean["monitor"], AT)
@@ -323,36 +310,29 @@ def test_only_one_retrain_per_spec_at_a_time(
     clean["super"].execute("UPDATE core.jobs SET state = 'SUCCEEDED' WHERE kind <> 'evaluate'")
     decay.run_cycle(clean["monitor"], AT)
     assert len(_chains(clean)) == 2  # free again: the pending trigger now runs
+    assert [r["state"] for r in _retrains(clean)] == ["triggered", "triggered"]
 
 
 def test_full_wins_over_incremental_and_the_skipped_rule_is_recorded(
-    clean: Db, sink: ReadableSink, api_connect: Any
+    clean: Db, api_connect: Any
 ) -> None:
     _register(clean, INC, FULL)  # the incremental rule is listed first
-    decay = _decay(sink, api_connect)
+    decay = _decay(api_connect)
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
     for _ in range(2):
         decay.run_cycle(clean["monitor"], AT)
     [(key, *_)] = _chains(clean)
     assert key.startswith(f"retrain:{SPEC}:full-on-decay:")
-    superseded = [c for c in sink.data_checks if c["check"] == "retrain_superseded"]
+    superseded = [r for r in _retrains(clean) if r["state"] == "superseded"]
     assert len(superseded) == 1
-    assert superseded[0]["spec"] == SPEC
-    assert superseded[0]["key"] == f"inc-on-decay:{_origin(2).isoformat()}"
-    assert superseded[0]["details"] == {
-        "reason": "full_wins",
-        "strategy": "incremental",
-        "by": "full-on-decay",
-        "by_strategy": "full",
-    }
+    assert (superseded[0]["rule"], superseded[0]["last_origin"]) == ("inc-on-decay", _origin(2))
+    assert (superseded[0]["reason"], superseded[0]["chain"]) == ("full_wins", False)
 
 
-def test_rules_without_a_decay_trigger_never_fire(
-    clean: Db, sink: ReadableSink, api_connect: Any
-) -> None:
+def test_rules_without_a_decay_trigger_never_fire(clean: Db, api_connect: Any) -> None:
     _register(clean, {"name": "weekly", "strategy": "full", "cron": "0 6 * * 1"})
     _evaluated(clean, {0: -0.2, 1: -0.1, 2: -0.3})
-    _decay(sink, api_connect).run_cycle(clean["monitor"], AT)
+    _decay(api_connect).run_cycle(clean["monitor"], AT)
     assert _chains(clean) == []
 
 
@@ -401,10 +381,8 @@ def _promotions(db: Db) -> list[tuple[Any, ...]]:
     )
 
 
-def _retrain_once(
-    db: Db, sink: ReadableSink, connect: Any, registry: FakeRegistry, **kw: Any
-) -> DecayRetrain:
-    decay = _decay(sink, connect, registry, **kw)
+def _retrain_once(db: Db, connect: Any, registry: FakeRegistry, **kw: Any) -> DecayRetrain:
+    decay = _decay(connect, registry, **kw)
     champion = registry.aliases.setdefault("champion", 1)
     _evaluated(db, {0: -0.2, 1: -0.1, 2: -0.3}, version=champion)
     decay.run_cycle(db["monitor"], AT)
@@ -413,73 +391,176 @@ def _retrain_once(
 
 
 def test_auto_rule_promotes_when_the_gate_passes_and_audits_system_auto(
-    clean: Db, sink: ReadableSink, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approvers = _stub_gate(monkeypatch, passes=True)
     _register(clean, FULL)  # promotion defaults to auto
     registry = FakeRegistry(versions=7)
-    decay = _retrain_once(clean, sink, api_connect, registry)
+    decay = _retrain_once(clean, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
     assert registry.aliases == {"champion": 7, "previous_champion": 1}
     assert _promotions(clean) == [(AUTO_APPROVER, 7, "promote", "DONE", AUTO_APPROVER)]
     assert approvers == [AUTO_APPROVER]
-    [done] = [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
-    assert (done["key"], done["details"]["outcome"]) == ("v7", "promoted")
+    [done] = _retrains(clean)
+    assert done["state"] == "promoted"
+    [(audit_id,)] = clean["super"].execute("SELECT id FROM core.promotions").fetchall()
+    assert done["audit"] == audit_id
     # Looked at once: the next cycles do not promote again.
     decay.run_cycle(clean["monitor"], AT)
     assert len(_promotions(clean)) == 1
 
 
 def test_auto_rule_does_not_promote_when_the_gate_fails(
-    clean: Db, sink: ReadableSink, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_gate(monkeypatch, passes=False)
     _register(clean, FULL)
     registry = FakeRegistry(versions=7)
-    decay = _retrain_once(clean, sink, api_connect, registry)
+    decay = _retrain_once(clean, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
     assert registry.aliases == {"champion": 1}
     assert _promotions(clean) == []
-    [row] = [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
-    assert row["details"]["outcome"] == "gate_failed"
-    assert row["details"]["reasons"] == ["stubbed"]
+    [row] = _retrains(clean)
+    assert row["state"] == "gate_failed" and "stubbed" in row["error"]
 
 
 def test_flag_off_behaves_like_approve(
-    clean: Db, sink: ReadableSink, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approvers = _stub_gate(monkeypatch, passes=True)
     _register(clean, FULL)
     registry = FakeRegistry(versions=7)
-    decay = _retrain_once(clean, sink, api_connect, registry, auto=False)
+    decay = _retrain_once(clean, api_connect, registry, auto=False)
 
     decay.run_cycle(clean["monitor"], AT)
     assert registry.aliases == {"champion": 1} and _promotions(clean) == [] and approvers == []
-    assert not [c for c in sink.data_checks if c["check"] == "retrain_promotion"]
+    assert _states(clean) == [("full-on-decay", "skipped_disabled")]
 
 
 def test_approve_rule_never_auto_promotes(
-    clean: Db, sink: ReadableSink, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approvers = _stub_gate(monkeypatch, passes=True)
     _register(clean, {**FULL, "promotion": "approve"})
     registry = FakeRegistry(versions=7)
-    decay = _retrain_once(clean, sink, api_connect, registry)
+    decay = _retrain_once(clean, api_connect, registry)
 
     decay.run_cycle(clean["monitor"], AT)
     assert registry.aliases == {"champion": 1} and _promotions(clean) == [] and approvers == []
+    assert _states(clean) == [("full-on-decay", "skipped_disabled")]
+
+
+def test_turning_the_flag_on_later_never_promotes_what_finished_while_it_was_off(
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approvers = _stub_gate(monkeypatch, passes=True)
+    _register(clean, FULL)
+    registry = FakeRegistry(versions=7)
+    off = _retrain_once(clean, api_connect, registry, auto=False)
+    off.run_cycle(clean["monitor"], AT)
+    assert _states(clean) == [("full-on-decay", "skipped_disabled")]
+
+    on = _decay(api_connect, registry, auto=True)  # e.g. the monitor restarted with it on
+    for _ in range(2):
+        on.run_cycle(clean["monitor"], AT + timedelta(hours=1))
+    assert registry.aliases == {"champion": 1} and _promotions(clean) == [] and approvers == []
+    assert _states(clean) == [("full-on-decay", "skipped_disabled")]
+
+
+def test_a_rule_no_longer_saying_auto_does_not_promote_what_it_trained(
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approvers = _stub_gate(monkeypatch, passes=True)
+    _register(clean, FULL)
+    registry = FakeRegistry(versions=7)
+    decay = _retrain_once(clean, api_connect, registry)
+    _register(clean, {**FULL, "promotion": "approve"})  # edited while the retrain ran
+
+    decay.run_cycle(clean["monitor"], AT)
+    assert approvers == [] and registry.aliases == {"champion": 1}
+    assert _states(clean) == [("full-on-decay", "skipped_disabled")]
+
+
+def _flaky_evidence(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[int]:
+    calls: list[int] = []
+
+    def evidence(*_a: Any) -> tuple[None, None]:
+        calls.append(1)
+        if len(calls) <= failures:
+            raise GateSetupError("spec registry unreachable")
+        return None, None
+
+    monkeypatch.setattr(decay_module, "assemble_evidence", evidence)
+    return calls
+
+
+def test_a_transient_error_is_retried_with_backoff_until_it_succeeds(
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approvers = _stub_gate(monkeypatch, passes=True)
+    calls = _flaky_evidence(monkeypatch, failures=2)
+    _register(clean, FULL)
+    registry = FakeRegistry(versions=7)
+    decay = _retrain_once(clean, api_connect, registry)
+
+    decay.run_cycle(clean["monitor"], AT)
+    [row] = _retrains(clean)
+    assert (row["state"], row["attempts"]) == ("error", 1)
+    assert "unreachable" in row["error"]
+
+    decay.run_cycle(clean["monitor"], AT + timedelta(seconds=5))  # inside the backoff
+    assert len(calls) == 1
+
+    decay.run_cycle(clean["monitor"], AT + timedelta(minutes=5))
+    assert [(r["state"], r["attempts"]) for r in _retrains(clean)] == [("error", 2)]
+
+    decay.run_cycle(clean["monitor"], AT + timedelta(hours=1))
+    [done] = _retrains(clean)
+    assert done["state"] == "promoted" and done["audit"] is not None
+    assert registry.aliases["champion"] == 7 and approvers == [AUTO_APPROVER]
+    decay.run_cycle(clean["monitor"], AT + timedelta(hours=2))
+    assert len(_promotions(clean)) == 1
+
+
+def test_a_failing_promotion_stops_after_the_attempt_cap(
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_gate(monkeypatch, passes=True)
+    calls = _flaky_evidence(monkeypatch, failures=100)
+    _register(clean, FULL)
+    decay = _retrain_once(clean, api_connect, FakeRegistry(versions=7))
+    for hour in range(12):
+        decay.run_cycle(clean["monitor"], AT + timedelta(hours=hour))
+    [row] = _retrains(clean)
+    assert (row["state"], row["attempts"]) == ("error", MAX_ATTEMPTS)
+    assert len(calls) == MAX_ATTEMPTS
+
+
+def test_a_version_that_is_already_champion_is_recorded_promoted_without_promoting(
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approvers = _stub_gate(monkeypatch, passes=True)
+    _register(clean, FULL)
+    registry = FakeRegistry(versions=7)
+    decay = _retrain_once(clean, api_connect, registry)
+    registry.aliases["champion"] = 7  # a human promoted it while the monitor was looking away
+
+    decay.run_cycle(clean["monitor"], AT)
+    assert approvers == [] and _promotions(clean) == []
+    [row] = _retrains(clean)
+    assert (row["state"], row["audit"]) == ("promoted", None)
 
 
 def test_a_system_auto_promotion_can_be_rolled_back_with_the_usual_call(
-    clean: Db, sink: ReadableSink, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+    clean: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_gate(monkeypatch, passes=True)
     _register(clean, FULL)
     registry = FakeRegistry(versions=7)
     registry.aliases["champion"] = 3  # the incumbent
-    decay = _retrain_once(clean, sink, api_connect, registry)
+    decay = _retrain_once(clean, api_connect, registry)
     decay.run_cycle(clean["monitor"], AT)
     assert registry.aliases["champion"] == 7
     record = service.rollback(clean["api"], registry, SPEC, actor="bob", reason="bad")  # type: ignore[arg-type]

@@ -146,14 +146,12 @@ def _checks(features: FeatureSource) -> list[Check]:
     return checks
 
 
-def _decay(sink: MetricsSink, registry: ModelRegistry) -> DecayRetrain | None:
+def _decay(registry: ModelRegistry) -> DecayRetrain | None:
     api_dsn = os.environ.get(API_DSN_ENV)
     if not api_dsn:
         log.warning("%s is not set: decay-triggered retrain is off", API_DSN_ENV)
         return None
-    return DecayRetrain(
-        sink, _connector(api_dsn), registry, auto_promotion=auto_promotion_enabled()
-    )
+    return DecayRetrain(_connector(api_dsn), registry, auto_promotion=auto_promotion_enabled())
 
 
 def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
@@ -185,7 +183,7 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
         worker_id=os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         sink=sink,
     )
-    loop = MonitorLoop(connect, engine, _checks(features), _decay(sink, registry), sink)
+    loop = MonitorLoop(connect, engine, _checks(features), _decay(registry), sink)
     return loop, ctx
 
 

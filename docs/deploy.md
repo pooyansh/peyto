@@ -115,15 +115,26 @@ and `online_skew`. `deploy/monitoring.yaml` is the default set and is mounted by
 A rule opens one alert per breach and posts once; it posts once more when it recovers.
 
 **Decay-triggered retrain.** A spec's retrain rule with `on: {skill_below, for_origins}` fires when
-the last `for_origins` evaluated origins are all below the threshold. The monitor then creates a
-`backtest` and `train` chain (key `retrain:<spec>:<rule>:<last origin>`, submitted by
-`system:decay`) with the rule's strategy, budget and window. Only one retrain per spec runs at
-a time and a `full` rule wins over an `incremental` one; skipped rules are recorded as
-`retrain_superseded` in `monitoring.data_checks`. With `promotion: auto` the finished version
-goes through the full promotion gate and, if it passes, is promoted with the approver
-`system:auto` in the audit log (`core.promotions`); roll back with the usual call. With
-`promotion: approve`, or `PEYTO_AUTO_PROMOTION=0`, it waits for a human. The outcome per
-version is a `retrain_promotion` row in `monitoring.data_checks`.
+the last `for_origins` origins forecast by the current champion are all below the threshold; only
+origins whose every horizon has matured count (`monitoring.origin_skill`, written by `evaluate`),
+so after a promotion the new champion starts a fresh count. The monitor then creates a `backtest`
+and `train` chain (key `retrain:<spec>:<rule>:<last origin>`, submitted by `system:decay`); both
+steps carry the rule's strategy, budget and window, and the gate only accepts a backtest run on
+the window the version was trained on. Only one retrain per spec runs at a time and a `full` rule
+wins over an `incremental` one. Every firing is a row of `monitoring.retrains` (unique per spec,
+rule and last origin): `triggered`, `superseded` (with the reason), then `promoted`,
+`gate_failed`, `skipped_disabled` or `error`.
+
+Auto-promotion is deliberately narrow. A finished retrain is promoted, through the full promotion
+gate with the approver `system:auto` in the audit log (`core.promotions`; roll back with the usual
+call), only if `PEYTO_AUTO_PROMOTION` is on when the monitor sees it finished and the spec's
+current rule of that name still says `promotion: auto`. Otherwise the row becomes
+`skipped_disabled` and stays that way: turning the flag on later never promotes old versions.
+A failed gate is `gate_failed` and waits for a human. A transient failure (registry, gate setup,
+promotion or database error) is `error`, retried every cycle with exponential backoff (1 min
+doubling, at most 1 h) up to 5 attempts, after which the version waits for a human. A version
+that is already champion is recorded `promoted` without promoting again. Run
+`SELECT * FROM monitoring.retrains ORDER BY updated_at DESC` to see where each one stands.
 
 `GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
 Accuracy page read the scored forecasts.
