@@ -51,13 +51,18 @@ A model is a plain Python class that peyto finds through a package entry point. 
 
 ```python
 class MyModel:
-    name = "my_model"              # what a spec names in model.plugin
+    name = "my_model"  # what a spec names in model.plugin
     version = "1.0.0"
-    capabilities = Capabilities(   # what the model needs and can do
-        requires_fit=True, global_model=True, output="quantile", deterministic=True,
-        past_covariates=False, future_covariates=False, static_covariates=False,
+    capabilities = Capabilities(  # what the model needs and can do
+        requires_fit=True,
+        global_model=True,
+        output="quantile",
+        deterministic=True,
+        past_covariates=False,
+        future_covariates=False,
+        static_covariates=False,
     )
-    params_schema = MyParams       # a pydantic model; validates the spec's model.params
+    params_schema = MyParams  # a pydantic model; validates the spec's model.params
 
     def fit(self, inputs: ForecastInputs, *, seed=None) -> Self: ...
     def predict(self, inputs: ForecastInputs, *, quantiles=(0.5,)) -> ForecastOutput: ...
