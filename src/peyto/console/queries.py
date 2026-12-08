@@ -18,6 +18,7 @@ from psycopg.rows import dict_row
 
 from peyto.jobqueue.chains import derive_chain_status
 from peyto.jobqueue.client import DEFAULT_LEASE_SECONDS
+from peyto.monitor.queries import AccuracyBy, AccuracyRow, accuracy_rows
 
 __all__ = [
     "MAX_LIMIT",
@@ -510,23 +511,6 @@ def champions(conn: psycopg.Connection[Any]) -> tuple[Champion, ...]:
     return tuple(out)
 
 
-@dataclass(frozen=True)
-class AccuracyRow:
-    """One row of ``monitoring.accuracy_summary``: a model version at one horizon or origin.
-
-    ``bias`` is mean(yhat - y) (positive: over-forecast); ``wape`` is None when the actuals sum
-    to zero.
-    """
-
-    model_version: int
-    h: int | None
-    origin: datetime | None
-    n: int
-    wape: float | None
-    mae: float
-    bias: float
-
-
 def accuracy_specs(conn: psycopg.Connection[Any]) -> tuple[str, ...]:
     """Specs with at least one scored forecast, by name."""
     rows = _rows(conn, "SELECT DISTINCT spec FROM monitoring.accuracy_summary ORDER BY spec")
@@ -537,12 +521,6 @@ def accuracy(
     conn: psycopg.Connection[Any], spec: str, grain: str, limit: int = 100
 ) -> tuple[AccuracyRow, ...]:
     """Accuracy of ``spec`` at ``grain`` (``h`` or ``origin``): by horizon, or the newest
-    ``limit`` origins, newest first."""
-    order = "model_version, h" if grain == "h" else "origin DESC, model_version"
-    rows = _rows(
-        conn,
-        "SELECT model_version, h, origin, n, wape, mae, bias FROM monitoring.accuracy_summary"
-        f" WHERE spec = %s AND grain = %s ORDER BY {order} LIMIT %s",
-        (spec, grain, _cap(limit)),
-    )
-    return tuple(AccuracyRow(**r) for r in rows)
+    ``limit`` origins, newest first (the same query as the API's accuracy route)."""
+    by: AccuracyBy = "origin" if grain == "origin" else "h"
+    return tuple(accuracy_rows(conn, spec, by, limit=_cap(limit), newest_first=True))
