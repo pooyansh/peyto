@@ -56,7 +56,7 @@ services:
       feast-db: {condition: service_healthy}
 
   mlflow:
-    image: ghcr.io/mlflow/mlflow:v2.17.2
+    image: ghcr.io/mlflow/mlflow:v3.18.0  # same version as the locked client
     command:
       - sh
       - -c
