@@ -75,7 +75,7 @@ def test_features_dir_applies_to_a_second_database(fresh_dsn: str) -> None:
         assert conn.execute("SELECT to_regclass('features.observations')").fetchone() == (
             "features.observations",
         )
-    assert _applied(fresh_dsn) == ["001_observations.sql"]
+    assert _applied(fresh_dsn) == ["001_observations.sql", "010_feast_tables.sql"]
 
 
 def test_resolve_dir_aliases_and_repo_style_paths() -> None:

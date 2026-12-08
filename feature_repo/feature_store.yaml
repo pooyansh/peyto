@@ -1,0 +1,23 @@
+# For the `feast` CLI only; code builds the same config in feature_repo/config.py.
+project: peyto
+provider: local
+registry:
+  registry_type: sql
+  path: postgresql+psycopg://${FEAST_PG_USER}:${FEAST_PG_PW}@${FEAST_PG_HOST}:${FEAST_PG_PORT}/${FEAST_PG_DB}
+offline_store:
+  type: postgres
+  host: ${FEAST_PG_HOST}
+  port: ${FEAST_PG_PORT}
+  database: ${FEAST_PG_DB}
+  db_schema: features
+  user: ${FEAST_PG_USER}
+  password: ${FEAST_PG_PW}
+online_store:
+  type: postgres
+  host: ${FEAST_PG_HOST}
+  port: ${FEAST_PG_PORT}
+  database: ${FEAST_PG_DB}
+  db_schema: online
+  user: ${FEAST_PG_USER}
+  password: ${FEAST_PG_PW}
+entity_key_serialization_version: 3
