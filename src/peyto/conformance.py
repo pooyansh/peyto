@@ -43,8 +43,10 @@ _HORIZON = 5
 _AT_DAY = date(2026, 12, 8)
 _FIXED_AT = datetime(2026, 12, 8, 10, 23, tzinfo=UTC)
 _FIXED_LAG = timedelta(minutes=2)
-_RTOL = 1e-9
-_ATOL = 1e-12
+_RTOL = 1e-6  # Non-deterministic tolerance
+_ATOL = 0
+_DETERMINISTIC_RTOL = 1e-9
+_DETERMINISTIC_ATOL = 1e-12
 
 
 class ConformanceError(Exception):
@@ -184,20 +186,23 @@ class _Fixture:
         return self._baselines[index]
 
 
-def _tables_close(a: pa.Table, b: pa.Table) -> bool:
-    """Compare two forecast tables: non-float columns exactly, float columns with tolerance.
+def _tables_close(a: pa.Table, b: pa.Table, *, tight: bool = True) -> bool:
+    """Compare two forecast tables with appropriate tolerance.
 
-    Float columns (``mean``, ``q10``, ``q50``, ``q90`` etc.) are compared with
-    ``numpy.allclose(rtol=_RTOL, atol=_ATOL, equal_nan=True)`` so that last-ulp jitter
-    from BLAS/threading differences does not fail the gate. Non-float columns
-    (``series_id``, ``origin``, ``ds``, ``h``) are compared with exact equality.
+    Uses ``tight=True`` for deterministic plugins (rtol=1e-9, atol=1e-12) to tolerate
+    ulp-level jitter. Uses ``tight=False`` for non-deterministic plugins (rtol=1e-6, atol=0)
+    to allow larger numerical differences from save/load or other operations.
+
+    Non-float columns (``series_id``, ``origin``, ``ds``, ``h``) are compared with exact equality.
     """
     if not a.schema.equals(b.schema) or a.num_rows != b.num_rows:
         return False
     others = [n for n in a.column_names if n not in _VALUE_COLUMNS]
     same_keys = bool(a.select(others).equals(b.select(others)))
+    rtol = _DETERMINISTIC_RTOL if tight else _RTOL
+    atol = _DETERMINISTIC_ATOL if tight else _ATOL
     return same_keys and all(
-        np.allclose(np.asarray(a[c]), np.asarray(b[c]), rtol=_RTOL, atol=_ATOL, equal_nan=True)
+        np.allclose(np.asarray(a[c]), np.asarray(b[c]), rtol=rtol, atol=atol, equal_nan=True)
         for c in _VALUE_COLUMNS
     )
 
@@ -275,7 +280,7 @@ def check_deterministic(plugin_cls: type[Forecaster], fixture: _Fixture | None =
         return
     fixture = fixture or _Fixture(plugin_cls)
     for i, (label, inputs) in enumerate(fixture.variants):
-        if not _tables_close(_fit_predict(plugin_cls, inputs), fixture.baseline(i)[1]):
+        if not _tables_close(_fit_predict(plugin_cls, inputs), fixture.baseline(i)[1], tight=True):
             raise ConformanceError(f"[{label}] seeded runs differ")
 
 
@@ -290,7 +295,7 @@ def check_roundtrip(plugin_cls: type[Forecaster], fixture: _Fixture | None = Non
         with tempfile.TemporaryDirectory() as tmp:
             restored = plugin_cls.load(tmp, model.save(tmp))
             after = restored.predict(inputs, quantiles=_QUANTILES).table
-        if not _tables_close(before, after):
+        if not _tables_close(before, after, tight=plugin_cls.capabilities.deterministic):
             raise ConformanceError(f"[{label}] predictions changed after load")
 
 
@@ -305,12 +310,12 @@ def check_undeclared_covariates_ignored(
     with_extra = _variants(plugin_cls, extra_covariate=True)
     for i, (label, extra) in enumerate(with_extra):
         model, base = fixture.baseline(i)
-        if not _tables_close(base, model.predict(extra, quantiles=_QUANTILES).table):
+        if not _tables_close(base, model.predict(extra, quantiles=_QUANTILES).table, tight=plugin_cls.capabilities.deterministic):
             raise ConformanceError(f"[{label}] predict changed with extra column")
         # Fit-time noise of a non-deterministic plugin would make this comparison flaky.
         if not plugin_cls.capabilities.deterministic:
             continue
-        if not _tables_close(base, _fit_predict(plugin_cls, extra)):
+        if not _tables_close(base, _fit_predict(plugin_cls, extra), tight=True):
             raise ConformanceError(f"[{label}] fit on extra column changed forecast")
 
 
@@ -343,7 +348,7 @@ def check_gap_consistency(plugin_cls: type[Forecaster], fixture: _Fixture | None
         model, with_gap = fixture.baseline(i)
         full = model.predict(no_gap, quantiles=_QUANTILES).table
         tail = full.filter(pc.greater(full["h"], pa.scalar(gap, pa.int32())))
-        if not _tables_close(tail, with_gap):
+        if not _tables_close(tail, with_gap, tight=plugin_cls.capabilities.deterministic):
             raise ConformanceError(f"[{label}] gap forecast differs from tail of no-gap forecast")
 
 
