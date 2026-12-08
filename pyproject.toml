@@ -125,6 +125,7 @@ extend-immutable-calls = ["fastapi.Depends", "peyto.api.deps.require_role"]
 [tool.ruff.lint.per-file-ignores]
 # pytest fixtures imported from api_fixtures are "redefined" by test arguments.
 "tests/integration/test_api_*.py" = ["F811"]
+"tests/integration/test_cron_retrain_promotion.py" = ["F811"]
 
 [tool.mypy]
 python_version = "3.12"

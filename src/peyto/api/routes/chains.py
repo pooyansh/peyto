@@ -149,6 +149,29 @@ def _chain_kwargs(body: ChainCreate, spec_version: int) -> dict[str, Any]:
     }
 
 
+_LEDGER_SQL = (
+    "INSERT INTO monitoring.retrains (spec, rule, last_origin, chain_id, strategy, state, trigger)"
+    " VALUES (%s, %s, %s, %s, %s, 'triggered', 'cron')"
+    " ON CONFLICT (spec, rule, last_origin) DO NOTHING"
+)
+
+
+def _record_cron_retrain(conn: psycopg.Connection[Any], body: ChainCreate, chain_id: UUID) -> None:
+    """I-27: put a new cron retrain chain in the decay-retrain ledger.
+
+    The monitor settles every ``triggered`` row whose train finished, so the cron retrain is
+    auto-promoted (or not) by the same safe path as a decay retrain: flag on, the spec's current
+    rule still ``promotion: auto``, the full gate, ``system:auto`` in the audit. The row is keyed
+    by the scheduled instant, so each fire of a rule is its own row.
+    """
+    assert body.retrain is not None
+    instant = body.scheduled_at or body.origin
+    conn.execute(
+        _LEDGER_SQL,
+        (body.spec, body.retrain.rule, instant, chain_id, body.retrain.strategy),
+    )
+
+
 @router.post("/chains", response_model=ChainCreated, status_code=201)
 def post_chain(
     body: ChainCreate,
@@ -187,6 +210,8 @@ def post_chain(
                 else:
                     pinned = None
                 _pin(conn, result.job_ids, pinned)
+                if body.retrain is not None:
+                    _record_cron_retrain(conn, body, result.chain_id)
     except (InvalidOriginError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     conn.commit()

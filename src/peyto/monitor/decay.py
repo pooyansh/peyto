@@ -26,6 +26,9 @@ Ledger
     Every firing is a row of ``monitoring.retrains``, unique per ``(spec, rule, last_origin)``
     and always written with ``INSERT ... ON CONFLICT`` (no read-then-write), so cycles and
     restarts are idempotent. See ``db/migrations/080_monitoring.sql`` for the states.
+    A cron retrain (``POST /v1/chains`` with ``retrain``) writes its own row, ``trigger = 'cron'``
+    and ``last_origin`` = the scheduled instant, when the API creates the chain (I-27); from then
+    on it is settled below exactly like a decay retrain.
 
 RET-5
     One retrain per spec at a time: nothing is submitted while a retrain job of the spec is

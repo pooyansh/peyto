@@ -188,6 +188,12 @@ platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to 
 | `--once` | run one tick and exit (exit 1 if the API was unreachable) |
 | `--backfill SPEC --start T --end T [--rule NAME]` | one chain per grid period of `SPEC` in `[start, end)` through `/v1/specs/{name}/origins`; `--rule` picks the `on: period` rule when a spec has several |
 
+A cron retrain rule with `promotion: auto` is promoted like a decay retrain: when the API creates
+its chain it records a `monitoring.retrains` row (`trigger = 'cron'`), and the monitor, once the
+train has finished, runs the full gate and promotes as `system:auto` only while
+`PEYTO_AUTO_PROMOTION` is on and the rule still says `auto`. A `promotion: approve` rule leaves
+the challenger for a human.
+
 An official predict created by a chain has no model version: the inference worker resolves
 `@champion` when it runs it and records the version on the job and in the run manifest
 (`predict.resolved_from`). With no champion the job fails with "no model version pinned and
