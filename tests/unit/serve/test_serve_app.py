@@ -208,3 +208,26 @@ def test_allow_stale_never_moves_forward(env: Env) -> None:
         got = _post(env, series=["a"], allow_stale=allow)
         assert got.status_code == 409
         assert got.json()["detail"]["stale"] == ["a"]
+
+
+def test_online_store_failure_is_503_for_forecast_and_features(env: Env) -> None:
+    env.store.down = True
+    client = TestClient(env.app)
+    forecast = _post(env)
+    features = client.get("/v1/online/features", params={"spec": NAME, "series_id": "a"})
+    assert forecast.status_code == features.status_code == 503
+    assert "unavailable" in forecast.json()["detail"]
+    assert env.logged == []
+
+
+def test_malformed_online_data_is_500_with_a_message(env: Env) -> None:
+    ys, keys, end = env.store.rows["a"]
+    env.store.rows["a"] = (ys[:-1], keys, end)  # one value short
+
+    forecast = _post(env, series=["a"])
+    features = TestClient(env.app).get(
+        "/v1/online/features", params={"spec": NAME, "series_id": "a"}
+    )
+
+    assert forecast.status_code == features.status_code == 500
+    assert "values but" in forecast.json()["detail"]

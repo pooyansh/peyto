@@ -7,8 +7,8 @@ import logging
 import math
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
 
 from peyto.api.deps import MODELER, VIEWER, Principal, require_role
+from peyto.features.errors import OnlineDataError, OnlineStoreUnavailable
 from peyto.features.online import OnlineFeatureSource
 from peyto.registry import ReadOnlyRegistry, build_registry, check_registry_settings
 from peyto.serve.catalog import ServedSpec, SpecCatalog, UnknownSpec, postgres_loader
@@ -135,6 +136,21 @@ def _model(cache: ModelCache, spec: str, version: int | None) -> Any:
         ) from exc
 
 
+@contextmanager
+def _online_errors() -> Iterator[None]:
+    """Answer 503 when the online store fails and 500 when what it holds is malformed."""
+    try:
+        yield
+    except OnlineStoreUnavailable as exc:
+        _LOG.exception("online store failed")
+        raise HTTPException(status_code=503, detail="online store unavailable") from exc
+    except OnlineDataError as exc:
+        _LOG.exception("online store returned malformed data")
+        raise HTTPException(
+            status_code=500, detail=f"online data does not fit the request: {exc}"
+        ) from exc
+
+
 def _log(request_log: RequestLog, result: OnlineForecast, series: tuple[str, ...]) -> None:
     try:
         request_log(result, series)
@@ -166,14 +182,15 @@ def post_forecast(
     model = _model(_state(request, "cache"), body.spec, body.model_version)
     online: OnlineFeatureSource = _state(request, "online")
     try:
-        result = online_forecast(
-            served,
-            model,
-            online,
-            series=series,
-            now=clock(),
-            allow_stale=body.allow_stale,
-        )
+        with _online_errors():
+            result = online_forecast(
+                served,
+                model,
+                online,
+                series=series,
+                now=clock(),
+                allow_stale=body.allow_stale,
+            )
     except OnlineStale as exc:
         detail = {"message": str(exc), "origin": exc.origin.isoformat(), "stale": list(exc.stale)}
         raise HTTPException(status_code=409, detail=detail) from exc
@@ -194,7 +211,8 @@ def get_features(
     """The raw online window of one series (as stored, NaN shown as null)."""
     _served(_state(request, "catalog"), spec)
     online: OnlineFeatureSource = _state(request, "online")
-    window = online.raw_windows([series_id]).get(series_id)
+    with _online_errors():
+        window = online.raw_windows([series_id]).get(series_id)
     if window is None:
         raise HTTPException(status_code=404, detail=f"no online features for {series_id!r}")
     return FeaturesOut(
