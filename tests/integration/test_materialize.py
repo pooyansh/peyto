@@ -1,0 +1,128 @@
+"""materialize job against Feast: online store gets the latest value; reruns are no-ops."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import psycopg
+import pytest
+from api_job_support import job_row, run_manifest, worker_ctx
+from feast import FeatureStore
+from testcontainers.community.postgres import PostgresContainer
+
+from peyto.features.factory import build_feature_source
+from peyto.features.feast import FeastFeatureSource
+from peyto.worker.loop import run_once
+
+Db = dict[str, psycopg.Connection[Any]]
+ENTITY = "e1"
+PERIOD = "2026-01-01T00:00:00+00:00"
+
+
+@pytest.fixture
+def feast_source(
+    feast_store: FeatureStore,
+    postgres_container: PostgresContainer,
+    features_db: str,
+    features_conns: Db,
+) -> FeastFeatureSource:
+    features_conns["super"].execute("TRUNCATE features.target_values, online.peyto_target_values")
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(
+            host=postgres_container.get_container_host_ip(),
+            port=int(postgres_container.get_exposed_port(5432)),
+            user="feature_reader",
+            dbname=features_db,
+            autocommit=True,
+        )
+
+    return FeastFeatureSource(feast_store, connect)
+
+
+def _put(conn: psycopg.Connection[Any], y: float) -> None:
+    """Insert a value known now (database clock, the clock claims use for as_of).
+
+    The session-wide Feast registry remembers the last materialized end, so fixed past
+    timestamps would fall before the window of every test but the first.
+    """
+    conn.execute(
+        "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
+        " VALUES (%s, %s, %s, now())",
+        (ENTITY, PERIOD, y),
+    )
+
+
+def _online(store: FeatureStore) -> list[Any]:
+    got = store.get_online_features(
+        features=store.get_feature_service("target_values_v1"),
+        entity_rows=[{"entity_id": ENTITY, "target_ts": PERIOD}],
+    ).to_dict()
+    return list(got["y"])
+
+
+def _materialize(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    container: PostgresContainer,
+    tmp_path: Path,
+    source: FeastFeatureSource,
+) -> UUID:
+    job_id = insert_job(db["api"], kind="materialize", queue="experiment", spec_name=None)
+    ctx = worker_ctx(container, "exp_role", tmp_path, features=source)
+    assert run_once(ctx, "experiment") is True
+    row = job_row(db["super"], job_id)
+    assert row["state"] == "SUCCEEDED", row["error"]
+    return job_id
+
+
+def test_materialize_serves_latest_value_and_a_rerun_is_a_noop(
+    db: Db,
+    features_conns: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    feast_source: FeastFeatureSource,
+    feast_store: FeatureStore,
+) -> None:
+    _put(features_conns["loader"], 1.0)
+    _put(features_conns["loader"], 2.0)
+    first = _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
+    assert _online(feast_store) == [2.0]
+    assert run_manifest(db["super"], first)["materialized_to"].endswith("+00:00")
+
+    # Wipe the online table: a second run with no new data must not write anything back.
+    features_conns["super"].execute("TRUNCATE online.peyto_target_values")
+    _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
+    assert _online(feast_store) == [None]
+
+
+def test_materialize_picks_up_data_that_arrived_since_the_last_run(
+    db: Db,
+    features_conns: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    feast_source: FeastFeatureSource,
+    feast_store: FeatureStore,
+) -> None:
+    _put(features_conns["loader"], 1.0)
+    _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
+    assert _online(feast_store) == [1.0]
+    _put(features_conns["loader"], 5.0)
+    _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
+    assert _online(feast_store) == [5.0]
+
+
+def test_factory_builds_a_feast_source_from_env(feast_dsn: Any, feast_store: FeatureStore) -> None:
+    env = {
+        "PEYTO_FEATURE_SOURCE": "feast",
+        "FEAST_PG_HOST": feast_dsn.host,
+        "FEAST_PG_PORT": str(feast_dsn.port),
+        "FEAST_PG_DB": feast_dsn.database,
+        "FEAST_PG_USER": feast_dsn.user,
+    }
+    assert isinstance(build_feature_source(env), FeastFeatureSource)

@@ -128,3 +128,11 @@ class FeastFeatureSource:
         stamps = [datetime.fromisoformat(t).astimezone(UTC) for t in frame["target_ts"]]
         out = observation_table(frame["entity_id"].tolist(), stamps, frame[_FEATURE].tolist())
         return out.sort_by([("series_id", "ascending"), ("ds", "ascending")])
+
+    def materialize(self, end: datetime) -> None:
+        """Load values known up to ``end`` into the online store, from the last materialized end.
+
+        Feast tracks the materialized interval per feature view, so a repeat call with nothing
+        new written since is a no-op.
+        """
+        self._store.materialize_incremental(end_date=end)

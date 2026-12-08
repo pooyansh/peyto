@@ -65,7 +65,8 @@ def test_materialize_incremental_serves_latest_value_online(
 ) -> None:
     _insert(features_conns["loader"], 1.0, T1)
     _insert(features_conns["loader"], 2.0, T2)
-    store.materialize_incremental(end_date=T2 + EPS)
+    # Explicit window: the session-wide store remembers incremental intervals across tests.
+    store.materialize(start_date=T1 - EPS, end_date=T2 + EPS)
     online = store.get_online_features(
         features=store.get_feature_service("target_values_v1"),
         entity_rows=[{"entity_id": ENTITY, "target_ts": PERIOD}],
