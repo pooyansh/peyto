@@ -12,9 +12,11 @@ from typing import Any
 import psycopg
 
 from peyto.features.port import FeatureSource
+from peyto.lineage import LineageEmitter, emitter_from_env
 from peyto.monitor import MetricsSink
 from peyto.registry import ModelRegistry
 from peyto.worker.context import WorkerContext
+from peyto.worker.lineage import sink_failure_hook
 
 __all__ = ["ConfigError", "build_context", "connector", "require"]
 
@@ -51,18 +53,29 @@ def build_context(
     registry: ModelRegistry,
     image_tag: str | None,
     sink: MetricsSink | None = None,
+    lineage: LineageEmitter | None = None,
     workdir_prefix: str = "peyto-worker-",
 ) -> WorkerContext:
     """The context a handler runs with.
 
     The scratch directory is ``PEYTO_WORKDIR`` (created if missing), else a fresh temporary
-    one; the worker id is ``PEYTO_WORKER_ID``, else ``<host>:<pid>``.
+    one; the worker id is ``PEYTO_WORKER_ID``, else ``<host>:<pid>``. Unless ``lineage`` is
+    given, the lineage emitter comes from ``OPENLINEAGE_URL`` / ``OPENLINEAGE_FILE_DIR`` (none
+    set: lineage off); failed deliveries are recorded on ``sink`` when there is one.
 
     Raises:
         OSError: If the scratch directory cannot be created.
+        ConfigError: If lineage is configured but the ``lineage`` extra is not installed.
     """
     workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix=workdir_prefix))
     workdir.mkdir(parents=True, exist_ok=True)
+    if lineage is None:
+        try:
+            lineage = emitter_from_env(on_failure=sink_failure_hook(sink) if sink else None)
+        except ImportError as exc:
+            raise ConfigError(
+                f"lineage is configured but the 'lineage' extra is missing: {exc}"
+            ) from exc
     return WorkerContext(
         connect=connect,
         features=features,
@@ -71,4 +84,5 @@ def build_context(
         workdir=workdir,
         worker_id=os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         sink=sink,
+        lineage=lineage,
     )

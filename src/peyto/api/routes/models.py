@@ -10,11 +10,12 @@ from datetime import datetime
 from typing import Annotated, Any
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from peyto.api.deps import APPROVER, VIEWER, Principal, get_conn, get_registry, require_role
+from peyto.lineage.promotion import promotion_hook
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence, version_problems
 from peyto.promotion.gate import Evidence, GateConfig, GateResult, evaluate
@@ -190,6 +191,7 @@ def get_gate(
 def promote(
     name: str,
     body: PromoteBody,
+    request: Request,
     principal: Principal = Depends(require_role(APPROVER)),
     conn: Conn = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
@@ -205,6 +207,7 @@ def promote(
             actor=principal.name,
             reason=body.reason,
             gate=result,
+            on_promoted=promotion_hook(request.app.state.lineage),
         )
     except GateFailed as exc:
         return JSONResponse(
@@ -219,6 +222,7 @@ def promote(
 def rollback(
     name: str,
     body: RollbackBody,
+    request: Request,
     principal: Principal = Depends(require_role(APPROVER)),
     conn: Conn = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
@@ -232,6 +236,7 @@ def rollback(
             actor=principal.name,
             reason=body.reason,
             to_version=body.to_version,
+            on_promoted=promotion_hook(request.app.state.lineage),
         )
     except VersionNotFound as exc:
         raise _not_found(exc) from exc

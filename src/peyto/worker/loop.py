@@ -13,6 +13,7 @@ from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.worker import handlers
 from peyto.worker.context import WorkerContext
+from peyto.worker.lineage import AttemptLineage
 
 __all__ = ["run", "run_once"]
 
@@ -40,11 +41,14 @@ def _fail_job(
 def _dispatch(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
-    QueueClient(conn).record_manifest(
-        lease,
-        {"worker": ctx.worker_id, "image_tag": ctx.image_tag, "kind": lease.job.kind},
-        strict=True,
-    )
+    manifest: dict[str, Any] = {
+        "worker": ctx.worker_id,
+        "image_tag": ctx.image_tag,
+        "kind": lease.job.kind,
+    }
+    if ctx.lineage.failures:
+        manifest["lineage_emit_failed"] = ctx.lineage.failures  # this worker's count so far
+    QueueClient(conn).record_manifest(lease, manifest, strict=True)
     handler = handlers.HANDLERS.get(lease.job.kind)
     if handler is None:
         _fail(conn, lease, f"no handler for kind {lease.job.kind}")
@@ -58,6 +62,7 @@ def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> b
         return False
     keeper = LeaseKeeper(ctx.connect, lease)
     keeper.start()
+    lineage = AttemptLineage.begin(ctx, conn, lease)
     try:
         _dispatch(ctx, conn, lease, keeper)
     except LeaseLost:
@@ -68,6 +73,7 @@ def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> b
         _fail_job(ctx, conn, lease, f"{type(exc).__name__}: {exc}")
     finally:
         keeper.stop()
+        lineage.end(conn)
     return True
 
 

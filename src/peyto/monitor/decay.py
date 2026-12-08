@@ -229,6 +229,7 @@ class DecayRetrain:
         registry: Writable model registry: names the champion whose origins count, and
             auto-promotion moves its aliases.
         auto_promotion: Whether ``promotion: auto`` rules may promote (``PEYTO_AUTO_PROMOTION``).
+        on_promoted: Hook called after each auto-promotion (lineage); see ``service.promote``.
     """
 
     def __init__(
@@ -237,7 +238,9 @@ class DecayRetrain:
         registry: ModelRegistry,
         *,
         auto_promotion: bool = True,
+        on_promoted: service.OnPromoted | None = None,
     ) -> None:
+        self._on_promoted = on_promoted
         self._connect = connect_actions
         self._registry = registry
         self._auto = auto_promotion
@@ -426,6 +429,7 @@ class DecayRetrain:
                     actor=AUTO_APPROVER,
                     reason=f"auto-promotion after decay retrain {pending.rule}",
                     gate=gate,
+                    on_promoted=self._on_promoted,
                 )
             except service.GateFailed as exc:
                 return "gate_failed", str(exc)

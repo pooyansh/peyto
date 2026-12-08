@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ import psycopg
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper
+from peyto.lineage import LineageEmitter, NoopEmitter
 from peyto.monitor import MetricsSink
 from peyto.registry import ModelRegistry
 
@@ -30,6 +31,7 @@ class WorkerContext:
         workdir: Scratch directory for model artifacts.
         worker_id: Identity used in the lease token.
         sink: Monitoring output (the ``monitoring`` queue's handlers); None elsewhere.
+        lineage: Where run events go (START on claim, a terminal event at the end).
     """
 
     connect: Callable[[], psycopg.Connection[Any]]
@@ -39,6 +41,7 @@ class WorkerContext:
     workdir: Path
     worker_id: str
     sink: MetricsSink | None = None
+    lineage: LineageEmitter = field(default_factory=NoopEmitter)
 
 
 Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]

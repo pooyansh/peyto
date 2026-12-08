@@ -103,3 +103,18 @@ def test_promotion_hook_emits_through_the_emitter() -> None:
     emitter = Collect()
     promotion_hook(emitter, NS)("entity_daily", None, 1)
     assert [e.job_name for e in emitter.events] == ["entity_daily.promote"]
+
+
+def test_failed_deliveries_are_recorded_as_data_checks_on_the_sink() -> None:
+    from peyto.lineage import EventType as Kind
+    from peyto.monitor import InMemorySink
+    from peyto.worker.lineage import CHECK_NAME, sink_failure_hook
+
+    sink = InMemorySink()
+    event = RunEvent(
+        Kind.START, datetime(2026, 12, 8, tzinfo=UTC), "r", "entity_daily.evaluate", "evaluate"
+    )
+    sink_failure_hook(sink)(event, RuntimeError("down"))
+    [check] = sink.data_checks
+    assert (check["spec"], check["check"], check["value"]) == ("entity_daily", CHECK_NAME, 1.0)
+    assert check["details"]["error"] == "RuntimeError: down"

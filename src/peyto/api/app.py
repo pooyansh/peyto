@@ -26,6 +26,7 @@ from peyto.api.routes import (
     specs,
 )
 from peyto.api.settings import ApiSettings
+from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
 
@@ -49,6 +50,14 @@ def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
         _LOG.exception("startup reconcile skipped: registry error (see /readyz)")
 
 
+def _build_lineage() -> LineageEmitter:
+    try:
+        return emitter_from_env()
+    except ImportError:
+        _LOG.exception("lineage is configured but the 'lineage' extra is missing: lineage is off")
+        return NoopEmitter()
+
+
 def create_app(
     settings: ApiSettings | None = None, registry: ModelRegistry | None = None
 ) -> FastAPI:
@@ -64,11 +73,13 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         reg = registry if registry is not None else build_registry(cfg)
         app.state.registry = reg
+        app.state.lineage = _build_lineage()
         if cfg.reconcile_on_startup:
             _reconcile(cfg, reg)
         try:
             yield
         finally:
+            app.state.lineage.close()
             close = getattr(reg, "close", None)
             if registry is None and callable(close):
                 close()
@@ -76,6 +87,7 @@ def create_app(
     app = FastAPI(title="peyto API", lifespan=lifespan)
     app.state.settings = cfg
     app.state.registry = None
+    app.state.lineage = NoopEmitter()
 
     @app.exception_handler(psycopg.OperationalError)
     async def _db_down(_: Request, exc: psycopg.OperationalError) -> JSONResponse:

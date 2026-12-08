@@ -36,6 +36,8 @@ import psycopg
 from peyto.features.factory import FEATURE_SOURCE_ENV, build_feast_store, build_feature_source
 from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
+from peyto.lineage import LineageEmitter
+from peyto.lineage.promotion import promotion_hook
 from peyto.monitor.alerts import PostgresAlertStore, WebhookNotifier
 from peyto.monitor.checks.base import Check, stored_specs
 from peyto.monitor.checks.deadlines import DeadlineMissedCheck
@@ -128,12 +130,17 @@ def _checks(features: FeatureSource) -> list[Check]:
     return checks
 
 
-def _decay(registry: ModelRegistry) -> DecayRetrain | None:
+def _decay(registry: ModelRegistry, lineage: LineageEmitter) -> DecayRetrain | None:
     api_dsn = os.environ.get(API_DSN_ENV)
     if not api_dsn:
         log.warning("%s is not set: decay-triggered retrain is off", API_DSN_ENV)
         return None
-    return DecayRetrain(connector(api_dsn), registry, auto_promotion=auto_promotion_enabled())
+    return DecayRetrain(
+        connector(api_dsn),
+        registry,
+        auto_promotion=auto_promotion_enabled(),
+        on_promoted=promotion_hook(lineage),
+    )
 
 
 def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
@@ -163,7 +170,7 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
         sink=sink,
         workdir_prefix="peyto-monitor-",
     )
-    loop = MonitorLoop(connect, engine, _checks(features), _decay(registry), loop_sink)
+    loop = MonitorLoop(connect, engine, _checks(features), _decay(registry, ctx.lineage), loop_sink)
     return loop, ctx
 
 
@@ -211,6 +218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         stop.set()
         claimer.join()
+        ctx.lineage.close()
     return 0
 
 
