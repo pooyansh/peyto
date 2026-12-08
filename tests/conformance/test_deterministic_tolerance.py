@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Self
 
 import numpy as np
 import pyarrow as pa
@@ -206,6 +206,7 @@ class TestTwoToleranceClasses:
 
     def test_non_deterministic_plugin_with_1e_minus_7_drift_passes_roundtrip(self) -> None:
         """A non-deterministic plugin with ~1e-7 relative drift should pass roundtrip."""
+
         # Use the _LargeDrift class but with 1e-7 drift instead of 1e-3
         class _NonDeterministicWithSmallDrift(SeasonalNaive):
             name: ClassVar[str] = "test_non_det_small_drift"
@@ -242,16 +243,18 @@ class TestTwoToleranceClasses:
                 return SeasonalNaive.save(self, directory)
 
             @classmethod
-            def load(cls, directory: str, manifest: dict[str, str]) -> "Self":
+            def load(cls, directory: str, manifest: dict[str, str]) -> Self:
                 return SeasonalNaive.load(directory, manifest)
 
         fixture = _Fixture(_NonDeterministicWithSmallDrift)
         # Roundtrip should pass with loose tolerance (rtol=1e-6)
         from peyto.conformance import check_roundtrip
+
         check_roundtrip(_NonDeterministicWithSmallDrift, fixture)  # must not raise
 
     def test_deterministic_plugin_with_1e_minus_7_drift_fails_deterministic(self) -> None:
         """A deterministic plugin with 1e-7 drift should fail deterministic check."""
+
         # Use the _LargeDrift class but with 1e-7 drift instead of 1e-3
         class _DeterministicWithSmallDrift(SeasonalNaive):
             name: ClassVar[str] = "test_det_small_drift"

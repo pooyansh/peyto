@@ -310,7 +310,11 @@ def check_undeclared_covariates_ignored(
     with_extra = _variants(plugin_cls, extra_covariate=True)
     for i, (label, extra) in enumerate(with_extra):
         model, base = fixture.baseline(i)
-        if not _tables_close(base, model.predict(extra, quantiles=_QUANTILES).table, tight=plugin_cls.capabilities.deterministic):
+        if not _tables_close(
+            base,
+            model.predict(extra, quantiles=_QUANTILES).table,
+            tight=plugin_cls.capabilities.deterministic,
+        ):
             raise ConformanceError(f"[{label}] predict changed with extra column")
         # Fit-time noise of a non-deterministic plugin would make this comparison flaky.
         if not plugin_cls.capabilities.deterministic:
