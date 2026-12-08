@@ -11,6 +11,13 @@ x-peyto: &peyto
 x-pg-trust: &pg-trust
   POSTGRES_HOST_AUTH_METHOD: trust
 
+# The workers' Feast client login (feast_worker, db/features/011); the API gets none of this.
+x-feast-worker-env: &feast-worker-env
+  FEAST_PG_HOST: feast-db
+  FEAST_PG_PORT: "5432"
+  FEAST_PG_DB: peyto_features
+  FEAST_PG_USER: feast_worker
+
 services:
   postgres:
     image: postgres:16
@@ -55,6 +62,18 @@ services:
       postgres: {condition: service_healthy}
       feast-db: {condition: service_healthy}
 
+  feast-apply:
+    <<: *peyto
+    restart: "no"
+    command: ["peyto-feast-apply"]
+    environment:
+      FEAST_PG_HOST: feast-db
+      FEAST_PG_PORT: "5432"
+      FEAST_PG_DB: peyto_features
+      FEAST_PG_USER: feast
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
   mlflow:
     image: ghcr.io/mlflow/mlflow:v3.18.0  # same version as the locked client
     command:
@@ -90,7 +109,8 @@ services:
     command: ["peyto-worker", "--queue", "experiment"]
     environment:
       PEYTO_APP_DSN: postgresql://exp_role@postgres:5432/forecast_app
-      PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
+      PEYTO_FEATURE_SOURCE: feast
+      <<: *feast-worker-env
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
@@ -98,7 +118,7 @@ services:
     volumes:
       - workdir-exp:/var/lib/peyto/work
     depends_on:
-      migrate: {condition: service_completed_successfully}
+      feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
 
   worker-inf:
@@ -106,7 +126,8 @@ services:
     command: ["peyto-worker", "--queue", "inference"]
     environment:
       PEYTO_APP_DSN: postgresql://inf_role@postgres:5432/forecast_app
-      PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
+      PEYTO_FEATURE_SOURCE: feast
+      <<: *feast-worker-env
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
@@ -114,7 +135,7 @@ services:
     volumes:
       - workdir-inf:/var/lib/peyto/work
     depends_on:
-      migrate: {condition: service_completed_successfully}
+      feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
 
   console:

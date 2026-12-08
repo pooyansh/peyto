@@ -18,6 +18,7 @@ peyto-console = "peyto.console.app:main"
 peyto-api = "peyto.api.app:main"
 peyto-worker = "peyto.worker.cli:main"
 peyto-migrate = "peyto.migrate:main"
+peyto-feast-apply = "peyto.feast_repo.cli:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
