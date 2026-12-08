@@ -192,6 +192,30 @@ services:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
 
+  scheduler:
+    <<: *peyto
+    # Fires the chains of every spec's run rules and cron retrain rules through the API only
+    # (no database, no feature store). It needs its own API key with the `service` role:
+    # create it once (docs/deploy.md, "Scheduler") and either put it in PEYTO_SCHEDULER_KEY or
+    # write it to /var/lib/peyto/scheduler/key; the file is re-read every tick, and without a
+    # key the scheduler stays up and idle.
+    command:
+      - peyto-scheduler
+      - --api
+      - http://api:8000
+      - --key-file
+      - /var/lib/peyto/scheduler/key
+      - --state
+      - /var/lib/peyto/scheduler/state.json
+    environment:
+      PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
+      PEYTO_SCHEDULER_TICK: ${PEYTO_SCHEDULER_TICK:-60s}
+      PEYTO_SCHEDULER_CATCH_UP: ${PEYTO_SCHEDULER_CATCH_UP:-1h}
+    volumes:
+      - schedulerdata:/var/lib/peyto/scheduler
+    depends_on:
+      api: {condition: service_started}
+
   console:
     <<: *peyto
     command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
@@ -208,3 +232,4 @@ volumes:
   workdir-exp:
   workdir-inf:
   workdir-mon:
+  schedulerdata:

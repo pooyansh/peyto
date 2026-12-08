@@ -22,7 +22,7 @@ DSN_VARS = {
 }
 EXPECTED_SERVICES = {
     "postgres", "feast-db", "migrate", "feast-apply", "mlflow", "api", "worker-exp", "worker-inf",
-    "console", "serve", "monitor",
+    "console", "serve", "monitor", "scheduler",
 }  # fmt: skip
 
 
@@ -105,6 +105,22 @@ def test_monitor_runs_both_loops_with_its_own_login_and_read_only_online_access(
     deps = monitor["depends_on"]
     assert deps["feast-apply"]["condition"] == "service_completed_successfully"
     assert any("monitoring.yaml" in str(v) for v in monitor["volumes"])
+
+
+def test_scheduler_only_talks_to_the_api_with_its_own_key(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    scheduler = services["scheduler"]
+    env = _env(scheduler)
+    command = scheduler["command"]
+    assert command[0] == "peyto-scheduler"
+    assert command[command.index("--api") + 1] == "http://api:8000"
+    # No database, feature store or registry access: the API is its only dependency.
+    assert not [k for k in env if k.endswith("DSN") or k.startswith(("FEAST_", "PEYTO_REGISTRY"))]
+    assert env["PEYTO_SCHEDULER_KEY"].startswith("${PEYTO_SCHEDULER_KEY")
+    key_file = command[command.index("--key-file") + 1]
+    assert any(str(v).endswith(key_file.rsplit("/", 1)[0]) for v in scheduler["volumes"])
+    assert scheduler["depends_on"]["api"]["condition"] == "service_started"
 
 
 def test_serve_is_opt_in_through_a_compose_profile(

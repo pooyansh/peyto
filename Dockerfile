@@ -1,4 +1,4 @@
-# One image for every peyto service (api, console, workers, monitor, migrate); the command differs.
+# One image for every peyto service; the command differs (api, console, workers, monitor, scheduler).
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
@@ -9,14 +9,15 @@ WORKDIR /app
 # Dependencies first so source edits do not invalidate this layer.
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project \
-    --extra api --extra console --extra worker --extra monitor --extra mlflow --extra feast
+    --extra api --extra console --extra worker --extra monitor --extra scheduler --extra mlflow --extra feast
 
 COPY src ./src
 COPY db ./db
 RUN uv sync --frozen --no-dev \
-    --extra api --extra console --extra worker --extra monitor --extra mlflow --extra feast \
+    --extra api --extra console --extra worker --extra monitor --extra scheduler --extra mlflow --extra feast \
     && useradd --system --create-home --uid 10001 peyto \
-    && mkdir -p /var/lib/peyto/work && chown peyto /var/lib/peyto/work
+    && mkdir -p /var/lib/peyto/work /var/lib/peyto/scheduler \
+    && chown peyto /var/lib/peyto/work /var/lib/peyto/scheduler
 
 ENV PATH=/app/.venv/bin:$PATH
 USER peyto

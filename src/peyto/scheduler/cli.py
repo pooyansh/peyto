@@ -60,7 +60,11 @@ def _parser() -> argparse.ArgumentParser:
         default=env("PEYTO_SCHEDULER_KEY_FILE"),
         help="file holding the API key when the variable is unset",
     )
-    parser.add_argument("--tick", default=DEFAULT_TICK, help="time between ticks (e.g. 60s)")
+    parser.add_argument(
+        "--tick",
+        default=env("PEYTO_SCHEDULER_TICK", DEFAULT_TICK),
+        help="time between ticks (e.g. 60s)",
+    )
     parser.add_argument(
         "--catch-up",
         default=env("PEYTO_SCHEDULER_CATCH_UP", DEFAULT_CATCH_UP),

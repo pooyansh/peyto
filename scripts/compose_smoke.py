@@ -16,7 +16,8 @@ Environment (defaults match compose.yaml):
     PEYTO_SMOKE_TIMEOUT  seconds to wait for each job or readiness probe (240)
 
 Database access stays inside the containers (neither Postgres publishes a host port): the
-first admin key comes from ``peyto-api create-key`` and the observations are loaded by a short
+first admin key comes from ``peyto-api create-key`` (so does the scheduler's ``service`` key,
+written into the scheduler container at the end) and the observations are loaded by a short
 script run in the ``api`` container as the ``feature_loader`` login.
 """
 
@@ -53,6 +54,7 @@ LONG_RUNNING = (
     "api",
     "worker-exp",
     "worker-inf",
+    "scheduler",
     "serve",
     "console",
 )
@@ -324,31 +326,53 @@ def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float)
     )  # fmt: skip
     report.record("mlflow", True, f"model v{version} registered and promoted to champion")
 
-    # Gap: an official predict step created by POST /v1/chains is never pinned to the champion
-    # and the worker fails it ("no model version pinned"). POST /v1/runs pins the champion, so
-    # materialize goes through a chain and predict through a run.
+    # An official predict step of a chain carries no pin: the worker resolves @champion (I-25).
     chain = api.call(
         "POST", "/v1/chains", admin, (200, 201),
         json={
             "spec": SPEC_NAME,
-            "steps": ["materialize"],
+            "steps": ["materialize", "predict"],
             "origin": origin,
+            "as_of": "at_run",  # the observations were loaded after the period's own as_of
             "materialize_trigger": f"smoke-{tag}",
         },
     )  # fmt: skip
     wait_for(
-        lambda: chain_status(api, viewer, chain["chain_id"], timeout), "materialize chain", timeout
+        lambda: chain_status(api, viewer, chain["chain_id"], timeout), "official chain", timeout
     )
-    predict = api.call(
-        "POST", "/v1/runs", admin, (202,),
-        json={"spec": SPEC_NAME, "kind": "predict", "origin": origin, "purpose": "official"},
-    )  # fmt: skip
-    api.wait_jobs(viewer, [str(predict["job_id"])], timeout, "official predict")
-    report.record("worker-inf", True, "materialize and official predict jobs SUCCEEDED")
+    report.record("worker-inf", True, "materialize and champion-resolved predict chain SUCCEEDED")
     published = published_forecast(api, viewer, origin)
     report.record("api", True, f"published forecast read: {len(published)} rows at {origin}")
     check_serve(report, urls["serve"], viewer, published, origin, timeout)
     check_console(report, urls["console"])
+    check_scheduler(project, report, tag, timeout)
+
+
+def install_scheduler_key(project: str, key: str) -> None:
+    """Write the scheduler's key where the container reads it (re-read on every tick)."""
+    done = compose(
+        project, "exec", "-T", "scheduler", "sh", "-c",
+        "umask 077 && cat > /var/lib/peyto/scheduler/key", stdin=key,
+    )  # fmt: skip
+    if done.returncode != 0:
+        raise SmokeError(f"could not install the scheduler key: {done.stderr.strip()}")
+
+
+def check_scheduler(project: str, report: Report, tag: str, timeout: float) -> None:
+    """The scheduler container authenticates with its own service key and fires a chain.
+
+    This runs last: with a key it plans the spec's last hour of periods, which must not race
+    the flow's own official run of the same origin.
+    """
+    key = create_key(project, f"smoke-scheduler-{tag}", "service")
+    install_scheduler_key(project, key)
+
+    def fired() -> str | None:
+        logs = compose(project, "logs", "--no-log-prefix", "scheduler").stdout
+        return None if f"fired spec={SPEC_NAME}" in logs else "no fired line in the scheduler log"
+
+    wait_for(fired, "the scheduler's first tick", timeout)
+    report.record("scheduler", True, "own service key accepted; ticked and fired a chain")
 
 
 def chain_status(api: Api, key: str, chain_id: str, timeout: float) -> str | None:
@@ -459,6 +483,11 @@ def main() -> int:
     print(f"compose project {project}")
     try:
         check_containers(project, report)
+        wait_for(
+            lambda: None if http_status(probe, f"{urls['mlflow']}/health")[0] == 200 else "health",
+            "mlflow /health",
+            timeout,
+        )
         check_http(report, probe, "mlflow", f"{urls['mlflow']}/health", expect="OK")
         for path in ("healthz", "readyz"):
             wait_for(
