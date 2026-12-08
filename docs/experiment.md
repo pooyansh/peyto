@@ -68,3 +68,12 @@ A notebook registration is a challenger with no backtest evidence: it has no
 therefore fails `backtest_exists` until a worker backtest and train job for the spec produce
 the evidence, and promotion still needs an approver. `backtest_local` results are for
 iteration only and are not gate evidence.
+
+## Example notebook
+
+`notebooks/experiment_example.py` is a [marimo](https://marimo.io) notebook that runs the whole loop on synthetic data with no database. It shows the entity rows, the inputs, a backtest by forecast step comparing two `season_length` values, and a notebook registration.
+
+```bash
+uv run --with marimo marimo edit notebooks/experiment_example.py   # interactive
+uv run --with marimo python notebooks/experiment_example.py        # headless check
+```
