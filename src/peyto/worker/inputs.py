@@ -93,7 +93,9 @@ def build_inputs(
         as_of: Knowledge time for the read.
         window: Number of periods ending at the origin; None reads all history.
         series: Restrict to these series; None means all.
-        require_fresh: Require every series' last ``ds`` to equal the origin.
+        require_fresh: Require every series' last ``ds`` to equal the origin. The expected
+            series are ``series`` when given, else every series the source knows at ``as_of``,
+            so one whose loads stopped (no rows in the window) counts as stale.
         history: A pre-read observation table (as known at ``as_of``) covering at least the
             window; when given it is sliced instead of reading ``source`` again.
 
@@ -113,7 +115,12 @@ def build_inputs(
     else:
         observed = _slice_history(history, start, origin, series)
     if require_fresh:
-        stale = _stale_series(observed, series, origin)
+        expected = (
+            series
+            if series is not None
+            else source.series(spec.data.target.feature_view, as_of=as_of)
+        )
+        stale = _stale_series(observed, expected, origin)
         if stale or observed.num_rows == 0:
             raise StaleHistory(origin, stale)
     steps, gap = spec.horizon.steps, spec.horizon.gap

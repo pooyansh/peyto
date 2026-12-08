@@ -164,6 +164,42 @@ def test_build_inputs_missing_series_is_stale(
     assert list(exc.value.stale) == ["ghost"]
 
 
+def _with_gone_series(
+    grid: TimeGrid, source: InMemoryFeatureSource, origin: datetime
+) -> InMemoryFeatureSource:
+    """``source`` plus a series whose loads stopped before the window starts."""
+    old = previous_periods(grid, origin, 25)
+    assert old is not None
+    ds = [p.start for p in old[:3]]
+    source.add(DATASET, history_table(["gone"] * 3, ds, [1.0] * 3), LOADED)
+    return source
+
+
+def test_build_inputs_expected_series_come_from_the_source_so_a_vanished_one_is_stale(
+    grid: TimeGrid, source: InMemoryFeatureSource, origin: datetime
+) -> None:
+    src = _with_gone_series(grid, source, origin)
+    with pytest.raises(StaleHistory) as exc:
+        _build(grid, src, origin)  # series=None, require_fresh=True (the predict path)
+    assert list(exc.value.stale) == ["gone"]
+
+
+def test_build_inputs_explicit_series_overrides_the_source_set(
+    grid: TimeGrid, source: InMemoryFeatureSource, origin: datetime
+) -> None:
+    src = _with_gone_series(grid, source, origin)
+    inputs = _build(grid, src, origin, series=["s0", "s1"])
+    assert set(inputs.history.column("series_id").to_pylist()) == {"s0", "s1"}
+
+
+def test_build_inputs_without_require_fresh_ignores_vanished_series(
+    grid: TimeGrid, source: InMemoryFeatureSource, origin: datetime
+) -> None:
+    src = _with_gone_series(grid, source, origin)
+    inputs = _build(grid, src, origin, require_fresh=False)
+    assert set(inputs.history.column("series_id").to_pylist()) == {"s0", "s1"}
+
+
 def test_build_inputs_require_fresh_false_passes_stale(grid: TimeGrid, origin: datetime) -> None:
     src = _stale_source(grid, origin)
     inputs = _build(grid, src, origin, require_fresh=False)
