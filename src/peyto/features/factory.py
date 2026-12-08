@@ -34,7 +34,8 @@ def build_feature_source(env: Mapping[str, str] | None = None) -> FeatureSource:
         ``PEYTO_MATERIALIZE_OVERLAP`` duration such as ``30m``, default ``1h``).
 
     Raises:
-        ValueError: On an unknown kind or missing settings.
+        ValueError: On an unknown kind, missing settings, a missing feast extra or an
+            unreachable Feast registry.
         psycopg.Error: If the database cannot be reached.
     """
     e = os.environ if env is None else env
@@ -60,10 +61,16 @@ def _postgres(env: Mapping[str, str]) -> FeatureSource:
 
 def _feast(env: Mapping[str, str]) -> FeatureSource:
     # Imported here: feast is an optional extra and heavy to import.
-    from feast import FeatureStore
+    try:
+        from feast import FeatureStore
+        from sqlalchemy.exc import SQLAlchemyError
 
-    from peyto.feast_repo.config import DsnParts, repo_config
-    from peyto.features.feast import DEFAULT_OVERLAP, FeastFeatureSource
+        from peyto.feast_repo.config import DsnParts, repo_config
+        from peyto.features.feast import DEFAULT_OVERLAP, FeastFeatureSource
+    except ImportError as exc:
+        raise ValueError(
+            f"{FEATURE_SOURCE_ENV}=feast needs the feast extra (uv sync --extra feast): {exc}"
+        ) from exc
 
     parts = DsnParts.from_env(env)
     overlap = _overlap(env, DEFAULT_OVERLAP)
@@ -72,7 +79,11 @@ def _feast(env: Mapping[str, str]) -> FeatureSource:
         return psycopg.connect(**parts.connect_kwargs(), autocommit=True)
 
     connect().close()
-    return FeastFeatureSource(FeatureStore(config=repo_config(parts)), connect, overlap=overlap)
+    try:
+        store = FeatureStore(config=repo_config(parts))
+    except SQLAlchemyError as exc:
+        raise ValueError(f"cannot open the Feast registry: {exc}") from exc
+    return FeastFeatureSource(store, connect, overlap=overlap)
 
 
 def _overlap(env: Mapping[str, str], default: timedelta) -> timedelta:
