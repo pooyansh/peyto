@@ -34,7 +34,7 @@ class DeadlineMissedCheck:
         lookback: How far back deadlines are examined.
     """
 
-    names = ("deadline_missed",)
+    names: tuple[str, ...] = ("deadline_missed",)
 
     def __init__(self, lookback: timedelta = DEFAULT_LOOKBACK) -> None:
         self._lookback = lookback

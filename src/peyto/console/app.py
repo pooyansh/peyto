@@ -311,6 +311,30 @@ def create_app(dsn: str | None = None) -> FastAPI:
             request, "models.html", load, empty={"champions": (), "promotions": ()}, model=model
         )
 
+    @app.get("/accuracy", response_class=HTMLResponse)
+    def accuracy_page(request: Request) -> HTMLResponse:
+        spec = request.query_params.get("spec") or None
+        limit = _int_param(request, "limit", 50)
+
+        def load(conn: psycopg.Connection[Any]) -> dict[str, Any]:
+            ctx: dict[str, Any] = {
+                "specs": queries.accuracy_specs(conn),
+                "by_h": (),
+                "by_origin": (),
+            }
+            if spec:
+                ctx["by_h"] = queries.accuracy(conn, spec, "h")
+                ctx["by_origin"] = queries.accuracy(conn, spec, "origin", limit)
+            return ctx
+
+        return db_page(
+            request,
+            "accuracy.html",
+            load,
+            empty={"specs": (), "by_h": (), "by_origin": ()},
+            spec=spec,
+        )
+
     @app.get("/time", response_class=HTMLResponse)
     def time_page(request: Request) -> HTMLResponse:
         return render(request, "time.html", **_time_context(request.query_params))

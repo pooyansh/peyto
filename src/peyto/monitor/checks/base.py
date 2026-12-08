@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 import psycopg
+from pydantic import ValidationError
 
-__all__ = ["Check", "Observation"]
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecStore
+
+__all__ = ["Check", "Observation", "stored_specs"]
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,3 +51,15 @@ class Check(Protocol):
     def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
         """Measure at ``now``; only keys worth reporting need to be returned."""
         ...
+
+
+def stored_specs(conn: psycopg.Connection[Any]) -> list[ForecastSpec]:
+    """The latest version of every stored spec; one whose content no longer validates is
+    logged and skipped."""
+    out: list[ForecastSpec] = []
+    for version in SpecStore().list(conn):
+        try:
+            out.append(version.to_spec())
+        except ValidationError:
+            log.warning("skipping spec %s: stored content is invalid", version.name)
+    return out

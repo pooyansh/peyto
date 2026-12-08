@@ -8,7 +8,7 @@ from typing import Any
 
 import psycopg
 
-from peyto.monitor.checks.base import Observation
+from peyto.monitor.checks.base import Observation, stored_specs
 from peyto.monitor.sink import MetricsSink
 from peyto.specs import loading
 from peyto.specs.model import ForecastSpec
@@ -16,6 +16,7 @@ from peyto.timegrid import TimeGrid, last_complete, to_utc
 
 __all__ = [
     "STALENESS_PERIODS",
+    "OnlineFreshnessCheck",
     "online_freshness",
     "record_observation",
     "staleness_limit",
@@ -83,6 +84,15 @@ def online_freshness(
             Observation(CHECK_NAME, name, age.total_seconds(), age > limit, details, spec=name)
         )
     return out
+
+
+class OnlineFreshnessCheck:
+    """``online_freshness`` for every stored spec, as a :class:`Check`."""
+
+    names: tuple[str, ...] = (CHECK_NAME,)
+
+    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+        return online_freshness(conn, stored_specs(conn), now)
 
 
 def record_observation(sink: MetricsSink, obs: Observation, as_of: datetime) -> None:

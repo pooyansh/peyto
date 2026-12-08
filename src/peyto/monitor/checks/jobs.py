@@ -51,7 +51,7 @@ class JobFailedCheck:
         lookback: How far back the first run looks (later runs start at the previous run).
     """
 
-    names = ("job_failed",)
+    names: tuple[str, ...] = ("job_failed",)
 
     def __init__(self, lookback: timedelta = DEFAULT_LOOKBACK) -> None:
         self._lookback = lookback
@@ -77,7 +77,7 @@ class JobFailedCheck:
 class HeartbeatAgeCheck:
     """``heartbeat_age_s``: age of the stalest RUNNING job's heartbeat (0 when none run)."""
 
-    names = ("heartbeat_age_s",)
+    names: tuple[str, ...] = ("heartbeat_age_s",)
 
     def __init__(self, threshold_s: float = DEFAULT_HEARTBEAT_THRESHOLD_S) -> None:
         self._threshold = threshold_s
@@ -101,7 +101,7 @@ class HeartbeatAgeCheck:
 class QueueAgeCheck:
     """``queue_oldest_pending_s``: age of the oldest runnable PENDING job, per queue."""
 
-    names = ("queue_oldest_pending_s",)
+    names: tuple[str, ...] = ("queue_oldest_pending_s",)
 
     def __init__(self, threshold_s: float = DEFAULT_QUEUE_THRESHOLD_S) -> None:
         self._threshold = threshold_s

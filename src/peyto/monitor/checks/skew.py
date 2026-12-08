@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 from datetime import datetime
 from typing import Any
 
+import psycopg
+
 from peyto.features.online import OnlineFeatureSource, OnlineWindow, history_from_windows
 from peyto.features.port import FeatureSource
-from peyto.monitor.checks.base import Observation
+from peyto.monitor.checks.base import Observation, stored_specs
+from peyto.specs.loading import spec_grid
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods
 
-__all__ = ["MAX_DETAIL_CELLS", "RTOL", "online_skew"]
+__all__ = ["DEFAULT_SAMPLE", "MAX_DETAIL_CELLS", "RTOL", "OnlineSkewCheck", "online_skew"]
+
+log = logging.getLogger(__name__)
 
 CHECK_NAME = "online_skew"
 RTOL = 1e-9
 MAX_DETAIL_CELLS = 20
+DEFAULT_SAMPLE = 20
+_LAST_MATERIALIZE_AS_OF = (
+    "SELECT r.as_of FROM core.runs r JOIN core.jobs j ON j.id = r.job_id"
+    " WHERE j.kind = 'materialize' AND j.state = 'SUCCEEDED' AND r.outcome = 'SUCCEEDED'"
+    " AND r.manifest ? 'materialized_to' ORDER BY r.finished_at DESC LIMIT 1"
+)
 
 Cell = tuple[str, datetime]
 _MISSING = object()
@@ -109,3 +121,47 @@ def online_skew(
     return Observation(
         CHECK_NAME, spec.metadata.name, float(len(bad)), bool(bad), details, spec=spec.metadata.name
     )
+
+
+class OnlineSkewCheck:
+    """:func:`online_skew` for every stored spec, as a :class:`Check`.
+
+    The offline read happens at the ``as_of`` of the newest successful materialize, the state
+    the online store was built from; before the first materialize there is nothing to compare.
+
+    Args:
+        online: Source of ``target_recent`` windows.
+        offline: Point-in-time source of the same data.
+        k: Maximum number of series compared per spec.
+        seed: Seed of the series sample (None: not repeatable).
+    """
+
+    names: tuple[str, ...] = (CHECK_NAME,)
+
+    def __init__(
+        self,
+        online: OnlineFeatureSource,
+        offline: FeatureSource,
+        *,
+        k: int = DEFAULT_SAMPLE,
+        seed: int | None = None,
+    ) -> None:
+        self._online = online
+        self._offline = offline
+        self._k = k
+        self._rng = random.Random(seed)
+
+    def run(self, conn: psycopg.Connection[Any], now: datetime) -> list[Observation]:
+        row = conn.execute(_LAST_MATERIALIZE_AS_OF).fetchone()
+        if row is None:
+            return []
+        out: list[Observation] = []
+        for spec in stored_specs(conn):
+            try:
+                grid = spec_grid(conn, spec)
+                out.append(
+                    online_skew(self._online, self._offline, spec, grid, row[0], self._k, self._rng)
+                )
+            except Exception:  # one spec (a missing view, a bad grid) must not hide the others
+                log.exception("online skew check failed for spec %s", spec.metadata.name)
+        return out
