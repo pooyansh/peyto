@@ -12,34 +12,21 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 import psycopg
 
 from peyto.features.postgres import PostgresFeatureSource
-from peyto.registry import FilesystemRegistry, ModelRegistry, ReadOnlyRegistry
+from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
 from peyto.worker.context import WorkerContext
 from peyto.worker.loop import run, run_once
 
-__all__ = ["ConfigError", "build_registry", "main"]
+__all__ = ["ConfigError", "main"]
 
 EXIT_BAD_CONFIG = 2
-MLFLOW_PREFIXES = ("http", "sqlite", "postgresql")
 
 
 class ConfigError(Exception):
     """Missing or invalid worker configuration."""
-
-
-def build_registry(uri: str) -> ModelRegistry:
-    """``file:///abs/path`` -> filesystem registry; http/sqlite/postgresql -> MLflow."""
-    if uri.startswith("file://"):
-        return FilesystemRegistry(Path(unquote(urlparse(uri).path)))
-    if uri.startswith(MLFLOW_PREFIXES):
-        from peyto.registry.mlflow import MlflowRegistry
-
-        return MlflowRegistry(uri)
-    raise ConfigError(f"unsupported PEYTO_REGISTRY: {uri!r}")
 
 
 def _require(name: str) -> str:
@@ -52,7 +39,10 @@ def _require(name: str) -> str:
 def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     app_dsn = _require("PEYTO_APP_DSN")
     features_dsn = _require("PEYTO_FEATURES_DSN")
-    registry = build_registry(_require("PEYTO_REGISTRY"))
+    try:
+        registry = build_registry(RegistrySettings.from_env())
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     if queue == "inference":
         registry = ReadOnlyRegistry(registry)
     workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix="peyto-worker-"))

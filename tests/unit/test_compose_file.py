@@ -92,3 +92,12 @@ def test_docker_compose_config_validates() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf"])
+def test_registry_env_is_shared_by_api_and_workers(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    env = _env(services[name])
+    assert env["PEYTO_REGISTRY"] == "mlflow"
+    assert env["MLFLOW_TRACKING_URI"] == "http://mlflow:5000"

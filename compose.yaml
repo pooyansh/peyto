@@ -91,7 +91,8 @@ services:
     environment:
       PEYTO_APP_DSN: postgresql://exp_role@postgres:5432/forecast_app
       PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
-      PEYTO_REGISTRY: http://mlflow:5000
+      PEYTO_REGISTRY: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
       PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
     volumes:
@@ -106,7 +107,8 @@ services:
     environment:
       PEYTO_APP_DSN: postgresql://inf_role@postgres:5432/forecast_app
       PEYTO_FEATURES_DSN: postgresql://feature_reader@feast-db:5432/peyto_features
-      PEYTO_REGISTRY: http://mlflow:5000
+      PEYTO_REGISTRY: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
       PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
     volumes:

@@ -17,46 +17,14 @@ from peyto.api.deps import connect
 from peyto.api.routes import chains, forecasts, jobs, keys, meta, models, runs, specs
 from peyto.api.settings import ApiSettings
 from peyto.promotion.service import reconcile_pending
-from peyto.registry import FilesystemRegistry, ModelRegistry
+from peyto.registry import ModelRegistry, build_registry, check_registry_settings
 
-__all__ = ["build_registry", "check_registry_settings", "create_app", "main"]
+__all__ = ["create_app", "main"]
 
 _LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 API_PREFIX = "/v1"
-
-
-def check_registry_settings(settings: ApiSettings) -> None:
-    """Check that the settings for the chosen registry are complete.
-
-    Raises:
-        ValueError: If a required registry setting is missing.
-    """
-    if settings.registry == "filesystem":
-        if not settings.registry_root:
-            raise ValueError("PEYTO_REGISTRY_ROOT is required for the filesystem registry")
-    elif not settings.mlflow_tracking_uri:
-        raise ValueError("MLFLOW_TRACKING_URI is required for the mlflow registry")
-
-
-def build_registry(settings: ApiSettings) -> ModelRegistry:
-    """Build the read-write registry named by the settings.
-
-    Raises:
-        ValueError: If the settings for the chosen registry are incomplete.
-    """
-    check_registry_settings(settings)
-    if settings.registry == "filesystem":
-        return FilesystemRegistry(settings.registry_root or "")
-    from peyto.registry import MlflowRegistry
-
-    assert settings.mlflow_tracking_uri is not None
-    return MlflowRegistry(
-        settings.mlflow_tracking_uri,
-        settings.mlflow_registry_uri,
-        settings.mlflow_artifact_root,
-    )
 
 
 def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:

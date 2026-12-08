@@ -25,6 +25,15 @@ The `migrate` service uses a superuser DSN for both databases; run it before upg
 
 Workers never use `api_role`. Loading observations needs `feature_loader` on the feature DB.
 
+## Registry settings
+
+The API and both workers read the registry location from the same variables:
+`PEYTO_REGISTRY` (`filesystem` or `mlflow`, default `filesystem`), `PEYTO_REGISTRY_ROOT`
+(required for `filesystem`), `MLFLOW_TRACKING_URI` (required for `mlflow`) and the optional
+`MLFLOW_REGISTRY_URI` and `PEYTO_MLFLOW_ARTIFACT_ROOT`. The inference worker wraps the registry
+read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
+`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `worker-exp` and `worker-inf`.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.
