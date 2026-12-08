@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 import pyarrow as pa
@@ -13,13 +13,14 @@ from peyto.contracts import TS_UTC, ForecastInputs
 from peyto.features import FeatureSource
 from peyto.features.errors import StaleHistory
 from peyto.specs.model import ForecastSpec
-from peyto.timegrid import TimeGrid, previous_periods, target_periods, to_utc
+from peyto.timegrid import TimeGrid, parse_duration, previous_periods, target_periods, to_utc
 
 __all__ = [
     "backtest_origins",
     "build_inputs",
     "forecast_inputs",
     "history_start",
+    "payload_window",
     "training_window",
 ]
 
@@ -44,6 +45,30 @@ def history_start(grid: TimeGrid, origin: datetime, window: int) -> datetime:
 def training_window(spec: ForecastSpec) -> int | None:
     """Periods of history a fit sees: the spec's ``history_window`` when rolling, else all."""
     return spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
+
+
+def payload_window(
+    payload: Mapping[str, Any], spec: ForecastSpec, grid: TimeGrid, origin: datetime
+) -> int | None:
+    """Periods of history to fit on: the retrain rule's ``window`` when the job carries one.
+
+    ``"all"`` reads all history; a duration (``"90d"``) is the number of grid periods that
+    start after ``origin - duration`` up to and including the origin, so ``"90d"`` on a daily
+    grid is exactly 90 periods ending with the origin period (at least 1). Without a ``window``
+    the spec's own rule applies. The train and backtest handlers share this, so the backtest
+    that is the gate's evidence describes the window the model was trained on.
+
+    Raises:
+        ValueError: If the window is neither ``"all"`` nor a duration.
+    """
+    window = payload.get("window")
+    if window is None:
+        return training_window(spec)
+    if window == "all":
+        return None
+    span = parse_duration(str(window))
+    first = origin - span + timedelta(microseconds=1)
+    return max(1, len(grid.periods(first, origin + timedelta(microseconds=1))))
 
 
 def _stale_series(history: pa.Table, expected: Sequence[str] | None, origin: datetime) -> list[str]:

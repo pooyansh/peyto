@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, get_args
 
 import psycopg
@@ -22,9 +22,9 @@ from peyto.registry import ALIAS_CHAMPION, RegistrationManifest
 from peyto.retrain import Strategy, StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
-from peyto.timegrid import TimeGrid, parse_duration
+from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext
-from peyto.worker.inputs import build_inputs, training_window
+from peyto.worker.inputs import build_inputs, payload_window
 from peyto.worker.specs import fit_model, load_job_spec, plugin_class
 
 __all__ = ["handle_train"]
@@ -88,26 +88,6 @@ def _find_evidence(
             if row is not None:
                 return _Evidence(row["job_id"], row["metrics"])
     return None
-
-
-def payload_window(
-    payload: dict[str, Any], spec: ForecastSpec, grid: TimeGrid, origin: datetime
-) -> int | None:
-    """Periods of history to fit on: the retrain rule's ``window`` when the job carries one.
-
-    ``"all"`` reads all history; a duration (``"90d"``) is the number of grid periods in the
-    span ending at the origin (at least 1). Without a ``window`` the spec's own rule applies.
-
-    Raises:
-        ValueError: If the window is neither ``"all"`` nor a duration.
-    """
-    window = payload.get("window")
-    if window is None:
-        return training_window(spec)
-    if window == "all":
-        return None
-    span = parse_duration(str(window))
-    return max(1, len(grid.periods(origin - span, origin + timedelta(microseconds=1))))
 
 
 def _training_inputs(
