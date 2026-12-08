@@ -1,4 +1,4 @@
-"""Assemble promotion-gate evidence for a registered model version (private to the API).
+"""Assemble promotion-gate evidence for a registered model version.
 
 This module is the single seam between the gate and the evidence a version carries.
 

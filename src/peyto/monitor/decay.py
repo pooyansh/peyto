@@ -50,10 +50,10 @@ from typing import Any
 import psycopg
 from pydantic import ValidationError
 
-from peyto.api._gate_evidence import GateSetupError, assemble_evidence
 from peyto.jobqueue.chains import create_chain
 from peyto.monitor.sink import MetricsSink
 from peyto.promotion import service
+from peyto.promotion.evidence import GateSetupError, assemble_evidence
 from peyto.promotion.gate import evaluate as evaluate_gate
 from peyto.registry import ALIAS_CHAMPION, ModelRegistry, VersionNotFound
 from peyto.registry.settings import FALSE_VALUES

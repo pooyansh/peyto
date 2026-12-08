@@ -185,7 +185,7 @@ def test_register_tags_challenger_without_backtest_evidence(
 def test_registered_version_has_no_gate_backtest_evidence(
     tmp_path: Path, fitted: SeasonalNaive
 ) -> None:
-    from peyto.api._gate_evidence import _backtest
+    from peyto.promotion.evidence import _backtest
 
     registry = FilesystemRegistry(tmp_path / "reg")
     version = register(_spec(), fitted, registry=registry)

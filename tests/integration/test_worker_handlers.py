@@ -16,12 +16,12 @@ from api_job_support import AT, job_row, register_model, scalar, spec_content, w
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
-from peyto.api._gate_evidence import assemble_evidence
 from peyto.contracts import Capabilities
 from peyto.features import InMemoryFeatureSource
 from peyto.jobqueue import LeaseLost, QueueClient
 from peyto.plugins.discovery import discover_plugins
 from peyto.plugins.seasonal_naive import SeasonalNaive
+from peyto.promotion.evidence import assemble_evidence
 from peyto.promotion.gate import evaluate as gate_evaluate
 from peyto.registry import FilesystemRegistry
 from peyto.specs.model import ForecastSpec

@@ -26,7 +26,6 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
-from peyto.api._gate_evidence import assemble_evidence
 from peyto.api.deps import connect_kwargs
 from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
@@ -40,6 +39,7 @@ from peyto.monitor import PostgresSink
 from peyto.monitor.decay import AUTO_APPROVER, DecayRetrain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
+from peyto.promotion.evidence import assemble_evidence
 from peyto.promotion.gate import evaluate as gate_evaluate
 from peyto.registry import (
     FilesystemRegistry,
