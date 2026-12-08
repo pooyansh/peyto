@@ -2,7 +2,8 @@
 
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
 `mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
-`api` (:8000), `worker-exp`, `worker-inf`, `serve` (:8001) and `console` (:8002). One image serves every peyto
+`api` (:8000), `worker-exp`, `worker-inf` and `console` (:8002); `serve` (:8001) is optional and
+starts only with `--profile serve` (see Online serving). One image serves every peyto
 service; only the command differs.
 
 ## Migrations
@@ -73,7 +74,11 @@ atomically after a refresh, so a champion promoted while it runs is served withi
 every served spec has a champion loaded and the online store answers; `GET /healthz` is
 liveness. Online answers need a fresh `target_recent`: the `materialize` step rebuilds it every
 period, and a request whose history ends before the origin is 409 unless `allow_stale` is set.
-Example: `PEYTO_SERVE_SPECS=entity_daily docker compose up serve`.
+
+serve is under the compose profile `serve`: a plain `docker compose up` does not start it (it
+exits with status 2 without `PEYTO_SERVE_SPECS`). Start the stack with it using
+`PEYTO_SERVE_SPECS=entity_daily docker compose --profile serve up`.
+
 
 ## Registry settings
 

@@ -146,6 +146,9 @@ services:
 
   serve:
     <<: *peyto
+    # Optional: needs PEYTO_SERVE_SPECS, so a plain `docker compose up` does not start it.
+    # Start it with `docker compose --profile serve up`.
+    profiles: ["serve"]
     command: ["peyto-serve", "--host", "0.0.0.0", "--port", "8001"]
     environment:
       PEYTO_SERVE_DSN: postgresql://serve_role@postgres:5432/forecast_app

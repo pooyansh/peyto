@@ -85,6 +85,14 @@ def test_serve_reads_features_as_its_own_read_only_login(
     assert deps["feast-apply"]["condition"] == "service_completed_successfully"
 
 
+def test_serve_is_opt_in_through_a_compose_profile(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    # It exits 2 without PEYTO_SERVE_SPECS, so a plain `docker compose up` must not start it.
+    assert services["serve"]["profiles"] == ["serve"]
+    assert all("profiles" not in svc for name, svc in services.items() if name != "serve")
+
+
 def test_workers_run_their_own_queue(services: dict[str, dict[str, Any]]) -> None:
     assert services["worker-exp"]["command"][-1] == "experiment"
     assert services["worker-inf"]["command"][-1] == "inference"
@@ -122,6 +130,20 @@ def test_docker_compose_config_validates() -> None:
         pytest.skip("docker compose unavailable")
     result = subprocess.run(
         ["docker", "compose", "-f", str(COMPOSE), "config", "-q"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
+def test_docker_compose_config_validates_with_the_serve_profile() -> None:
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("docker compose unavailable")
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(COMPOSE), "--profile", "serve", "config", "-q"],
         capture_output=True,
         text=True,
         check=False,
