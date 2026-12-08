@@ -37,7 +37,9 @@ DEV_IMAGE_TAG = "dev"
 _EVIDENCE_SQL = (
     "SELECT b.job_id, b.metrics FROM forecast.backtests b"
     " JOIN core.jobs j ON j.id = b.job_id AND j.state = 'SUCCEEDED'"
+    " AND b.attempt = j.attempts"  # the attempt that succeeded, as the gate reads it
     " WHERE b.spec = %s AND b.spec_version = %s AND b.config_hash = %s"
+    " AND b.plugin = %s AND b.plugin_version = %s"
     " {extra} ORDER BY b.created_at DESC LIMIT 1"
 )
 
@@ -55,15 +57,22 @@ def _conformance_passed(cls: type[Forecaster]) -> bool:
 
 
 def _find_evidence(
-    conn: psycopg.Connection[Any], lease: Lease, spec: ForecastSpec, spec_version: int
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    spec: ForecastSpec,
+    spec_version: int,
+    cls: type[Forecaster],
 ) -> _Evidence | None:
-    """Newest successful backtest of this spec version and config.
+    """Newest successful backtest of this spec version, config and plugin version.
+
+    Only the attempt that succeeded counts (``attempt = jobs.attempts``), so a row left by a
+    lost attempt is never attached.
 
     Preference: ``payload.backtest_job_id`` (no fallback when given), then a ``depends_on``
     job, then the latest.
     """
     job = lease.job
-    base = (spec.metadata.name, spec_version, config_hash(spec))
+    base = (spec.metadata.name, spec_version, config_hash(spec), cls.name, cls.version)
     explicit = job.payload.get("backtest_job_id")
     tiers: list[tuple[str, tuple[Any, ...]]] = []
     if explicit:
@@ -195,7 +204,7 @@ def handle_train(
 
     out_dir = ctx.workdir / str(lease.job.id) / str(lease.attempt)
     artifact = model.save(str(out_dir))
-    evidence = _find_evidence(conn, lease, spec, spec_version)
+    evidence = _find_evidence(conn, lease, spec, spec_version, cls)
     cfg_hash = config_hash(spec)
     registration = RegistrationManifest(
         run_id=_run_id(conn, lease),

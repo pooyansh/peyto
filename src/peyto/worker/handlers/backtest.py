@@ -143,8 +143,15 @@ def _store(
     metrics: dict[str, float],
     champion_version: int | None,
     champion_metrics: dict[str, float] | None,
+    manifest: Mapping[str, Any],
 ) -> None:
+    """Write the cells and summary and the run manifest in one transaction.
+
+    The fenced manifest write goes first: a lost lease raises ``LeaseLost`` and rolls the whole
+    transaction back, so a worker that no longer holds the job stores nothing.
+    """
     with conn.transaction(), conn.cursor() as cur:
+        QueueClient(conn).record_manifest(lease, manifest, strict=True)
         for label, cells in scored.items():
             with cur.copy(_CELL_COPY) as copy:
                 for row in _cell_rows(lease, label, cells):
@@ -294,11 +301,7 @@ def handle_backtest(
         metrics=metrics,
         champion_version=champion_version,
         champion_metrics=champion_metrics,
-    )
-    queue = QueueClient(conn)
-    queue.record_manifest(
-        lease,
-        {
+        manifest={
             "backtest": {
                 "origins": len(origins),
                 "cells": scored["candidate"].num_rows,
@@ -308,6 +311,5 @@ def handle_backtest(
             },
             **({"champion_skipped": skipped} if skipped else {}),
         },
-        strict=True,
     )
-    queue.finish(lease, "SUCCEEDED", strict=True)
+    QueueClient(conn).finish(lease, "SUCCEEDED", strict=True)

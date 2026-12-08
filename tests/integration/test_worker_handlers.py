@@ -19,6 +19,7 @@ from testcontainers.community.postgres import PostgresContainer
 from peyto.api._gate_evidence import assemble_evidence
 from peyto.contracts import Capabilities
 from peyto.features import InMemoryFeatureSource
+from peyto.jobqueue import LeaseLost, QueueClient
 from peyto.plugins.discovery import discover_plugins
 from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.promotion.gate import evaluate as gate_evaluate
@@ -28,6 +29,7 @@ from peyto.specs.store import SpecStore
 from peyto.testing.synthetic import make_inputs
 from peyto.timegrid import FixedGrid, last_complete
 from peyto.worker.context import WorkerContext
+from peyto.worker.handlers.backtest import handle_backtest
 from peyto.worker.loop import run_once
 
 pytestmark = pytest.mark.integration
@@ -361,6 +363,53 @@ def test_train_version_passes_gate_backtest_exists_and_loadable(env: Env) -> Non
     status = {c.name: c.status for c in result.checks}
     assert status["backtest_exists"] == "passed"
     assert status["loadable_here"] == "passed"
+
+
+def test_train_ignores_a_backtest_from_another_plugin_version(env: Env) -> None:
+    job_id = env.backtest()
+    env.db["super"].execute(
+        "UPDATE forecast.backtests SET plugin_version = '0.0.1' WHERE job_id = %s", (job_id,)
+    )
+    env.train()
+    assert not _tags(env, 1).get("backtest_run_id")
+
+
+def test_train_attaches_the_succeeded_attempt_not_the_latest_written_row(env: Env) -> None:
+    job_id = env.backtest()
+    env.db["super"].execute(
+        "INSERT INTO forecast.backtests (job_id, attempt, spec, spec_version, config_hash, plugin,"
+        " plugin_version, origins, metrics) SELECT job_id, 0, spec, spec_version, config_hash,"
+        ' plugin, plugin_version, origins, \'{"wape": 99, "skill_vs_snaive": -9}\''
+        " FROM forecast.backtests WHERE job_id = %s",
+        (job_id,),
+    )  # a lost attempt's row, written after the succeeded one
+    env.train()
+    metrics = FilesystemRegistry(env.registry_root).metrics(env.spec, 1)
+    assert metrics["wape"] != 99
+
+
+class _Lost:
+    """A keeper stand-in: the lease is gone, but nothing here notices before the store."""
+
+    def check(self) -> None:
+        return None
+
+    def stop(self) -> None:
+        return None
+
+
+def test_backtest_store_is_fenced_so_a_lost_lease_writes_nothing(env: Env) -> None:
+    job_id = env.job(kind="backtest", queue="experiment")
+    ctx = env.ctx("exp_role")
+    conn = ctx.connect()
+    lease = QueueClient(conn).claim("experiment", "w1")
+    assert lease is not None
+    env.db["super"].execute("UPDATE core.jobs SET worker_id = 'thief' WHERE id = %s", (job_id,))
+    with pytest.raises(LeaseLost):
+        handle_backtest(ctx, conn, lease, _Lost())  # type: ignore[arg-type]
+    conn.close()
+    for table in ("backtests", "backtest_cells"):
+        assert env.scalar(f"SELECT count(*) FROM forecast.{table} WHERE job_id = %s", job_id) == 0
 
 
 def test_train_without_backtest_registers_but_fails_backtest_exists(env: Env) -> None:
