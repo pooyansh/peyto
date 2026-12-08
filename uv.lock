@@ -1320,6 +1320,9 @@ monitor = [
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
 ]
+scheduler = [
+    { name = "httpx" },
+]
 worker = [
     { name = "psycopg", extra = ["binary"] },
 ]
@@ -1348,6 +1351,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'console'", specifier = ">=0.115" },
     { name = "feast", extras = ["postgres"], marker = "extra == 'feast'", specifier = "==0.68.0" },
     { name = "httpx", marker = "extra == 'monitor'", specifier = ">=0.27" },
+    { name = "httpx", marker = "extra == 'scheduler'", specifier = ">=0.27" },
     { name = "jinja2", marker = "extra == 'console'", specifier = ">=3.1" },
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=2.17" },
     { name = "numpy", specifier = ">=2.0" },
@@ -1363,7 +1367,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.30" },
 ]
-provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast"]
+provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "scheduler"]
 
 [package.metadata.requires-dev]
 dev = [

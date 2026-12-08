@@ -1,0 +1,139 @@
+"""One scheduler tick and one backfill: plan, send, log, remember."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from peyto.scheduler.client import ApiClient, ApiRejected, ApiUnavailable, ChainCreated
+from peyto.scheduler.plan import Fire, Schedule, due_fires
+from peyto.scheduler.state import FireState
+
+__all__ = ["BackfillError", "TickReport", "backfill", "run_tick"]
+
+log = logging.getLogger(__name__)
+
+
+class BackfillError(ValueError):
+    """The backfill request cannot be mapped onto one run rule of the spec."""
+
+
+@dataclass
+class TickReport:
+    """What one tick did, for the log and for tests."""
+
+    created: int = 0
+    collapsed: int = 0
+    superseded: int = 0
+    rejected: int = 0
+    unavailable: bool = False
+
+
+def _send(client: ApiClient, fire: Fire) -> ChainCreated:
+    return client.post_chain(
+        fire.spec,
+        fire.steps,
+        scheduled_at=fire.scheduled_at,
+        retrain=fire.retrain if fire.purpose == "retrain" else None,
+    )
+
+
+def run_tick(client: ApiClient, state: FireState, now: datetime, catch_up: timedelta) -> TickReport:
+    """Plan what is due at ``now`` and send it; remember what was handled.
+
+    A fire the API rejects (4xx) is logged and skipped for good: resending cannot change the
+    answer. When the API is unreachable (or keeps answering 5xx) the tick stops at once and
+    the unsent fires are planned again next tick, while they are inside the catch-up window.
+    A rule whose fires all went through is marked as handled up to ``now``.
+
+    Raises:
+        ApiRejected: If ``GET /v1/schedules`` is refused (for example, the key is wrong).
+        ApiUnavailable: If ``GET /v1/schedules`` cannot be read.
+    """
+    report = TickReport()
+    schedules = client.schedules()
+    for fire in due_fires(schedules, state.last_fired, now, catch_up):
+        if fire.superseded_by is not None:
+            report.superseded += 1
+            log.info(
+                "superseded spec=%s rule=%s at=%s by=%s (RET-5: full wins over incremental)",
+                fire.spec,
+                fire.rule,
+                fire.scheduled_at.isoformat(),
+                fire.superseded_by,
+            )
+            state.advance(fire.key, fire.scheduled_at)
+            continue
+        try:
+            result = _send(client, fire)
+        except ApiRejected as exc:
+            report.rejected += 1
+            log.error(
+                "rejected spec=%s rule=%s at=%s: %s", fire.spec, fire.rule, fire.scheduled_at, exc
+            )
+        except ApiUnavailable as exc:
+            report.unavailable = True
+            log.error("api unavailable, tick stopped: %s", exc)
+            break
+        else:
+            report.created += result.created
+            report.collapsed += not result.created
+            log.info(
+                "fired spec=%s rule=%s at=%s chain=%s origin=%s created=%s",
+                fire.spec,
+                fire.rule,
+                fire.scheduled_at.isoformat(),
+                result.chain_id,
+                result.origin.isoformat(),
+                result.created,
+            )
+        state.advance(fire.key, fire.scheduled_at)
+    if not report.unavailable:
+        for schedule in schedules:
+            state.advance(schedule.key, now)
+    state.save()
+    return report
+
+
+def _backfill_rule(schedules: list[Schedule], spec: str, rule: str | None) -> Schedule:
+    candidates = [s for s in schedules if s.spec == spec and s.kind == "run" and s.tick]
+    if rule is not None:
+        candidates = [s for s in candidates if s.name == rule]
+    if not candidates:
+        raise BackfillError(
+            f"spec {spec!r} has no on: period run rule" + (f" {rule!r}" if rule else "")
+        )
+    if len(candidates) > 1:
+        names = ", ".join(s.name for s in candidates)
+        raise BackfillError(f"spec {spec!r} has several on: period rules ({names}); pass --rule")
+    return candidates[0]
+
+
+def backfill(
+    client: ApiClient, spec: str, start: datetime, end: datetime, rule: str | None = None
+) -> list[ChainCreated]:
+    """One chain per grid period of ``spec`` whose start is in ``[start, end)`` (SCH-3).
+
+    The origins come from ``GET /v1/specs/{spec}/origins``; each chain runs the steps of the
+    spec's ``on: period`` rule (``rule`` picks one when there are several) and pins its
+    ``as_of`` to the period end plus the data lag, as the API does for every backfill.
+
+    Raises:
+        BackfillError: If the spec has no (or no single) ``on: period`` rule.
+        ApiRejected: If the API refuses a request.
+        ApiUnavailable: If the API stays unreachable.
+    """
+    chosen = _backfill_rule(client.schedules(), spec, rule)
+    results = []
+    for origin in client.origins(spec, start, end):
+        result = client.post_chain(spec, chosen.steps, origin=origin)
+        log.info(
+            "backfill spec=%s origin=%s chain=%s created=%s",
+            spec,
+            origin.isoformat(),
+            result.chain_id,
+            result.created,
+        )
+        results.append(result)
+    return results

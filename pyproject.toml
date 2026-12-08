@@ -22,6 +22,7 @@ peyto-worker = "peyto.worker.cli:main"
 peyto-monitor = "peyto.monitor.cli:main"
 peyto-migrate = "peyto.migrate:main"
 peyto-feast-apply = "peyto.feast_repo.cli:main"
+peyto-scheduler = "peyto.scheduler.cli:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -56,6 +57,9 @@ monitor = [
 ]
 feast = [
     "feast[postgres]==0.68.0",
+]
+scheduler = [
+    "httpx>=0.27",
 ]
 
 [dependency-groups]
