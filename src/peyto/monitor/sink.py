@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -11,7 +12,14 @@ import psycopg
 import pyarrow as pa
 from psycopg.types.json import Jsonb
 
-__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "OriginSkill", "PostgresSink"]
+__all__ = [
+    "ACCURACY_COLUMNS",
+    "DataCheck",
+    "InMemorySink",
+    "MetricsSink",
+    "OriginSkill",
+    "PostgresSink",
+]
 
 ACCURACY_COLUMNS = (
     "spec",
@@ -73,6 +81,18 @@ class OriginSkill:
     job_id: str
 
 
+@dataclass(frozen=True)
+class DataCheck:
+    """One ``monitoring.data_checks`` row: an observation of a check at ``as_of``."""
+
+    spec: str
+    check: str
+    as_of: datetime
+    key: str = ""
+    value: float | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
 @runtime_checkable
 class MetricsSink(Protocol):
     """Destination for monitoring output."""
@@ -91,17 +111,8 @@ class MetricsSink(Protocol):
         exists are skipped."""
         ...
 
-    def write_data_check(
-        self,
-        spec: str,
-        check: str,
-        as_of: datetime,
-        *,
-        key: str = "",
-        value: float | None = None,
-        details: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Record one data-check observation."""
+    def write_data_checks(self, checks: Sequence[DataCheck]) -> None:
+        """Record data-check observations, all in one round trip."""
         ...
 
     def heartbeat(self, component: str, details: Mapping[str, Any] | None = None) -> None:
@@ -127,8 +138,12 @@ class PostgresSink:
     """``MetricsSink`` over Postgres (connect as ``monitor_role``).
 
     Args:
-        connect: Factory returning a new connection; each call is one transaction.
+        connect: Factory returning a new connection; each write is one transaction.
         batch_rows: Rows per COPY batch.
+        reuse_connection: Keep one connection open (reopened when closed) instead of connecting
+            for every write. For a sink used by one thread only (the monitor loop's, which
+            writes a cycle's data checks and the heartbeat on the same connection); the
+            claim loop's sink must not share it.
     """
 
     def __init__(
@@ -136,9 +151,28 @@ class PostgresSink:
         connect: Callable[[], psycopg.Connection[Any]],
         *,
         batch_rows: int = DEFAULT_BATCH_ROWS,
+        reuse_connection: bool = False,
     ) -> None:
         self._connect = connect
         self._batch_rows = batch_rows
+        self._reuse = reuse_connection
+        self._kept: psycopg.Connection[Any] | None = None
+
+    @contextlib.contextmanager
+    def _session(self) -> Iterator[psycopg.Connection[Any]]:
+        if not self._reuse:
+            with self._connect() as conn:
+                yield conn
+            return
+        if self._kept is None or self._kept.closed:
+            self._kept = self._connect()
+        yield self._kept
+
+    def close(self) -> None:
+        """Close the kept connection, if any."""
+        if self._kept is not None:
+            self._kept.close()
+            self._kept = None
 
     def write_accuracy(self, rows: pa.Table) -> int:
         """COPY into a temp table, then ``INSERT ... ON CONFLICT DO NOTHING``, per batch."""
@@ -162,21 +196,17 @@ class PostgresSink:
         with self._connect() as conn, conn.cursor() as cur:
             cur.executemany(_ORIGIN_SKILL_SQL, [astuple(r) for r in rows])
 
-    def write_data_check(
-        self,
-        spec: str,
-        check: str,
-        as_of: datetime,
-        *,
-        key: str = "",
-        value: float | None = None,
-        details: Mapping[str, Any] | None = None,
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(_CHECK_SQL, (spec, check, key, value, as_of, Jsonb(dict(details or {}))))
+    def write_data_checks(self, checks: Sequence[DataCheck]) -> None:
+        if not checks:
+            return
+        params = [
+            (c.spec, c.check, c.key, c.value, c.as_of, Jsonb(dict(c.details))) for c in checks
+        ]
+        with self._session() as conn, conn.cursor() as cur:
+            cur.executemany(_CHECK_SQL, params)
 
     def heartbeat(self, component: str, details: Mapping[str, Any] | None = None) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(_HEARTBEAT_SQL, (component, Jsonb(dict(details or {}))))
 
 
@@ -203,26 +233,18 @@ class InMemorySink:
         for r in rows:
             self.origin_skills.setdefault((r.spec, r.origin, r.model_version, r.as_of), r)
 
-    def write_data_check(
-        self,
-        spec: str,
-        check: str,
-        as_of: datetime,
-        *,
-        key: str = "",
-        value: float | None = None,
-        details: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.data_checks.append(
-            {
-                "spec": spec,
-                "check": check,
-                "key": key,
-                "value": value,
-                "as_of": as_of,
-                "details": dict(details or {}),
-            }
-        )
+    def write_data_checks(self, checks: Sequence[DataCheck]) -> None:
+        for c in checks:
+            self.data_checks.append(
+                {
+                    "spec": c.spec,
+                    "check": c.check,
+                    "key": c.key,
+                    "value": c.value,
+                    "as_of": c.as_of,
+                    "details": dict(c.details),
+                }
+            )
 
     def heartbeat(self, component: str, details: Mapping[str, Any] | None = None) -> None:
         self.heartbeats[component] = {"details": dict(details or {})}

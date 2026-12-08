@@ -2,10 +2,18 @@
 
 from peyto.monitor.sink import (
     ACCURACY_COLUMNS,
+    DataCheck,
     InMemorySink,
     MetricsSink,
     OriginSkill,
     PostgresSink,
 )
 
-__all__ = ["ACCURACY_COLUMNS", "InMemorySink", "MetricsSink", "OriginSkill", "PostgresSink"]
+__all__ = [
+    "ACCURACY_COLUMNS",
+    "DataCheck",
+    "InMemorySink",
+    "MetricsSink",
+    "OriginSkill",
+    "PostgresSink",
+]

@@ -170,9 +170,10 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
     except (MonitoringConfigError, ValueError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
     connect = _connector(dsn)
-    sink = PostgresSink(connect)
+    sink = PostgresSink(connect)  # the claim loop's, on its own thread
+    loop_sink = PostgresSink(connect, reuse_connection=True)  # checks and heartbeat: one connection
     alert_conn = connect()
-    engine = RuleEngine(config, PostgresAlertStore(alert_conn), WebhookNotifier(), sink)
+    engine = RuleEngine(config, PostgresAlertStore(alert_conn), WebhookNotifier(), loop_sink)
     workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix="peyto-monitor-"))
     workdir.mkdir(parents=True, exist_ok=True)
     ctx = WorkerContext(
@@ -184,7 +185,7 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
         worker_id=os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         sink=sink,
     )
-    loop = MonitorLoop(connect, engine, _checks(features), _decay(registry), sink)
+    loop = MonitorLoop(connect, engine, _checks(features), _decay(registry), loop_sink)
     return loop, ctx
 
 

@@ -13,7 +13,7 @@ import pytest
 from psycopg import errors
 
 from peyto.metrics import mae, wape
-from peyto.monitor import ACCURACY_COLUMNS, PostgresSink
+from peyto.monitor import ACCURACY_COLUMNS, DataCheck, PostgresSink
 
 pytestmark = pytest.mark.integration
 
@@ -104,13 +104,40 @@ def test_heartbeat_upserts(sink: PostgresSink, db: Conns) -> None:
 
 
 def test_data_check_written(sink: PostgresSink, db: Conns) -> None:
-    sink.write_data_check("s", "freshness", AS_OF, key="a", value=1.5, details={"x": 1})
-    row = (
+    sink.write_data_checks(
+        [
+            DataCheck("s", "freshness", AS_OF, key="a", value=1.5, details={"x": 1}),
+            DataCheck("s", "freshness", AS_OF, key="b"),
+        ]
+    )
+    rows = (
         db["super"]
         .execute("SELECT spec, check_name, key, value, details FROM monitoring.data_checks")
-        .fetchone()
+        .fetchall()
     )
-    assert row == ("s", "freshness", "a", 1.5, {"x": 1})
+    assert rows == [("s", "freshness", "a", 1.5, {"x": 1}), ("s", "freshness", "b", None, {})]
+
+
+def test_a_reusing_sink_writes_checks_and_heartbeat_on_one_connection(
+    sink: PostgresSink, db: Conns, postgres_container: Any
+) -> None:
+    opened: list[psycopg.Connection[Any]] = []
+    connect = _monitor_connect(postgres_container)
+
+    def counting() -> psycopg.Connection[Any]:
+        opened.append(connect())
+        return opened[-1]
+
+    reusing = PostgresSink(counting, reuse_connection=True)
+    try:
+        for cycle in range(3):
+            reusing.write_data_checks([DataCheck("s", "c", AS_OF, key=str(cycle))])
+            reusing.heartbeat("monitor", {"cycle": cycle})
+    finally:
+        reusing.close()
+    assert len(opened) == 1
+    count = db["super"].execute("SELECT count(*) FROM monitoring.data_checks").fetchone()
+    assert count == (3,)
 
 
 def test_accuracy_summary_matches_metrics(sink: PostgresSink, db: Conns) -> None:

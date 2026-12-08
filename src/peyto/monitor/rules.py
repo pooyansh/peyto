@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from peyto.monitor.alerts import AlertPayload, AlertRecord, AlertStore, Notifier, NotifyError
 from peyto.monitor.checks.base import Check, LoadedSpec, Observation
-from peyto.monitor.sink import MetricsSink
+from peyto.monitor.sink import DataCheck, MetricsSink
 
 __all__ = [
     "AlertRule",
@@ -266,10 +266,12 @@ class RuleEngine:
         ran = {o.check for o in observations} if ran is None else ran
         self._retry_undelivered()
         if self._sink is not None:
-            for o in observations:
-                self._sink.write_data_check(
-                    o.spec, o.check, now, key=o.key, value=o.value, details=o.details
-                )
+            self._sink.write_data_checks(
+                [
+                    DataCheck(o.spec, o.check, now, key=o.key, value=o.value, details=o.details)
+                    for o in observations
+                ]
+            )
         open_by_rule: dict[str, dict[str, AlertRecord]] = {}
         for rec in self._store.open_alerts():
             open_by_rule.setdefault(rec.rule, {})[rec.key] = rec
