@@ -68,11 +68,8 @@ CONTENT: dict[str, Any] = {
 }
 
 
-def make_spec(*, events: bool = False) -> ForecastSpec:
-    content = copy.deepcopy(CONTENT)
-    if events:
-        content["data"]["features"]["events"] = {"feature_view": "event_calendar"}
-    return ForecastSpec.model_validate(content)
+def make_spec() -> ForecastSpec:
+    return ForecastSpec.model_validate(copy.deepcopy(CONTENT))
 
 
 def make_grid() -> TimeGrid:
@@ -147,7 +144,7 @@ def loaded(version: int) -> LoadedModel:
 
 
 class Env:
-    def __init__(self, *, events: bool = False, max_series: int = 3) -> None:
+    def __init__(self, *, max_series: int = 3) -> None:
         self.store = FakeStore()
         self.registry = FakeRegistry()
         self.cache = ModelCache(
@@ -159,7 +156,7 @@ class Env:
         self.logged: list[Any] = []
         self.now = NOW
         self.principal = Principal("tester", frozenset({"viewer"}))
-        served = ServedSpec(3, make_spec(events=events), make_grid())
+        served = ServedSpec(3, make_spec(), make_grid())
         catalog = SpecCatalog((NAME,), lambda _: served, ttl=60.0)
         settings = ServeSettings(dsn="postgresql://x", specs=(NAME,), max_series=max_series)
         self.app: FastAPI = create_app(

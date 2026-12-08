@@ -23,7 +23,6 @@ from peyto.registry import ReadOnlyRegistry, build_registry, check_registry_sett
 from peyto.serve.catalog import ServedSpec, SpecCatalog, UnknownSpec, postgres_loader
 from peyto.serve.forecast import (
     Clock,
-    InvalidOverrides,
     OnlineForecast,
     OnlineStale,
     SanityFailed,
@@ -42,6 +41,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8001
 PREFIX = "/v1/online"
 HTTP_TOO_LARGE = 413
+OVERRIDES_UNSUPPORTED = "overrides are not supported yet"
 
 
 def _utc_now() -> datetime:
@@ -53,7 +53,9 @@ class ForecastBody(BaseModel):
 
     spec: str
     series: Annotated[list[str], Field(min_length=1)]
-    overrides: dict[str, dict[str, float]] | None = None
+    overrides: dict[str, dict[str, float]] | None = Field(
+        default=None, description="Reserved: any non-empty value is rejected with 422 for now."
+    )
     model_version: Annotated[int, Field(ge=1)] | None = None
     allow_stale: bool = False
 
@@ -78,7 +80,6 @@ class ForecastOut(BaseModel):
     as_of: AwareDatetime
     stale: bool
     rows: list[ForecastRowOut]
-    overrides: dict[str, dict[str, float]]
 
 
 class FeaturesOut(BaseModel):
@@ -110,7 +111,6 @@ def _out(result: OnlineForecast) -> ForecastOut:
         as_of=result.as_of,
         stale=result.stale,
         rows=[ForecastRowOut(**vars(r)) for r in result.rows],
-        overrides={k: dict(v) for k, v in result.overrides.items()},
     )
 
 
@@ -155,6 +155,8 @@ def post_forecast(
     """Forecast the series at the newest complete origin with the champion (or a loaded version)."""
     if body.model_version is not None and not principal.has_any((MODELER,)):
         raise HTTPException(status_code=403, detail=f"model_version requires the {MODELER} role")
+    if body.overrides and any(body.overrides.values()):
+        raise HTTPException(status_code=422, detail=OVERRIDES_UNSUPPORTED)
     settings: ServeSettings = _state(request, "settings")
     series = tuple(dict.fromkeys(body.series))
     if len(series) > settings.max_series:
@@ -171,10 +173,7 @@ def post_forecast(
             series=series,
             now=clock(),
             allow_stale=body.allow_stale,
-            overrides=body.overrides,
         )
-    except InvalidOverrides as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OnlineStale as exc:
         detail = {"message": str(exc), "origin": exc.origin.isoformat(), "stale": list(exc.stale)}
         raise HTTPException(status_code=409, detail=detail) from exc

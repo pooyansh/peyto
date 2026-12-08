@@ -6,7 +6,6 @@ Same origin rule, same horizon, same model call and the same sanity check as the
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,24 +22,20 @@ from peyto.features.online import (
 )
 from peyto.serve.catalog import ServedSpec
 from peyto.serve.models import LoadedModel
-from peyto.specs.model import ForecastSpec
 from peyto.timegrid import last_complete, target_periods, to_utc
 from peyto.worker.output import sanity_check
 
 __all__ = [
     "Clock",
     "ForecastRow",
-    "InvalidOverrides",
     "OnlineForecast",
     "OnlineStale",
     "SanityFailed",
     "TooManySeries",
     "online_forecast",
-    "validate_overrides",
 ]
 
 Clock = Callable[[], datetime]
-Overrides = Mapping[str, Mapping[str, float]]
 
 
 class TooManySeries(ValueError):
@@ -49,10 +44,6 @@ class TooManySeries(ValueError):
     def __init__(self, n: int, limit: int) -> None:
         self.limit = limit
         super().__init__(f"{n} series requested; at most {limit} per request")
-
-
-class InvalidOverrides(ValueError):
-    """The overrides do not fit the spec (422)."""
 
 
 class OnlineStale(Exception):
@@ -95,7 +86,6 @@ class OnlineForecast:
         as_of: The request's clock reading.
         stale: True when the answering origin is earlier than the clock's origin.
         rows: Forecast rows ordered by series then ds.
-        overrides: The accepted overrides (not applied to the model yet).
     """
 
     spec: str
@@ -105,39 +95,6 @@ class OnlineForecast:
     as_of: datetime
     stale: bool
     rows: tuple[ForecastRow, ...]
-    overrides: Overrides
-
-
-def validate_overrides(
-    spec: ForecastSpec, targets: Sequence[datetime], raw: Overrides
-) -> Overrides:
-    """Check what-if overrides ``{covariate: {target ds ISO: value}}`` against the spec.
-
-    Empty overrides are fine for any spec. A spec with no future covariates (no event
-    calendar used as model input) accepts none.
-
-    Raises:
-        InvalidOverrides: If a value is set for a spec without future covariates, a ds is not
-            an ISO-8601 target of this request, or a value is not a finite number.
-    """
-    given = {name: dict(values) for name, values in raw.items() if values}
-    if not given:
-        return {}
-    events = spec.data.features.events
-    if events is None or events.use != "model_input":
-        raise InvalidOverrides(f"spec {spec.metadata.name!r} declares no future covariates")
-    allowed = {to_utc(t) for t in targets}
-    for name, values in given.items():
-        for key, value in values.items():
-            try:
-                ds = to_utc(datetime.fromisoformat(key))
-            except ValueError as exc:
-                raise InvalidOverrides(f"{name}: {key!r} is not an ISO-8601 timestamp") from exc
-            if ds not in allowed:
-                raise InvalidOverrides(f"{name}: {key!r} is not a target period of this request")
-            if not math.isfinite(value):
-                raise InvalidOverrides(f"{name}[{key}]: value must be finite")
-    return given
 
 
 def _rows(table: pa.Table, quantiles: Sequence[float]) -> tuple[ForecastRow, ...]:
@@ -198,7 +155,6 @@ def online_forecast(
     series: Sequence[str],
     now: datetime,
     allow_stale: bool = False,
-    overrides: Overrides | None = None,
 ) -> OnlineForecast:
     """Forecast ``series`` at the newest complete origin with one loaded model version.
 
@@ -209,10 +165,8 @@ def online_forecast(
         series: Distinct, non-empty series ids.
         now: The request time (the clock); the origin is the last complete period at ``now``.
         allow_stale: Answer from the window's own origin when history ends before the origin.
-        overrides: What-if future-covariate values; validated, not applied yet.
 
     Raises:
-        InvalidOverrides: See :func:`validate_overrides`.
         OnlineStale: If history is stale and ``allow_stale`` is off (or cannot be honoured).
         SanityFailed: If the model output fails the sanity check.
     """
@@ -227,7 +181,6 @@ def online_forecast(
     targets = tuple(
         p.start for p in target_periods(grid, used, spec.horizon.steps, spec.horizon.gap)
     )
-    accepted = validate_overrides(spec, targets, overrides or {})
     gap, steps = spec.horizon.gap, spec.horizon.steps
     inputs = ForecastInputs(
         history=history,
@@ -248,5 +201,4 @@ def online_forecast(
         as_of=to_utc(now),
         stale=used < origin,
         rows=_rows(output.table, output.quantiles),
-        overrides=accepted,
     )

@@ -17,8 +17,8 @@ CONNECT_TIMEOUT_S = 3
 
 _INSERT = (
     "INSERT INTO forecast.online_requests"
-    " (spec, origin, model_version, series_ids, overrides, response)"
-    " VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb)"
+    " (spec, origin, model_version, series_ids, response)"
+    " VALUES (%s, %s, %s, %s, %s::jsonb)"
 )
 
 
@@ -56,7 +56,6 @@ def postgres_request_log(dsn: str) -> RequestLog:
                     result.origin,
                     result.model_version,
                     list(series),
-                    json.dumps({k: dict(v) for k, v in result.overrides.items()}),
                     json.dumps(response_json(result)),
                 ),
             )

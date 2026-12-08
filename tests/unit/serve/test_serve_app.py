@@ -103,22 +103,18 @@ def test_a_version_that_is_not_loaded_is_409_with_the_allowed_list(env: Env) -> 
     assert got.json()["detail"]["allowed"] == [1]
 
 
-def test_overrides_are_422_when_the_spec_has_no_future_covariates(env: Env) -> None:
-    assert _post(env, overrides={"promo": {"2026-12-08T12:00:00Z": 1.0}}).status_code == 422
-    assert _post(env, overrides={}).status_code == 200
-    assert _post(env, overrides={"promo": {}}).status_code == 200
+def test_non_empty_overrides_are_422_until_covariates_exist(env: Env) -> None:
+    got = _post(env, overrides={"promo": {"2026-12-08T12:00:00Z": 1.0}})
+    assert got.status_code == 422
+    assert "not supported" in got.json()["detail"]
+    assert env.logged == []
 
 
-def test_overrides_are_checked_against_the_targets_when_the_spec_declares_covariates() -> None:
-    env = Env(events=True)
-    env.store.put("a", ORIGIN)
-    ok = _post(env, series=["a"], overrides={"promo": {"2026-12-08T12:10:00Z": 1.0}})
-    assert ok.status_code == 200
-    assert ok.json()["overrides"] == {"promo": {"2026-12-08T12:10:00Z": 1.0}}
-    off_target = _post(env, series=["a"], overrides={"promo": {"2026-12-09T12:10:00Z": 1.0}})
-    assert off_target.status_code == 422
-    bad_key = _post(env, series=["a"], overrides={"promo": {"tomorrow": 1.0}})
-    assert bad_key.status_code == 422
+def test_empty_overrides_are_accepted_and_not_echoed(env: Env) -> None:
+    for empty in ({}, {"promo": {}}, None):
+        got = _post(env, overrides=empty)
+        assert got.status_code == 200
+        assert "overrides" not in got.json()
 
 
 def test_readyz_needs_a_champion_and_an_answering_store(env: Env) -> None:
