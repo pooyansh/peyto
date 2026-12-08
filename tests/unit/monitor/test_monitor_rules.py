@@ -44,9 +44,10 @@ class FakeNotifier:
     def __init__(self) -> None:
         self.sent: list[tuple[str, AlertPayload]] = []
         self.fail = False
+        self.fail_states: set[str] = set()  # fail only the posts of these states
 
     def send(self, url: str, payload: AlertPayload) -> None:
-        if self.fail:
+        if self.fail or payload.state in self.fail_states:
             raise NotifyError("down")
         self.sent.append((url, payload))
 
@@ -232,3 +233,50 @@ def test_threshold_rule_falls_back_to_check_flag_when_value_is_missing() -> None
     fresh = Observation("online_freshness", "s", None, False, {}, spec="s")
     assert rule.breached(never)
     assert not rule.breached(fresh)
+
+
+def test_resolve_is_never_posted_before_open_was_delivered(parts: Parts) -> None:
+    engine, _, notifier, store, _ = parts
+    notifier.fail_states = {"open"}  # a flaky webhook: only the open post fails
+    engine.evaluate([_obs("job_failed", "k", 1)])
+    engine.evaluate([_obs("job_failed", "k", 0)])  # recovered; a resolve post would succeed
+    assert notifier.sent == []
+    assert store.rows[0].state == "resolved"
+
+    notifier.fail_states = set()
+    engine.evaluate([_obs("job_failed", "k", 0)])
+    assert notifier.states == ["open", "resolved"]  # in order, each once
+    engine.evaluate([_obs("job_failed", "k", 0)])
+    assert notifier.states == ["open", "resolved"]
+
+
+def _engine_without(rule: str, parts: Parts) -> RuleEngine:
+    config = load_monitoring_config(YAML, {"HOOK": "https://hook.test/a"})
+    kept = [r for r in config.rules if r.name != rule]
+    smaller = MonitoringConfig(webhook=config.webhook, webhooks=config.webhooks, rules=kept)
+    return RuleEngine(smaller, parts.store, parts.notifier, None, parts.clock)
+
+
+def test_open_alerts_of_a_rule_that_is_no_longer_configured_resolve_once(parts: Parts) -> None:
+    parts.engine.evaluate([_obs("job_failed", "k", 1)])
+    edited = _engine_without("failed", parts)
+    edited.evaluate([], set())
+    edited.evaluate([], set())
+    assert parts.notifier.states == ["open", "resolved"]
+    assert parts.notifier.sent[1][1].details["reason"] == "rule removed"
+    assert parts.store.rows[0].state == "resolved"
+
+
+def test_alerts_of_a_check_that_is_not_registered_at_all_resolve(parts: Parts) -> None:
+    engine, _, notifier, store, _ = parts
+    engine.evaluate([_obs("job_failed", "k", 1)])
+    # The check raised this cycle: its alerts stay.
+    engine.evaluate([], set(), registered={"job_failed"})
+    assert notifier.states == ["open"]
+    # job_failed is not among the checks the monitor runs any more (e.g. a skew check that needs
+    # a feature source that is no longer configured).
+    engine.evaluate([], set(), registered={"heartbeat_age_s"})
+    engine.evaluate([], set(), registered={"heartbeat_age_s"})
+    assert notifier.states == ["open", "resolved"]
+    assert notifier.sent[1][1].details["reason"] == "check not running"
+    assert store.rows[0].state == "resolved"

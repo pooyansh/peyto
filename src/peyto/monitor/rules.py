@@ -11,7 +11,7 @@ import logging
 import operator
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -187,6 +187,7 @@ class RuleEngine:
         now = self._clock()
         observations: list[Observation] = []
         ran: set[str] = set()
+        checks = list(checks)
         for check in checks:
             try:
                 observations.extend(check.run(conn, now))
@@ -194,13 +195,14 @@ class RuleEngine:
                 log.exception("check %s failed", type(check).__name__)
             else:
                 ran.update(check.names)
-        self.evaluate(observations, ran, now)
+        self.evaluate(observations, ran, now, {n for c in checks for n in c.names})
 
     def evaluate(
         self,
         observations: list[Observation],
         ran: set[str] | None = None,
         now: datetime | None = None,
+        registered: Collection[str] | None = None,
     ) -> None:
         """Record ``observations`` and update alerts.
 
@@ -210,6 +212,10 @@ class RuleEngine:
                 longer reports is resolved. Default: the metrics present in ``observations``.
             now: The cycle's time (the one the checks ran at, which the data-check rows carry
                 as ``as_of``); default the clock.
+            registered: Every metric some check of this monitor can emit (running or not this
+                cycle). The alerts of a rule whose metric is not among them resolve ("check not
+                running"); a check that is registered but raised keeps its alerts. Default:
+                unknown, so no alert resolves for that reason.
         """
         now = self._clock() if now is None else now
         ran = {o.check for o in observations} if ran is None else ran
@@ -222,10 +228,22 @@ class RuleEngine:
         open_by_rule: dict[str, dict[str, AlertRecord]] = {}
         for rec in self._store.open_alerts():
             open_by_rule.setdefault(rec.rule, {})[rec.key] = rec
+        configured = {r.name for r in self._config.rules}
         for rule in self._config.rules:
             if rule.check in ran:
                 matching = [o for o in observations if o.check == rule.check]
                 self._apply(rule, matching, open_by_rule.get(rule.name, {}), now)
+            elif registered is not None and rule.check not in registered:
+                self._resolve_all(rule.name, open_by_rule, "check not running", now)
+        for name in [n for n in open_by_rule if n not in configured]:
+            self._resolve_all(name, open_by_rule, "rule removed", now)
+
+    def _resolve_all(
+        self, rule: str, open_by_rule: dict[str, dict[str, AlertRecord]], reason: str, now: datetime
+    ) -> None:
+        """Resolve every open alert of ``rule``, which can no longer evaluate."""
+        for rec in open_by_rule.get(rule, {}).values():
+            self._recover(rule, rec, None, now, reason)
 
     def _apply(
         self,
@@ -246,10 +264,10 @@ class RuleEngine:
             else:
                 self._streak.pop(streak_key, None)
                 if obs.key in open_alerts:
-                    self._recover(rule, open_alerts[obs.key], obs.value, now)
+                    self._recover(rule.name, open_alerts[obs.key], obs.value, now)
         for key, rec in open_alerts.items():
             if key not in seen:
-                self._recover(rule, rec, None, now)
+                self._recover(rule.name, rec, None, now)
 
     def _breach(self, rule: AlertRule, obs: Observation, is_open: bool, now: datetime) -> None:
         patch = {"value": obs.value, "context": obs.details}
@@ -268,18 +286,17 @@ class RuleEngine:
             self._deliver(record, "open")
 
     def _recover(
-        self, rule: AlertRule, rec: AlertRecord, value: float | None, now: datetime
+        self, rule: str, rec: AlertRecord, value: float | None, now: datetime, reason: str = ""
     ) -> None:
-        self._store.resolve(rule.name, rec.key, now, {"value": value})
+        """Resolve ``rec`` and post it, but never a resolve before its open was delivered: an
+        undelivered open goes first (and while it fails, both wait for the next cycle)."""
+        patch: dict[str, Any] = {"value": value, **({"reason": reason} if reason else {})}
+        self._store.resolve(rule, rec.key, now, patch)
         resolved = AlertRecord(
-            rec.rule,
-            rec.key,
-            "resolved",
-            rec.first_seen,
-            now,
-            now,
-            {**rec.details, "value": value},
+            rec.rule, rec.key, "resolved", rec.first_seen, now, now, {**rec.details, **patch}
         )
+        if not rec.details.get("open_posted", False) and not self._deliver(resolved, "open"):
+            return
         self._deliver(resolved, "resolve")
 
     def _retry_undelivered(self) -> None:
@@ -299,7 +316,11 @@ class RuleEngine:
                 severity=rec.details.get("severity", "warning"),
                 first_seen=rec.first_seen,
                 last_seen=rec.last_seen,
-                details={"value": rec.details.get("value"), **rec.details.get("context", {})},
+                details={
+                    "value": rec.details.get("value"),
+                    **({"reason": rec.details["reason"]} if rec.details.get("reason") else {}),
+                    **rec.details.get("context", {}),
+                },
             )
             try:
                 self._notifier.send(url, payload)
