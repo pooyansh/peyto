@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pyarrow.compute as pc
 from fastapi import FastAPI
 
 from peyto.api.deps import Principal, get_principal
+from peyto.contracts import ForecastInputs, ForecastOutput, value_columns
 from peyto.features.keys import target_key
 from peyto.features.online import FeastOnlineSource
 from peyto.plugins.seasonal_naive import SeasonalNaive
@@ -123,8 +126,24 @@ class FakeRegistry:
         return self.aliases.get(alias)
 
 
+class OffsetModel:
+    """Seasonal naive plus ``1000 * version``: a response says which version made its rows."""
+
+    def __init__(self, version: int) -> None:
+        self._offset = 1000.0 * version
+        self._inner = SeasonalNaive()
+
+    def predict(self, inputs: ForecastInputs, *, quantiles: Sequence[float] = (0.5,)) -> Any:
+        out = self._inner.predict(inputs, quantiles=quantiles)
+        table = out.table
+        for name in value_columns(quantiles):
+            at = table.schema.get_field_index(name)
+            table = table.set_column(at, name, pc.add(table[name], self._offset))
+        return ForecastOutput(table, out.quantiles)
+
+
 def loaded(version: int) -> LoadedModel:
-    return LoadedModel(version, SeasonalNaive(), "seasonal_naive", {})
+    return LoadedModel(version, OffsetModel(version), "seasonal_naive", {})  # type: ignore[arg-type]
 
 
 class Env:

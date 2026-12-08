@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -143,3 +145,34 @@ def test_features_returns_the_raw_window(env: Env) -> None:
     assert data["window_end"] == "2026-12-08T11:50:00Z" and len(data["y"]) == len(data["ds"]) == 20
     missing = client.get("/v1/online/features", params={"spec": NAME, "series_id": "zz"})
     assert missing.status_code == 404
+
+
+def test_no_response_mixes_versions_while_the_champion_changes(env: Env) -> None:
+    env.registry.aliases["champion"] = 1
+    env.cache.refresh()
+    stop = threading.Event()
+    bad: list[str] = []
+    seen: set[int] = set()
+
+    def hammer() -> None:
+        client = TestClient(env.app)
+        while not stop.is_set():
+            body = client.post(URL, json={"spec": NAME, "series": ["a", "b"]}).json()
+            versions = {round(r["mean"] / 1000) for r in body["rows"]}
+            seen.add(body["model_version"])
+            if versions != {body["model_version"]}:
+                bad.append(f"{body['model_version']} vs rows from {versions}")
+
+    threads = [threading.Thread(target=hammer) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for version in (2, 1, 2, 3, 2):
+        env.registry.aliases["champion"] = version
+        env.cache.refresh()
+        time.sleep(0.05)
+    stop.set()
+    for t in threads:
+        t.join()
+
+    assert bad == []
+    assert 2 in seen
