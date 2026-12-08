@@ -40,14 +40,15 @@ class DsnParts:
         """Read FEAST_PG_HOST/PORT/DB/USER/PW (the names feature_store.yaml expands).
 
         Raises:
-            ValueError: If FEAST_PG_HOST, FEAST_PG_DB or FEAST_PG_USER is not set.
+            ValueError: If FEAST_PG_HOST, FEAST_PG_DB or FEAST_PG_USER is not set or empty.
         """
         e = os.environ if env is None else env
 
         def required(name: str) -> str:
-            if name not in e:
+            value = e.get(name)
+            if not value:
                 raise ValueError(f"{name} is not set")
-            return e[name]
+            return value
 
         return cls(
             host=required("FEAST_PG_HOST"),
