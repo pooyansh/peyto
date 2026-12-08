@@ -588,6 +588,7 @@ def test_a_champion_promoted_mid_flight_is_served_after_one_refresh(
         image_tag="img:e2e",
     )
     v2 = served.registry.register(sl.name, str(model_dir), artifact, manifest, {})
+    served.registry.set_alias(sl.name, "previous_champion", 1)  # what a promotion records
     served.registry.set_alias(sl.name, "champion", v2)
 
     assert _forecast(served, sl).json()["model_version"] == 1  # nothing swapped yet
