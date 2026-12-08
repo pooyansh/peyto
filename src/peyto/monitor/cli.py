@@ -23,9 +23,7 @@ import contextlib
 import logging
 import os
 import signal
-import socket
 import sys
-import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -49,6 +47,7 @@ from peyto.monitor.rules import ConfigError as MonitoringConfigError
 from peyto.monitor.rules import RuleEngine, load_monitoring_file
 from peyto.monitor.sink import MetricsSink, PostgresSink
 from peyto.registry import ModelRegistry, ReadOnlyRegistry, RegistrySettings, build_registry
+from peyto.worker.bootstrap import ConfigError, build_context, connector, require
 from peyto.worker.context import WorkerContext
 from peyto.worker.loop import run as run_worker
 
@@ -65,10 +64,6 @@ DEFAULT_ONLINE_USER = "feast_serve"
 DEFAULT_INTERVAL_S = 60.0
 DEFAULT_POLL_S = 2.0
 EXIT_BAD_CONFIG = 2
-
-
-class ConfigError(Exception):
-    """Missing or invalid monitor configuration."""
 
 
 @dataclass
@@ -113,20 +108,6 @@ class MonitorLoop:
             stop.wait(interval)
 
 
-def _require(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise ConfigError(f"{name} is not set")
-    return value
-
-
-def _connector(dsn: str) -> Callable[[], psycopg.Connection[Any]]:
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(dsn, autocommit=True)
-
-    return connect
-
-
 def _online_source() -> FeastOnlineSource:
     env = {**os.environ, "FEAST_PG_USER": os.environ.get(ONLINE_USER_ENV, DEFAULT_ONLINE_USER)}
     return FeastOnlineSource(build_feast_store(env))
@@ -152,7 +133,7 @@ def _decay(registry: ModelRegistry) -> DecayRetrain | None:
     if not api_dsn:
         log.warning("%s is not set: decay-triggered retrain is off", API_DSN_ENV)
         return None
-    return DecayRetrain(_connector(api_dsn), registry, auto_promotion=auto_promotion_enabled())
+    return DecayRetrain(connector(api_dsn), registry, auto_promotion=auto_promotion_enabled())
 
 
 def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
@@ -162,28 +143,25 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
         ConfigError: If a setting is missing or invalid.
         psycopg.Error: If the database cannot be reached.
     """
-    dsn = _require(DSN_ENV)
+    dsn = require(DSN_ENV)
     try:
         config = load_monitoring_file(config_path)
         registry = build_registry(RegistrySettings.from_env())
         features = build_feature_source()  # probes the database: bad config exits 2
     except (MonitoringConfigError, ValueError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
-    connect = _connector(dsn)
+    connect = connector(dsn)
     sink = PostgresSink(connect)  # the claim loop's, on its own thread
     loop_sink = PostgresSink(connect, reuse_connection=True)  # checks and heartbeat: one connection
     alert_conn = connect()
     engine = RuleEngine(config, PostgresAlertStore(alert_conn), WebhookNotifier(), loop_sink)
-    workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix="peyto-monitor-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    ctx = WorkerContext(
-        connect=connect,
+    ctx = build_context(
+        connect,
         features=features,
         registry=ReadOnlyRegistry(registry),
         image_tag=os.environ.get("PEYTO_IMAGE_TAG"),
-        workdir=workdir,
-        worker_id=os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         sink=sink,
+        workdir_prefix="peyto-monitor-",
     )
     loop = MonitorLoop(connect, engine, _checks(features), _decay(registry), loop_sink)
     return loop, ctx
@@ -209,7 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         loop, ctx = build(args.config)
-    except (ConfigError, psycopg.Error) as exc:
+    except (ConfigError, psycopg.Error, OSError) as exc:
         print(f"peyto-monitor: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     if args.once:

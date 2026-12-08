@@ -6,18 +6,15 @@ import argparse
 import logging
 import os
 import signal
-import socket
 import sys
-import tempfile
 import threading
-from pathlib import Path
-from typing import Any
 
 import psycopg
 
 from peyto.features.factory import build_feature_source
 from peyto.monitor import PostgresSink
 from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
+from peyto.worker.bootstrap import ConfigError, build_context, connector, require
 from peyto.worker.context import WorkerContext
 from peyto.worker.loop import run, run_once
 
@@ -26,44 +23,20 @@ __all__ = ["ConfigError", "main"]
 EXIT_BAD_CONFIG = 2
 
 
-class ConfigError(Exception):
-    """Missing or invalid worker configuration."""
-
-
-def _require(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise ConfigError(f"{name} is not set")
-    return value
-
-
 def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
-    app_dsn = _require("PEYTO_APP_DSN")
+    connect = connector(require("PEYTO_APP_DSN"))
     try:
         registry = build_registry(RegistrySettings.from_env())
+        features = build_feature_source()  # probes the database: bad config exits 2
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     if queue in ("inference", "monitoring"):
         registry = ReadOnlyRegistry(registry)
-    workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix="peyto-worker-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    worker_id = os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}"
-
-    try:
-        features = build_feature_source()  # probes the database: bad config exits 2
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(app_dsn, autocommit=True)
-
-    return WorkerContext(
-        connect=connect,
+    return build_context(
+        connect,
         features=features,
         registry=registry,
         image_tag=image_tag,
-        workdir=workdir,
-        worker_id=worker_id,
         sink=PostgresSink(connect) if queue == "monitoring" else None,
     )
 
