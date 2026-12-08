@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import psycopg
+from packaging.specifiers import SpecifierSet
 
 from peyto.contracts import Forecaster, ForecastInputs
 from peyto.jobqueue.client import Job
@@ -40,12 +41,28 @@ def plugin_class(
         plugins: Installed plugins by name; defaults to :func:`discover_plugins`.
 
     Raises:
-        LookupError: If the plugin is not installed in this image.
+        LookupError: If the plugin is not installed in this image or its version does not
+            satisfy the spec's plugin_version requirement.
     """
     installed = discover_plugins() if plugins is None else plugins
     cls = installed.get(spec.model.plugin)
     if cls is None:
         raise LookupError(f"plugin {spec.model.plugin!r} is not installed in this image")
+
+    # Check version compatibility
+    try:
+        specifier = SpecifierSet(spec.model.plugin_version)
+    except Exception as e:
+        raise LookupError(
+            f"plugin {cls.name!r} has invalid version specifier {spec.model.plugin_version!r}: {e}"
+        ) from e
+
+    if cls.version not in specifier:
+        raise LookupError(
+            f"plugin {cls.name!r} version {cls.version!r} does not satisfy "
+            f"required range {spec.model.plugin_version!r}"
+        )
+
     return cls
 
 

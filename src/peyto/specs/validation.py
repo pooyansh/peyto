@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from pydantic import TypeAdapter, ValidationError
 
 from peyto.contracts import Forecaster
@@ -261,11 +262,44 @@ def _layer2_params(
             )
         )
         return None
+    _layer2_plugin_version(spec, plugin, issues)
     try:
         plugin.params_schema.model_validate(spec.model.params)
     except ValidationError as exc:
         issues.append(ValidationIssue(2, "model.params", str(exc)))
     return plugin
+
+
+def _layer2_plugin_version(
+    spec: ForecastSpec,
+    plugin: type[Forecaster],
+    issues: list[ValidationIssue],
+) -> None:
+    """Check that the plugin's version satisfies the spec's plugin_version range."""
+    specifier_str = spec.model.plugin_version
+    plugin_version = plugin.version
+
+    try:
+        specifier = SpecifierSet(specifier_str)
+    except InvalidSpecifier as exc:
+        issues.append(
+            ValidationIssue(
+                2,
+                "model.plugin_version",
+                f"invalid version specifier {specifier_str!r}: {exc}",
+            )
+        )
+        return
+
+    if plugin_version not in specifier:
+        issues.append(
+            ValidationIssue(
+                2,
+                "model.plugin_version",
+                f"plugin {plugin.name!r} version {plugin_version!r} does not satisfy "
+                f"required range {specifier_str!r}",
+            )
+        )
 
 
 def _layer3_capabilities(
