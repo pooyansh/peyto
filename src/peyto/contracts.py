@@ -67,8 +67,14 @@ class ForecastInputs:
 
     ``origin`` and ``targets`` are normalised to UTC on construction.
 
+    History rules:
+    - ``series_id`` must be string-typed with no nulls
+    - ``y`` must be float-typed with no nulls (missing values are absent rows)
+    - ``(series_id, ds)`` pairs must be unique
+
     Raises:
-        ValueError: On naive datetimes, malformed history, bad targets/steps or unknown tz.
+        ValueError: On naive datetimes, malformed history, bad targets/steps, unknown tz,
+            or history hygiene violations (see rules above).
         LeakageError: If any history row is after the origin.
     """
 
@@ -93,6 +99,22 @@ class ForecastInputs:
         for col in _REQUIRED_HISTORY_COLUMNS:
             if col not in schema.names:
                 raise ValueError(f"history is missing required column {col!r}")
+        # series_id must be string-typed with no nulls
+        sid_type = schema.field("series_id").type
+        if not (pa.types.is_string(sid_type) or pa.types.is_large_string(sid_type)):
+            raise ValueError(f"history column 'series_id' must be string-typed (got {sid_type})")
+        sid_col = self.history["series_id"]
+        if sid_col.null_count:
+            bad = _first_null_indices(sid_col)
+            raise ValueError(f"history column 'series_id' has null values at indices: {bad}")
+        # y must be floating with no nulls (missing = absent row)
+        y_type = schema.field("y").type
+        if not (pa.types.is_float32(y_type) or pa.types.is_float64(y_type)):
+            raise ValueError(f"history column 'y' must be float-typed (got {y_type})")
+        y_col = self.history["y"]
+        if y_col.null_count:
+            bad = _first_null_indices(y_col)
+            raise ValueError(f"history column 'y' has null values at indices: {bad}")
         ds_type = schema.field("ds").type
         if not (pa.types.is_timestamp(ds_type) and ds_type.tz is not None):
             raise ValueError(f"history column 'ds' must be a tz-aware timestamp, got {ds_type}")
@@ -103,6 +125,8 @@ class ForecastInputs:
             history = self.history.set_column(schema.get_field_index("ds"), "ds", ds)
             object.__setattr__(self, "history", history)
         if self.history.num_rows:
+            # (series_id, ds) pairs must be unique
+            _check_unique_series_ds(self.history)
             latest = pc.max(self.history["ds"]).as_py()
             if latest > self.origin:
                 raise LeakageError(
@@ -140,6 +164,39 @@ class ForecastInputs:
 
 
 _MAX_REPORTED = 10
+
+
+def _first_null_indices(column: pa.ChunkedArray[Any]) -> str:
+    """Return a string listing up to ``_MAX_REPORTED`` null indices."""
+    null_mask = pc.is_null(column)
+    indices = pc.indices_nonzero(null_mask)
+    shown = indices.slice(0, min(len(indices), _MAX_REPORTED)).to_pylist()
+    return ", ".join(str(i) for i in shown)
+
+
+def _check_unique_series_ds(table: pa.Table) -> None:
+    """Raise ValueError if any (series_id, ds) pair appears more than once."""
+    grouped = table.group_by(["series_id", "ds"]).aggregate([([], "count_all")])
+    counts = grouped.column("count_all")
+    dup_mask = pc.greater(counts, pa.scalar(1, type=pa.int64()))
+    if not pc.any(dup_mask).as_py():
+        return
+    dup_keys = grouped.filter(dup_mask).select(["series_id", "ds"])
+    # Sort for deterministic output
+    order = pc.sort_indices(dup_keys, sort_keys=[("series_id", "ascending"), ("ds", "ascending")])
+    dup_keys = dup_keys.take(order)
+    total = dup_keys.num_rows
+    # Slice to first _MAX_REPORTED before converting to Python
+    shown_keys = dup_keys.slice(0, _MAX_REPORTED)
+    sids = shown_keys["series_id"].to_pylist()
+    ds_vals = shown_keys["ds"].to_pylist()
+    pairs = []
+    for sid, ds in zip(sids, ds_vals, strict=True):
+        ds_str = ds.isoformat() if ds is not None and hasattr(ds, "isoformat") else str(ds)
+        pairs.append(f"({sid}, {ds_str})")
+    shown = ", ".join(pairs)
+    more = f" (+{total - _MAX_REPORTED} more)" if total > _MAX_REPORTED else ""
+    raise ValueError(f"history has duplicate (series_id, ds) pairs: {shown}{more}")
 
 
 def check_future_coverage(inputs: ForecastInputs, columns: Sequence[str]) -> None:

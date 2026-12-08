@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Self
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pyarrow as pa
 import pydantic
 import pytest
@@ -324,3 +325,126 @@ def test_future_coverage_rejects_duplicate_keys_naming_pair() -> None:
     future = pa.concat_tables([_future(range(1, 5)), _future(range(3, 4))])
     with pytest.raises(ValueError, match=r"duplicate.*\('a', 3\)"):
         check_future_coverage(_with_future(future), ["x"])
+
+
+def test_history_series_id_non_string_rejected() -> None:
+    ds = [datetime(2026, 12, d, tzinfo=UTC) for d in (6, 7, 8)]
+    table = pa.table(
+        {
+            "series_id": pa.array([1, 2, 3], pa.int64()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, 2.0, 3.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match="series_id"):
+        make(history=table)
+
+
+def test_history_series_id_nulls_rejected() -> None:
+    ds = [datetime(2026, 12, d, tzinfo=UTC) for d in (6, 7, 8)]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", None, "c"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, 2.0, 3.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match="series_id"):
+        make(history=table)
+
+
+def test_history_y_int_type_rejected() -> None:
+    ds = [datetime(2026, 12, d, tzinfo=UTC) for d in (6, 7, 8)]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", "a", "a"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1, 2, 3], pa.int64()),
+        }
+    )
+    with pytest.raises(ValueError, match="y"):
+        make(history=table)
+
+
+def test_history_y_nulls_rejected() -> None:
+    ds = [datetime(2026, 12, d, tzinfo=UTC) for d in (6, 7, 8)]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", "a", "a"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, None, 3.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match="y"):
+        make(history=table)
+
+
+def test_history_duplicate_series_ds_rejected() -> None:
+    ds = [datetime(2026, 12, 6, tzinfo=UTC), datetime(2026, 12, 6, tzinfo=UTC)]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", "a"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, 2.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match=r"duplicate.*\(a, 2026-12-06"):
+        make(history=table)
+
+
+def test_history_duplicate_subdaily_shows_time_in_message() -> None:
+    """On sub-daily grids, duplicates on the same day should show different times in error."""
+    ds = [
+        datetime(2026, 12, 6, 10, 10, tzinfo=UTC),
+        datetime(2026, 12, 6, 10, 20, tzinfo=UTC),
+        datetime(2026, 12, 6, 10, 10, tzinfo=UTC),  # duplicate
+        datetime(2026, 12, 6, 10, 20, tzinfo=UTC),  # duplicate
+    ]
+    table = pa.table(
+        {
+            "series_id": pa.array(["a", "a", "a", "a"], pa.string()),
+            "ds": pa.array(ds, TS),
+            "y": pa.array([1.0, 2.0, 3.0, 4.0], pa.float64()),
+        }
+    )
+    with pytest.raises(ValueError, match=r"duplicate.*10:10:00.*10:20:00"):
+        make(history=table)
+
+
+def test_history_valid_large_table_is_fast() -> None:
+    """1M rows should validate in well under 1 second (vectorised pyarrow compute)."""
+    import time
+
+    n_series = 100
+    n_per = 10_000
+    n = n_series * n_per
+    # Build unique (series_id, ds) pairs: each series gets its own block of consecutive dates.
+    series_ids = np.repeat([f"s{i}" for i in range(n_series)], n_per)
+    day_offsets = np.tile(np.arange(n_per), n_series)
+    base = np.datetime64("2020-01-01", "D")
+    ds_values = (base + day_offsets).astype("datetime64[us]")
+    # pyarrow needs tz-aware timestamps; attach UTC after conversion
+    ds_pa = pa.array(ds_values, pa.timestamp("us", tz="UTC"))
+    y_values = np.random.default_rng(0).standard_normal(n)
+    table = pa.table(
+        {
+            "series_id": pa.array(series_ids, pa.string()),
+            "ds": ds_pa,
+            "y": pa.array(y_values, pa.float64()),
+        }
+    )
+    # Origin must be after the last ds (2020-01-01 + 9999 days ≈ 2047-05-18).
+    late_origin = datetime(2050, 1, 1, tzinfo=UTC)
+
+    start = time.perf_counter()
+    inputs = ForecastInputs(
+        history=table,
+        origin=late_origin,
+        targets=(datetime(2050, 1, 2, tzinfo=UTC), datetime(2050, 1, 3, tzinfo=UTC)),
+        steps_ahead=(1, 2),
+    )
+    elapsed = time.perf_counter() - start
+
+    assert inputs.horizon == 2
+    # Measured on M-series Mac: ~0.05 s for 1M rows; allow generous upper bound.
+    assert elapsed < 1.0, f"validation took {elapsed:.3f}s, expected < 1.0s"
