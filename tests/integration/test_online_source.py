@@ -12,8 +12,9 @@ import pytest
 from api_job_support import spec_content
 from feast import FeatureStore
 
+from peyto.features.errors import StaleHistory
 from peyto.features.feast import FeastFeatureSource
-from peyto.features.online import FeastOnlineSource, StaleHistory
+from peyto.features.online import FeastOnlineSource
 from peyto.features.port import observation_table
 from peyto.features.postgres import load_feast_observations
 from peyto.specs.model import ForecastSpec

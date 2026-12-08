@@ -10,13 +10,17 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
 
 import pyarrow as pa
 
 from peyto.contracts import ForecastInputs, value_columns
 from peyto.features.errors import StaleHistory
-from peyto.features.online import OnlineWindow
+from peyto.features.online import (
+    OnlineFeatureSource,
+    OnlineWindow,
+    history_from_windows,
+    newest_at,
+)
 from peyto.serve.catalog import ServedSpec
 from peyto.serve.models import LoadedModel
 from peyto.specs.model import ForecastSpec
@@ -27,7 +31,6 @@ __all__ = [
     "Clock",
     "ForecastRow",
     "InvalidOverrides",
-    "OnlineBackend",
     "OnlineForecast",
     "OnlineStale",
     "SanityFailed",
@@ -38,24 +41,6 @@ __all__ = [
 
 Clock = Callable[[], datetime]
 Overrides = Mapping[str, Mapping[str, float]]
-
-
-class OnlineBackend(Protocol):
-    """What serve needs from the online store."""
-
-    def latest_history(
-        self, spec: ForecastSpec, grid: Any, series: Sequence[str], origin: datetime
-    ) -> pa.Table:
-        """History window of ``series`` ending at ``origin`` (raises ``StaleHistory``)."""
-        ...
-
-    def raw_windows(self, series: Sequence[str]) -> dict[str, OnlineWindow | None]:
-        """The stored windows of ``series``."""
-        ...
-
-    def ping(self) -> None:
-        """Raise if the store does not answer."""
-        ...
 
 
 class TooManySeries(ValueError):
@@ -108,8 +93,7 @@ class OnlineForecast:
         model_version: The one model version that produced every row.
         origin: Forecast origin (start of the newest complete period).
         as_of: The request's clock reading.
-        window_end: Newest period of the online history (equals ``origin`` unless stale).
-        stale: True when the history ended before the clock's origin and was answered anyway.
+        stale: True when the answering origin is earlier than the clock's origin.
         rows: Forecast rows ordered by series then ds.
         overrides: The accepted overrides (not applied to the model yet).
     """
@@ -119,7 +103,6 @@ class OnlineForecast:
     model_version: int
     origin: datetime
     as_of: datetime
-    window_end: datetime
     stale: bool
     rows: tuple[ForecastRow, ...]
     overrides: Overrides
@@ -172,48 +155,45 @@ def _rows(table: pa.Table, quantiles: Sequence[float]) -> tuple[ForecastRow, ...
     )
 
 
-def _common_window_end(
-    online: OnlineBackend, series: Sequence[str], origin: datetime, stale: StaleHistory
-) -> datetime:
-    """The one period every series' window ends at, for a stale answer.
-
-    Raises:
-        OnlineStale: If a series has no window, or the windows end at different periods.
-    """
-    windows = online.raw_windows(series)
-    missing = sorted(s for s in series if windows.get(s) is None)
-    if missing:
-        raise OnlineStale(origin, missing, f"no online history for series: {missing}")
-    ends = {w.window_end for w in windows.values() if w is not None}
-    if len(ends) != 1:
-        raise OnlineStale(origin, stale.stale, "series windows end at different periods")
-    return ends.pop()
-
-
-def _history(
-    served: ServedSpec,
-    online: OnlineBackend,
+def _answer_origin(
+    windows: Mapping[str, OnlineWindow | None],
     series: Sequence[str],
     origin: datetime,
     allow_stale: bool,
-) -> tuple[pa.Table, datetime]:
-    """History at ``origin``, or (when allowed) at the windows' own origin."""
-    try:
-        return online.latest_history(served.spec, served.grid, series, origin), origin
-    except StaleHistory as stale:
-        if not allow_stale:
-            raise OnlineStale(origin, stale.stale, str(stale)) from stale
-        own = _common_window_end(online, series, origin, stale)
-    try:
-        return online.latest_history(served.spec, served.grid, series, own), own
-    except StaleHistory as again:
-        raise OnlineStale(own, again.stale, str(again)) from again
+) -> datetime:
+    """The origin to answer at: ``origin``, or with ``allow_stale`` the older one all share.
+
+    A window past the origin is newer data, not stale: it counts as ending at the origin.
+    The answer never moves forward.
+
+    Raises:
+        OnlineStale: If a series is not at the origin and the request cannot (or may not) be
+            answered from an earlier one.
+    """
+    ends = {
+        sid: None if (w := windows.get(sid)) is None else newest_at(w, origin) for sid in series
+    }
+    stale = sorted(sid for sid, end in ends.items() if end != origin)
+    if not stale:
+        return origin
+    reason = f"history stale at origin {origin.isoformat()} for series: {stale}"
+    if not allow_stale:
+        raise OnlineStale(origin, stale, reason)
+    missing = sorted(sid for sid, end in ends.items() if end is None)
+    if missing:
+        raise OnlineStale(origin, missing, f"no online history for series: {missing}")
+    distinct = set(ends.values())
+    if len(distinct) != 1:
+        raise OnlineStale(origin, stale, "series windows end at different periods")
+    (own,) = distinct
+    assert own is not None
+    return own
 
 
 def online_forecast(
     served: ServedSpec,
     model: LoadedModel,
-    online: OnlineBackend,
+    online: OnlineFeatureSource,
     *,
     series: Sequence[str],
     now: datetime,
@@ -238,7 +218,12 @@ def online_forecast(
     """
     spec, grid = served.spec, served.grid
     origin = last_complete(grid, now, spec.time.data_lag).start
-    history, used = _history(served, online, series, origin, allow_stale)
+    windows = online.raw_windows(series)
+    used = _answer_origin(windows, series, origin, allow_stale)
+    try:
+        history = history_from_windows(windows, spec, served.grid, used)
+    except StaleHistory as exc:
+        raise OnlineStale(used, exc.stale, str(exc)) from exc
     targets = tuple(
         p.start for p in target_periods(grid, used, spec.horizon.steps, spec.horizon.gap)
     )
@@ -261,7 +246,6 @@ def online_forecast(
         model_version=model.version,
         origin=used,
         as_of=to_utc(now),
-        window_end=used,
         stale=used < origin,
         rows=_rows(output.table, output.quantiles),
         overrides=accepted,

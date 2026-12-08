@@ -27,7 +27,6 @@ def response_json(result: OnlineForecast) -> dict[str, Any]:
     return {
         "spec_version": result.spec_version,
         "as_of": result.as_of.isoformat(),
-        "window_end": result.window_end.isoformat(),
         "stale": result.stale,
         "rows": [
             {

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
-__all__ = ["StaleHistory"]
+__all__ = ["OnlineDataError", "OnlineStoreUnavailable", "StaleHistory"]
 
 
 class StaleHistory(Exception):
@@ -15,3 +15,11 @@ class StaleHistory(Exception):
         self.origin = origin
         self.stale = tuple(stale)
         super().__init__(f"history stale at origin {origin.isoformat()} for series: {self.stale}")
+
+
+class OnlineStoreUnavailable(Exception):
+    """The online store (Feast, its SQL registry or the database behind it) did not answer."""
+
+
+class OnlineDataError(ValueError):
+    """What the online store returned does not fit the request (wrong shape, bad timestamp)."""

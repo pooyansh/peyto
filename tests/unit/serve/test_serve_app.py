@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from serve_fakes import NAME, ORIGIN, STEP, Env
 
 from peyto.api.deps import Principal
+from peyto.features.keys import target_key as _key
 
 URL = "/v1/online/forecast"
 
@@ -34,7 +35,7 @@ def test_forecast_answers_at_the_last_complete_origin_with_the_champion(env: Env
     assert got.status_code == 200, got.text
     data = got.json()
     assert data["model_version"] == 1 and data["spec_version"] == 3 and data["stale"] is False
-    assert data["origin"] == "2026-12-08T11:50:00Z" and data["window_end"] == data["origin"]
+    assert data["origin"] == "2026-12-08T11:50:00Z" and "window_end" not in data
     assert data["as_of"] == "2026-12-08T12:05:00Z"
     rows = data["rows"]
     assert len(rows) == 2 * 4
@@ -176,3 +177,38 @@ def test_no_response_mixes_versions_while_the_champion_changes(env: Env) -> None
 
     assert bad == []
     assert 2 in seen
+
+
+def test_a_window_one_period_past_the_origin_is_answered_at_the_origin(env: Env) -> None:
+    for sid in ("a", "b"):
+        env.store.put(sid, ORIGIN + STEP)  # rebuilt after the origin period; holds the origin
+
+    got = _post(env)
+
+    assert got.status_code == 200, got.text
+    data = got.json()
+    assert data["stale"] is False and data["origin"] == "2026-12-08T11:50:00Z"
+    assert data["rows"][0]["ds"] == "2026-12-08T12:00:00Z"
+    assert env.logged[0][0].origin == ORIGIN
+
+
+def test_allow_stale_answers_at_the_windows_origin_when_it_is_behind(env: Env) -> None:
+    env.now = env.now + 3 * STEP
+    for sid in ("a", "b"):
+        env.store.put(sid, ORIGIN + STEP)  # behind the new origin, ahead of the old one
+
+    assert _post(env).status_code == 409
+    data = _post(env, allow_stale=True).json()
+
+    assert data["stale"] is True and data["origin"] == "2026-12-08T12:00:00Z"
+
+
+def test_allow_stale_never_moves_forward(env: Env) -> None:
+    # Every period of the window is after the origin: that is newer data, not an answer.
+    later = [ORIGIN + STEP, ORIGIN + 2 * STEP]
+    env.store.rows["a"] = ([1.0, 2.0], [_key(t) for t in later], _key(later[-1]))
+
+    for allow in (False, True):
+        got = _post(env, series=["a"], allow_stale=allow)
+        assert got.status_code == 409
+        assert got.json()["detail"]["stale"] == ["a"]

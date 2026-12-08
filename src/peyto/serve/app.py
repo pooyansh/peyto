@@ -18,12 +18,12 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
 
 from peyto.api.deps import MODELER, VIEWER, Principal, require_role
+from peyto.features.online import OnlineFeatureSource
 from peyto.registry import ReadOnlyRegistry, build_registry, check_registry_settings
 from peyto.serve.catalog import ServedSpec, SpecCatalog, UnknownSpec, postgres_loader
 from peyto.serve.forecast import (
     Clock,
     InvalidOverrides,
-    OnlineBackend,
     OnlineForecast,
     OnlineStale,
     SanityFailed,
@@ -76,7 +76,6 @@ class ForecastOut(BaseModel):
     model_version: int
     origin: AwareDatetime
     as_of: AwareDatetime
-    window_end: AwareDatetime
     stale: bool
     rows: list[ForecastRowOut]
     overrides: dict[str, dict[str, float]]
@@ -109,7 +108,6 @@ def _out(result: OnlineForecast) -> ForecastOut:
         model_version=result.model_version,
         origin=result.origin,
         as_of=result.as_of,
-        window_end=result.window_end,
         stale=result.stale,
         rows=[ForecastRowOut(**vars(r)) for r in result.rows],
         overrides={k: dict(v) for k, v in result.overrides.items()},
@@ -164,7 +162,7 @@ def post_forecast(
         raise HTTPException(status_code=HTTP_TOO_LARGE, detail=str(exc))
     served = _served(_state(request, "catalog"), body.spec)
     model = _model(_state(request, "cache"), body.spec, body.model_version)
-    online: OnlineBackend = _state(request, "online")
+    online: OnlineFeatureSource = _state(request, "online")
     try:
         result = online_forecast(
             served,
@@ -196,7 +194,7 @@ def get_features(
 ) -> FeaturesOut:
     """The raw online window of one series (as stored, NaN shown as null)."""
     _served(_state(request, "catalog"), spec)
-    online: OnlineBackend = _state(request, "online")
+    online: OnlineFeatureSource = _state(request, "online")
     window = online.raw_windows([series_id]).get(series_id)
     if window is None:
         raise HTTPException(status_code=404, detail=f"no online features for {series_id!r}")
@@ -204,8 +202,8 @@ def get_features(
         spec=spec,
         series_id=series_id,
         window_end=window.window_end,
-        ds=list(window.ds),
-        y=[y if math.isfinite(y) else None for y in window.y],
+        ds=[d for d in window.ds.to_pylist() if d is not None],
+        y=[None if y is None or not math.isfinite(y) else y for y in window.y.to_pylist()],
     )
 
 
@@ -222,7 +220,7 @@ def healthz() -> dict[str, str]:
 def readyz(request: Request) -> JSONResponse:
     """Ready only when every served spec has a champion loaded and the online store answers."""
     cache: ModelCache = _state(request, "cache")
-    online: OnlineBackend = _state(request, "online")
+    online: OnlineFeatureSource = _state(request, "online")
     models = cache.ready()
     try:
         online.ping()
@@ -241,7 +239,7 @@ def create_app(
     settings: ServeSettings | None = None,
     *,
     cache: ModelCache | None = None,
-    online: OnlineBackend | None = None,
+    online: OnlineFeatureSource | None = None,
     catalog: SpecCatalog | None = None,
     clock: Clock | None = None,
     request_log: RequestLog | None = None,
