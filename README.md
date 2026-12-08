@@ -90,7 +90,7 @@ Fewer moving parts. Jobs, results and the audit trail change in the same transac
 
 ### What isn't there yet?
 
-The workers that tie it all together, the Feast integration, online serving, monitoring and the scheduler are still being built (see [Status](#status)). Quantile levels are currently fixed at 10/50/90.
+The Feast integration, online serving, monitoring and the scheduler are still being built (see [Status](#status)). Quantile levels are currently fixed at 10/50/90.
 
 ## Architecture
 
@@ -123,7 +123,7 @@ peyto is in **early development**: the foundations are built and the end-to-end 
 | ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
 | ✅ | Specs with validation and retrain rules, and the HTTP control-plane API (API keys and roles) | M4 |
 | ✅ | Lightweight read-only web console | |
-| 📋 | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
+| ✅ | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
 | 📋 | Feature store, online serving, monitoring, scheduler and lineage | M7–M10 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
@@ -140,6 +140,16 @@ uv run pytest -m "not integration"   # fast unit suite, no Docker
 uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow on SQLite
 uv run ruff check . && uv run mypy src
 ```
+
+### Run the stack
+
+The compose file starts Postgres, the feature-store Postgres, MLflow, the migrations, the API, an experiment worker, an inference worker and the console:
+
+```bash
+docker compose up --build
+```
+
+See [docs/deploy.md](docs/deploy.md) for migrations, the DSN each service uses and production notes.
 
 ### Watch it work: the web console
 
