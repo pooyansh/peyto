@@ -47,7 +47,7 @@ def defer_backoff(period_length: timedelta) -> int:
 
 def _stale_deadline(spec: ForecastSpec, period: Period) -> datetime:
     rule = next((r for r in spec.time.runs if "predict" in r.steps), None)
-    allowed = rule.deadline if rule is not None and rule.deadline is not None else None
+    allowed = rule.deadline if rule is not None else None
     return deadline_for(period, spec.time.data_lag, allowed or (period.end - period.start))
 
 

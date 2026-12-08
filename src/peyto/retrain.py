@@ -6,7 +6,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, Self
 
-__all__ = ["IncrementalFit", "StrategyChoice", "choose_strategy", "supports_incremental"]
+__all__ = [
+    "IncrementalFit",
+    "Strategy",
+    "StrategyChoice",
+    "choose_strategy",
+    "supports_incremental",
+]
 
 Strategy = Literal["full", "incremental"]
 

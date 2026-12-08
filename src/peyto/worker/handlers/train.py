@@ -7,7 +7,7 @@ import functools
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, get_args
 
 import psycopg
 import pyarrow as pa
@@ -19,7 +19,7 @@ from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.registry import ALIAS_CHAMPION, RegistrationManifest
-from peyto.retrain import StrategyChoice, choose_strategy
+from peyto.retrain import Strategy, StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
@@ -33,7 +33,6 @@ log = logging.getLogger(__name__)
 
 FEAST_REPO_SHA_NONE = "none"
 DEV_IMAGE_TAG = "dev"
-STRATEGIES = ("full", "incremental")
 
 _EVIDENCE_SQL = (
     "SELECT b.job_id, b.metrics FROM forecast.backtests b"
@@ -164,11 +163,12 @@ def _tags(
     return tags
 
 
-def _requested_strategy(payload: dict[str, Any]) -> Literal["full", "incremental"]:
+def _requested_strategy(payload: dict[str, Any]) -> Strategy:
     requested = payload.get("strategy", "full")
-    if requested not in STRATEGIES:
+    if requested not in get_args(Strategy):
         raise ValueError(f"unknown retrain strategy {requested!r}")
-    return requested  # type: ignore[no-any-return]
+    strategy: Strategy = requested
+    return strategy
 
 
 def handle_train(

@@ -68,14 +68,12 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
     conn.execute(TRACKING_DDL)
     conn.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY,))
     try:
-        applied = {
-            name: sha
-            for name, sha in conn.execute(
-                "SELECT name, sha256 FROM public.peyto_schema_migrations"
-            ).fetchall()
-        }
+        applied = dict(
+            conn.execute("SELECT name, sha256 FROM public.peyto_schema_migrations").fetchall()
+        )
+        digests = {path: _sha256(path) for path in files}
         for path in files:
-            if path.name in applied and applied[path.name] != _sha256(path):
+            if path.name in applied and applied[path.name] != digests[path]:
                 print(f"peyto-migrate: {path.name} changed after being applied", file=sys.stderr)
                 return EXIT_CHECKSUM
         for path in files:
@@ -85,7 +83,7 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
                 conn.execute(path.read_text(encoding="utf-8").encode())
                 conn.execute(
                     "INSERT INTO public.peyto_schema_migrations (name, sha256) VALUES (%s, %s)",
-                    (path.name, _sha256(path)),
+                    (path.name, digests[path]),
                 )
             print(f"peyto-migrate: applied {path.name}")
     finally:
