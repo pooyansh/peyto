@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -12,7 +11,6 @@ from pydantic import PlainSerializer, PlainValidator
 
 from peyto.timegrid.durations import format_duration, parse_duration
 from peyto.timegrid.period import (
-    DAY,
     TimeGrid,
     period_starting,
     previous_periods,
@@ -21,8 +19,7 @@ from peyto.timegrid.period import (
 
 __all__ = ["DurationLag", "Lag", "LagSpec", "max_resolved_lag", "resolve_lag"]
 
-_SCAN = timedelta(days=60)
-_MAX_SAMPLES = 100
+_SCAN = timedelta(days=366)
 
 
 @dataclass(frozen=True)
@@ -90,39 +87,20 @@ def resolve_lag(grid: TimeGrid, t: datetime, lag: Lag) -> datetime | None:
 def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datetime) -> int:
     """How many periods back the oldest needed value lies, plus ``window``.
 
-    Samples (at most 100, evenly strided) the periods starting in the 60 days before ``at``.
-    An int lag ``k`` is ``k`` periods deep for every sample. A duration lag is resolved to
-    the period starting ``every`` earlier (wall-clock, in the grid's zone), and its depth is the
-    number of periods between the two, counted by bisecting the starts of one precomputed
-    window that reaches back far enough to hold every resolved start. Lags that do not
-    resolve are skipped. The result is the deepest value over lags and samples plus ``window``.
+    Computes the depth **exactly** over every period in the 366-day scan window before ``at``.
+    For each period and each lag, uses resolve_lag() to find the resolved datetime, then
+    counts the number of periods between resolved and original. The result is the deepest
+    value over all lags and periods plus ``window``.
     """
     for lag in lags:
         _validate_lag(lag)
     at = to_utc(at)
     scan_start = at - _SCAN
-    durations = [lag.every for lag in lags if isinstance(lag, DurationLag)]
-    # A resolved start is ``every`` (+- a DST shift) before its sample, so this reaches it.
-    reach = max(durations) + DAY if durations else timedelta(0)
-    known = grid.periods(scan_start - reach, at)
-    starts = [p.start for p in known]
-    first = bisect_left(starts, scan_start)
-    samples = range(first, len(starts), max(1, (len(starts) - first) // _MAX_SAMPLES))
+    periods = grid.periods(scan_start, at)
     deepest = 0
-    if samples and any(isinstance(lag, int) for lag in lags):
-        deepest = max(lag for lag in lags if isinstance(lag, int))
-    for every in durations:
-        deepest = max(deepest, _duration_depth(grid, starts, samples, every))
+    for p in periods:
+        for lag in lags:
+            r = resolve_lag(grid, p.start, lag)
+            if r is not None:
+                deepest = max(deepest, len(grid.periods(r, p.start)))
     return deepest + window
-
-
-def _duration_depth(
-    grid: TimeGrid, starts: list[datetime], samples: range, every: timedelta
-) -> int:
-    deepest = 0
-    for i in samples:
-        target = starts[i].astimezone(grid.tz) - every
-        j = bisect_left(starts, target)
-        if j < len(starts) and starts[j] == target:
-            deepest = max(deepest, i - j)
-    return deepest
