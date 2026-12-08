@@ -108,6 +108,37 @@ def test_queue_age_is_per_queue_and_ignores_blocked_jobs(clean: Db, insert_job: 
     assert got["experiment"].value == 0.0
 
 
+def test_queue_age_counts_from_when_the_job_became_runnable(
+    clean: Db, insert_job: InsertJob
+) -> None:
+    sup = clean["super"]
+    upstream = insert_job(
+        sup,
+        queue="experiment",
+        kind="backtest",
+        state="SUCCEEDED",
+        created_at=NOW - timedelta(hours=2),
+        finished_at=NOW - timedelta(seconds=90),
+    )
+    insert_job(  # created hours ago, but only runnable since its upstream finished
+        sup,
+        queue="experiment",
+        kind="train",
+        created_at=NOW - timedelta(hours=3),
+        depends_on=[upstream],
+    )
+    insert_job(  # created hours ago, but deferred until 30 minutes ago
+        sup,
+        queue="monitoring",
+        kind="evaluate",
+        created_at=NOW - timedelta(hours=3),
+        not_before=NOW - timedelta(minutes=30),
+    )
+    got = {o.key: o.value for o in QueueAgeCheck(threshold_s=600).run(clean["monitor"], NOW)}
+    assert got["experiment"] == 90.0
+    assert got["monitoring"] == 1800.0
+
+
 def _spec(name: str) -> ForecastSpec:
     return ForecastSpec.model_validate(
         {

@@ -34,10 +34,12 @@ _HEARTBEAT_SQL = (
     " WHERE state = 'RUNNING'"
 )
 _QUEUE_SQL = (
-    "SELECT queue, min(created_at) FROM core.jobs j"
-    " WHERE state = 'PENDING' AND (not_before IS NULL OR not_before <= %s)"
+    "SELECT queue, min(runnable_at) FROM ("
+    " SELECT j.queue, greatest(j.created_at, j.not_before,"  # greatest() skips NULLs
+    " (SELECT max(d.finished_at) FROM core.jobs d WHERE d.id = ANY (j.depends_on))) AS runnable_at"
+    " FROM core.jobs j WHERE j.state = 'PENDING' AND (j.not_before IS NULL OR j.not_before <= %s)"
     " AND NOT EXISTS (SELECT 1 FROM core.jobs d WHERE d.id = ANY (j.depends_on)"
-    " AND d.state <> 'SUCCEEDED') GROUP BY queue"
+    " AND d.state <> 'SUCCEEDED')) runnable GROUP BY queue"
 )
 
 
@@ -110,7 +112,12 @@ class HeartbeatAgeCheck:
 
 
 class QueueAgeCheck:
-    """``queue_oldest_pending_s``: age of the oldest runnable PENDING job, per queue."""
+    """``queue_oldest_pending_s``: how long the oldest runnable PENDING job has been runnable.
+
+    A job is runnable once it exists, its ``not_before`` has passed and every upstream job
+    succeeded, so the age counts from ``greatest(created_at, not_before, newest upstream
+    finished_at)``: a train that waited hours on its backtest is not a backlog.
+    """
 
     names: tuple[str, ...] = ("queue_oldest_pending_s",)
 
