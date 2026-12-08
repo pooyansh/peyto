@@ -96,11 +96,11 @@ def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datet
         _validate_lag(lag)
     at = to_utc(at)
     scan_start = at - _SCAN
-    
+
     # Integer lags: always k periods deep
     int_lags = [lag for lag in lags if isinstance(lag, int)]
     deepest = max(int_lags) if int_lags else 0
-    
+
     # Duration lags: exact computation over all periods
     duration_lags = [lag.every for lag in lags if isinstance(lag, DurationLag)]
     if duration_lags:
@@ -108,29 +108,29 @@ def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datet
         starts = [p.start for p in periods]
         for every in duration_lags:
             deepest = max(deepest, _duration_depth_exact(starts, every, grid.tz))
-    
+
     return deepest + window
 
 
 def _duration_depth_exact(starts: list[datetime], every: timedelta, tz: Any) -> int:
     """Compute the maximum depth for a duration lag over all periods exactly."""
     from bisect import bisect_left
-    
+
     deepest = 0
     for i, start in enumerate(starts):
         # Resolve the target time (start - every in local time, then back to UTC)
         target_local = start.astimezone(tz) - every
         target = target_local.astimezone(tz).replace(tzinfo=None)
         target_utc = target.replace(tzinfo=tz).astimezone(start.tzinfo)
-        
+
         # Find where target would be in the sorted starts list
         j = bisect_left(starts, target_utc)
-        
+
         # If target exists exactly, depth is i - j
         if j < len(starts) and starts[j] == target_utc:
             deepest = max(deepest, i - j)
         # If target is in a gap, find the nearest period before it
         elif j > 0:
             deepest = max(deepest, i - (j - 1))
-    
+
     return deepest

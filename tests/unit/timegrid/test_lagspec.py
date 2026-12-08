@@ -14,7 +14,6 @@ from peyto.timegrid import (
     format_duration,
     max_resolved_lag,
     parse_duration,
-    resolve_lag,
     validate_tz,
 )
 
@@ -98,41 +97,41 @@ def _reference_max_resolved_lag(
     grid: TimeGrid, lags: list[int | DurationLag], w: int, at: datetime
 ) -> int:
     """Reference implementation matching the corrected behavior.
-    
+
     Integer lags are always k periods deep. Duration lags are computed exactly
     over every period in the 366-day scan window.
     """
     from bisect import bisect_left
-    
+
     at_utc = at.astimezone(UTC)
     scan_start = at_utc - timedelta(days=366)
-    
+
     # Integer lags: always k periods deep
     int_lags = [lag for lag in lags if isinstance(lag, int)]
     deepest = max(int_lags) if int_lags else 0
-    
+
     # Duration lags: exact computation over all periods
     duration_lags = [lag.every for lag in lags if isinstance(lag, DurationLag)]
     if duration_lags:
         periods = grid.periods(scan_start, at_utc)
         starts = [p.start for p in periods]
-        
+
         for every in duration_lags:
             for i, start in enumerate(starts):
                 # Resolve the target time in local timezone
                 target_local = start.astimezone(grid.tz) - every
                 target_utc = target_local.astimezone(UTC)
-                
+
                 # Find where target would be in the sorted starts list
                 j = bisect_left(starts, target_utc)
-                
+
                 # If target exists exactly, depth is i - j
                 if j < len(starts) and starts[j] == target_utc:
                     deepest = max(deepest, i - j)
                 # If target is in a gap, find the nearest period before it
                 elif j > 0:
                     deepest = max(deepest, i - (j - 1))
-    
+
     return deepest + w
 
 

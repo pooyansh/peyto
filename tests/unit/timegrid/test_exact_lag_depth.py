@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-import pytest
-
 from peyto.timegrid import CalendarGrid, DurationLag, build_grid, max_resolved_lag
 from peyto.timegrid.calendar import InMemoryCalendarSource
 
@@ -60,12 +58,7 @@ def test_session_grid_performance() -> None:
     """A 10-minute session grid over 366 days with {every: "1d"} lag finishes in under 2 s."""
     # Use build_grid with a real session grid configuration
     calendar_source = InMemoryCalendarSource(
-        {
-            "x": [
-                datetime(2025, 1, 1, tzinfo=UTC).date() + timedelta(days=i)
-                for i in range(366)
-            ]
-        }
+        {"x": [datetime(2025, 1, 1, tzinfo=UTC).date() + timedelta(days=i) for i in range(366)]}
     )
     grid = build_grid(
         {
