@@ -97,13 +97,28 @@ def test_time_config_uses_validate_tz() -> None:
 def _reference_max_resolved_lag(
     grid: TimeGrid, lags: list[int | DurationLag], w: int, at: datetime
 ) -> int:
-    scan = grid.periods(at - timedelta(days=60), at)
-    deepest = 0
-    for p in scan[:: max(1, len(scan) // 100)]:
-        for lag in lags:
-            r = resolve_lag(grid, p.start, lag)
-            if r is not None:
-                deepest = max(deepest, len(grid.periods(r, p.start)))
+    """Independent reference oracle: per-period resolve_lag, every period, no stride.
+
+    Integer lags use max(int_lags) directly. Duration lags use resolve_lag and only
+    count exact matches (resolves to None if target doesn't exist).
+    """
+    at_utc = at.astimezone(UTC)
+    scan_start = at_utc - timedelta(days=366)
+
+    # Integer lags: always k periods deep
+    int_lags = [lag for lag in lags if isinstance(lag, int)]
+    deepest = max(int_lags) if int_lags else 0
+
+    # Duration lags: per-period resolve_lag, every period
+    duration_lags = [lag for lag in lags if isinstance(lag, DurationLag)]
+    if duration_lags:
+        periods = grid.periods(scan_start, at_utc)
+        for p in periods:
+            for lag in duration_lags:
+                r = resolve_lag(grid, p.start, lag)
+                if r is not None:
+                    deepest = max(deepest, len(grid.periods(r, p.start)))
+
     return deepest + w
 
 
