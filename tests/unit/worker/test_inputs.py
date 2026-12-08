@@ -12,7 +12,13 @@ from peyto.features import InMemoryFeatureSource
 from peyto.specs.model import ForecastSpec
 from peyto.testing.synthetic import default_grid, history_table, make_inputs
 from peyto.timegrid import FixedGrid, TimeGrid, next_periods, previous_periods
-from peyto.worker.inputs import StaleHistory, backtest_origins, build_inputs, history_start
+from peyto.worker.inputs import (
+    StaleHistory,
+    backtest_origins,
+    build_inputs,
+    history_start,
+    training_window,
+)
 
 DATASET = "target_daily"
 LOADED = datetime(2026, 12, 1, tzinfo=UTC)
@@ -180,3 +186,14 @@ def test_backtest_origins_too_little_history_raises() -> None:
     last = make_inputs(grid, n_series=1, n_periods=2).origin
     with pytest.raises(ValueError, match="history"):
         backtest_origins(_spec(n_origins=500, step=50), grid, last)
+
+
+@pytest.mark.parametrize(("strategy", "expected"), [("rolling", 30), ("expanding", None)])
+def test_training_window_is_the_history_window_only_for_rolling(
+    strategy: str, expected: int | None
+) -> None:
+    base = _spec()
+    spec = base.model_copy(
+        update={"backtest": base.backtest.model_copy(update={"strategy": strategy})}
+    )
+    assert training_window(spec) == expected

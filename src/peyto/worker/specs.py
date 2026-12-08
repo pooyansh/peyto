@@ -6,14 +6,14 @@ from typing import Any
 
 import psycopg
 
-from peyto.contracts import Forecaster
+from peyto.contracts import Forecaster, ForecastInputs
 from peyto.jobqueue.client import Job
 from peyto.plugins.discovery import discover_plugins
 from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid
 
-__all__ = ["build_plugin", "load_job_spec", "plugin_class"]
+__all__ = ["build_plugin", "fit_model", "load_job_spec", "plugin_class"]
 
 
 def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec, TimeGrid, int]:
@@ -40,6 +40,12 @@ def plugin_class(spec: ForecastSpec) -> type[Forecaster]:
     if cls is None:
         raise LookupError(f"plugin {spec.model.plugin!r} is not installed in this image")
     return cls
+
+
+def fit_model(cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs) -> Forecaster:
+    """Build the spec's plugin and fit it on ``inputs`` (unfitted when it needs no fit)."""
+    model = build_plugin(cls, spec.model.params)
+    return model.fit(inputs, seed=spec.model.seed) if cls.capabilities.requires_fit else model
 
 
 def build_plugin(cls: type[Forecaster], params: dict[str, Any]) -> Forecaster:

@@ -13,7 +13,7 @@ from peyto.features import FeatureSource
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods, target_periods, to_utc
 
-__all__ = ["StaleHistory", "backtest_origins", "build_inputs", "history_start"]
+__all__ = ["StaleHistory", "backtest_origins", "build_inputs", "history_start", "training_window"]
 
 
 class StaleHistory(Exception):
@@ -40,6 +40,11 @@ def history_start(grid: TimeGrid, origin: datetime, window: int) -> datetime:
     if earlier is None:
         raise ValueError(f"grid has fewer than {window} periods up to {origin.isoformat()}")
     return earlier[0].start
+
+
+def training_window(spec: ForecastSpec) -> int | None:
+    """Periods of history a fit sees: the spec's ``history_window`` when rolling, else all."""
+    return spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
 
 
 def _stale_series(history: pa.Table, expected: Sequence[str] | None, origin: datetime) -> list[str]:

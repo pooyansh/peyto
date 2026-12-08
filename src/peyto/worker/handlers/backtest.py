@@ -22,8 +22,8 @@ from peyto.specs.store import config_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext
 from peyto.worker.handlers._util import finite_metrics
-from peyto.worker.inputs import backtest_origins, build_inputs
-from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
+from peyto.worker.inputs import backtest_origins, build_inputs, training_window
+from peyto.worker.specs import build_plugin, fit_model, load_job_spec, plugin_class
 
 __all__ = ["handle_backtest"]
 
@@ -46,10 +46,7 @@ _BACKTEST_SQL = (
 
 
 def _predict_candidate(cls: type[Forecaster], spec: ForecastSpec, inputs: Any) -> pa.Table:
-    model = build_plugin(cls, spec.model.params)
-    if cls.capabilities.requires_fit:
-        model = model.fit(inputs, seed=spec.model.seed)
-    return model.predict(inputs, quantiles=spec.model.quantiles).table
+    return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
 
 
 def _predict_benchmark(spec: ForecastSpec, inputs: Any) -> pa.Table:
@@ -135,7 +132,6 @@ def _run_origins(
     origins: tuple[datetime, ...],
     champion: Forecaster | None,
 ) -> tuple[dict[str, list[pa.Table]], datetime, datetime]:
-    window = spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
     first = last = None
     for origin in origins:
@@ -146,7 +142,7 @@ def _run_origins(
             ctx.features,
             origin=origin,
             as_of=lease.as_of,
-            window=window,
+            window=training_window(spec),
             require_fresh=False,
         )
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))

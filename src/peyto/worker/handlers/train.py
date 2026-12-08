@@ -23,8 +23,8 @@ from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext
-from peyto.worker.inputs import build_inputs
-from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
+from peyto.worker.inputs import build_inputs, training_window
+from peyto.worker.specs import fit_model, load_job_spec, plugin_class
 
 __all__ = ["handle_train"]
 
@@ -87,7 +87,6 @@ def _find_evidence(
 def _training_inputs(
     ctx: WorkerContext, spec: ForecastSpec, grid: TimeGrid, lease: Lease
 ) -> ForecastInputs:
-    window = spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
     assert lease.job.origin is not None
     return build_inputs(
         spec,
@@ -95,14 +94,9 @@ def _training_inputs(
         ctx.features,
         origin=lease.job.origin,
         as_of=lease.as_of,
-        window=window,
+        window=training_window(spec),
         require_fresh=False,
     )
-
-
-def _fit_full(cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs) -> Forecaster:
-    model = build_plugin(cls, spec.model.params)
-    return model.fit(inputs, seed=spec.model.seed) if cls.capabilities.requires_fit else model
 
 
 def _fit_incremental(
@@ -140,7 +134,7 @@ def _fit(
             # Never silent: the reason is tagged on the version (RET-3).
             log.exception("incremental fit failed, retrying as full")
             choice = StrategyChoice("full", None, f"incremental_failed: {type(exc).__name__}")
-    return _fit_full(cls, spec, inputs), choice
+    return fit_model(cls, spec, inputs), choice
 
 
 def _run_id(conn: psycopg.Connection[Any], lease: Lease) -> str:
