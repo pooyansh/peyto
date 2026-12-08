@@ -5,9 +5,9 @@ The online store holds, per series, the last ``L`` target values as one array
 period in it (``window_end``). :class:`FeastOnlineSource` turns that back into the observation
 table the batch path reads, so a model sees the same history online and offline.
 
-The array has no timestamps: its values are taken to be consecutive grid periods ending at
-``window_end``. That holds when the offline table has every period of the window; a missing
-period would shift the older values by one.
+Every value comes with its own period key (``ds_window``), so a period missing offline leaves
+a gap online too instead of shifting the older values. Only the grid periods of the requested
+window are kept, which is what the offline read returns.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ __all__ = ["FeastOnlineSource", "OnlineFeatureSource", "StaleHistory"]
 
 _ENTITY = "entity_id"
 _WINDOW = "y_window"
+_DS = "ds_window"
 _END = "window_end"
 
 
@@ -61,7 +62,7 @@ class FeastOnlineSource:
 
     def __init__(self, store: Any, *, view: str = RECENT_VIEW) -> None:
         self._store = store
-        self._features = [f"{view}:{_WINDOW}", f"{view}:{_END}"]
+        self._features = [f"{view}:{_WINDOW}", f"{view}:{_DS}", f"{view}:{_END}"]
 
     def latest_history(
         self, spec: ForecastSpec, grid: TimeGrid, series: Sequence[str], origin: datetime
@@ -75,19 +76,25 @@ class FeastOnlineSource:
             features=self._features, entity_rows=[{_ENTITY: s} for s in ids]
         ).to_dict()
         window = spec.data.features.history_window
+        wanted = set(_window_periods(grid, origin, window))
         stale: list[str] = []
         sids: list[str] = []
         stamps: list[datetime] = []
         values: list[float] = []
-        for sid, raw, end in zip(got[_ENTITY], got[_WINDOW], got[_END], strict=True):
-            if raw is None or end is None or parse_target_key(end) != origin:
-                stale.append(sid)
+        columns = zip(got[_ENTITY], got[_WINDOW], got[_DS], got[_END], strict=True)
+        for sid, raw, keys, end in columns:
+            if raw is None or keys is None or end is None or parse_target_key(end) != origin:
+                stale.append(sid)  # unknown series, or a row from before ds_window existed
                 continue
-            ys = np.asarray(raw, dtype=float)[-window:]
-            periods = _window_periods(grid, origin, len(ys))
-            sids += [sid] * len(ys)
-            stamps += periods
-            values += ys.tolist()
+            ys = np.asarray(raw, dtype=float)
+            if len(ys) != len(keys):
+                raise ValueError(f"series {sid!r}: {len(ys)} values but {len(keys)} timestamps")
+            for key, y in zip(keys, ys.tolist(), strict=True):
+                ds = parse_target_key(key)
+                if ds in wanted:
+                    sids.append(sid)
+                    stamps.append(ds)
+                    values.append(y)
         if stale:
             raise StaleHistory(origin, stale)
         return observation_table(sids, stamps, values)

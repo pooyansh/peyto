@@ -59,6 +59,12 @@ def test_rebuild_keeps_the_last_values_in_order_and_the_newest_period_key(
     assert counts == {DATASET: 2}
     rows = _rows(features_conns["super"])
     assert rows[("a", AS_OF)] == ([3.0, 4.0, 5.0], target_key(T0 + 4 * DAY))
+    ds_window = (
+        features_conns["super"]
+        .execute("SELECT ds_window FROM features.target_recent WHERE entity_id = 'a'")
+        .fetchone()
+    )
+    assert ds_window == ([target_key(T0 + i * DAY) for i in (2, 3, 4)],)
     assert rows[("b", AS_OF)] == ([10.0, 20.0], target_key(T0 + DAY))
 
 

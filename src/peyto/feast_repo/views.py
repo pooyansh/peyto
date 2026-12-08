@@ -31,6 +31,7 @@ target_recent = FeatureView(
     entities=[entity_id],
     schema=[
         Field(name="y_window", dtype=Array(Float64)),
+        Field(name="ds_window", dtype=Array(String)),
         Field(name="window_end", dtype=String),
     ],
     ttl=RECENT_TTL,

@@ -107,6 +107,45 @@ def test_exploded_window_equals_the_offline_history(
     assert sum(math.isnan(y) for y in online["y"].to_pylist()) == 1
 
 
+@pytest.mark.parametrize(
+    ("make_grid", "first"),
+    [
+        pytest.param(_daily, datetime(2026, 3, 2, tzinfo=UTC), id="daily-calendar"),
+        pytest.param(_ten_minutes, datetime(2026, 3, 2, tzinfo=UTC), id="ten-minute"),
+    ],
+)
+def test_a_missing_middle_period_leaves_a_gap_and_does_not_shift_older_values(
+    make_grid: Callable[[], TimeGrid],
+    first: datetime,
+    features_conns: Db,
+    feast_source_for: Callable[..., FeastFeatureSource],
+    feast_store: FeatureStore,
+) -> None:
+    grid = make_grid()
+    count, missing = 12, 8  # window 6 covers positions 6..11; position 8 was never loaded
+    starts = [p.start for p in grid.periods(first, first + timedelta(days=60))][:count]
+    keep = [i for i in range(count) if i != missing]
+    load_feast_observations(
+        features_conns["loader"],
+        observation_table(["a"] * len(keep), [starts[i] for i in keep], [float(i) for i in keep]),
+        datetime.now(UTC) - timedelta(minutes=30),
+    )
+    source = feast_source_for("feast_worker")
+    as_of = datetime.now(UTC)
+    source.materialize(as_of, windows={DATASET: WINDOW})
+    origin = starts[-1]
+
+    online = FeastOnlineSource(feast_store).latest_history(_spec(), grid, ("a",), origin)
+
+    start = history_start(grid, origin, WINDOW)
+    periods = [*(p.start for p in grid.periods(start, origin)), origin]
+    offline = source.history(
+        DATASET, start=start, end=origin, as_of=as_of, series=("a",), periods=periods
+    )
+    assert online.to_pydict()["y"] == [6.0, 7.0, 9.0, 10.0, 11.0]
+    assert online.equals(offline)
+
+
 def test_a_series_not_at_the_origin_or_missing_is_reported(
     features_conns: Db,
     feast_source_for: Callable[..., FeastFeatureSource],
