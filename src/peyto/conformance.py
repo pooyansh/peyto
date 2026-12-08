@@ -186,7 +186,7 @@ class _Fixture:
         return self._baselines[index]
 
 
-def _tables_close(a: pa.Table, b: pa.Table, *, tight: bool = True) -> bool:
+def _tables_close(a: pa.Table, b: pa.Table, *, tight: bool) -> bool:
     """Compare two forecast tables with appropriate tolerance.
 
     Uses ``tight=True`` for deterministic plugins (rtol=1e-9, atol=1e-12) to tolerate
