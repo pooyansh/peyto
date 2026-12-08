@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 peyto-console = "peyto.console.app:main"
 peyto-api = "peyto.api.app:main"
+peyto-serve = "peyto.serve.app:main"
 peyto-worker = "peyto.worker.cli:main"
 peyto-migrate = "peyto.migrate:main"
 peyto-feast-apply = "peyto.feast_repo.cli:main"

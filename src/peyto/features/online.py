@@ -13,6 +13,7 @@ window are kept, which is what the offline read returns.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -25,12 +26,29 @@ from peyto.features.port import OBSERVATION_SCHEMA, observation_table
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods, to_utc
 
-__all__ = ["FeastOnlineSource", "OnlineFeatureSource", "StaleHistory"]
+__all__ = ["FeastOnlineSource", "OnlineFeatureSource", "OnlineWindow", "StaleHistory"]
 
 _ENTITY = "entity_id"
 _WINDOW = "y_window"
 _DS = "ds_window"
 _END = "window_end"
+
+
+@dataclass(frozen=True)
+class OnlineWindow:
+    """The raw ``target_recent`` row of one series.
+
+    Attributes:
+        series_id: Entity id.
+        ds: Period starts (UTC), oldest first.
+        y: Values aligned with ``ds`` (NaN kept).
+        window_end: Start of the newest period in the window.
+    """
+
+    series_id: str
+    ds: tuple[datetime, ...]
+    y: tuple[float, ...]
+    window_end: datetime
 
 
 class OnlineFeatureSource(Protocol):
@@ -64,6 +82,37 @@ class FeastOnlineSource:
         self._store = store
         self._features = [f"{view}:{_WINDOW}", f"{view}:{_DS}", f"{view}:{_END}"]
 
+    def _fetch(self, ids: Sequence[str]) -> list[tuple[str, Any, Any, Any]]:
+        got = self._store.get_online_features(
+            features=self._features, entity_rows=[{_ENTITY: s} for s in ids]
+        ).to_dict()
+        return list(zip(got[_ENTITY], got[_WINDOW], got[_DS], got[_END], strict=True))
+
+    def ping(self) -> None:
+        """One keyed lookup for an id that does not exist; raises if the store is unreachable."""
+        self._fetch(["__peyto_ping__"])
+
+    def raw_windows(self, series: Sequence[str]) -> dict[str, OnlineWindow | None]:
+        """The stored window of each series (None: unknown, or a row without ``ds_window``)."""
+        ids = sorted(set(series))
+        if not ids:
+            return {}
+        out: dict[str, OnlineWindow | None] = {}
+        for sid, raw, keys, end in self._fetch(ids):
+            if raw is None or keys is None or end is None:
+                out[sid] = None
+                continue
+            ys = np.asarray(raw, dtype=float)
+            if len(ys) != len(keys):
+                raise ValueError(f"series {sid!r}: {len(ys)} values but {len(keys)} timestamps")
+            out[sid] = OnlineWindow(
+                sid,
+                tuple(parse_target_key(k) for k in keys),
+                tuple(ys.tolist()),
+                parse_target_key(end),
+            )
+        return out
+
     def latest_history(
         self, spec: ForecastSpec, grid: TimeGrid, series: Sequence[str], origin: datetime
     ) -> pa.Table:
@@ -72,31 +121,22 @@ class FeastOnlineSource:
         ids = sorted(set(series))
         if not ids:
             return OBSERVATION_SCHEMA.empty_table()
-        got = self._store.get_online_features(
-            features=self._features, entity_rows=[{_ENTITY: s} for s in ids]
-        ).to_dict()
-        window = spec.data.features.history_window
-        wanted = set(_window_periods(grid, origin, window))
-        stale: list[str] = []
+        wanted = set(_window_periods(grid, origin, spec.data.features.history_window))
+        windows = self.raw_windows(ids)
+        stale = [sid for sid in ids if (w := windows.get(sid)) is None or w.window_end != origin]
+        if stale:
+            raise StaleHistory(origin, stale)
         sids: list[str] = []
         stamps: list[datetime] = []
         values: list[float] = []
-        columns = zip(got[_ENTITY], got[_WINDOW], got[_DS], got[_END], strict=True)
-        for sid, raw, keys, end in columns:
-            if raw is None or keys is None or end is None or parse_target_key(end) != origin:
-                stale.append(sid)  # unknown series, or a row from before ds_window existed
-                continue
-            ys = np.asarray(raw, dtype=float)
-            if len(ys) != len(keys):
-                raise ValueError(f"series {sid!r}: {len(ys)} values but {len(keys)} timestamps")
-            for key, y in zip(keys, ys.tolist(), strict=True):
-                ds = parse_target_key(key)
+        for sid in ids:
+            window = windows[sid]
+            assert window is not None  # stale was empty
+            for ds, y in zip(window.ds, window.y, strict=True):
                 if ds in wanted:
                     sids.append(sid)
                     stamps.append(ds)
                     values.append(y)
-        if stale:
-            raise StaleHistory(origin, stale)
         return observation_table(sids, stamps, values)
 
 

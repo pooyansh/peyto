@@ -1,0 +1,145 @@
+"""The serve HTTP contract against fakes (no database, no Feast)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from serve_fakes import NAME, ORIGIN, STEP, Env
+
+from peyto.api.deps import Principal
+
+URL = "/v1/online/forecast"
+
+
+@pytest.fixture
+def env() -> Env:
+    e = Env()
+    for sid in ("a", "b", "c", "d"):
+        e.store.put(sid, ORIGIN)
+    return e
+
+
+def _post(env: Env, **body: Any) -> Any:
+    payload = {"spec": NAME, "series": ["a", "b"], **body}
+    return TestClient(env.app).post(URL, json=payload)
+
+
+def test_forecast_answers_at_the_last_complete_origin_with_the_champion(env: Env) -> None:
+    got = _post(env)
+
+    assert got.status_code == 200, got.text
+    data = got.json()
+    assert data["model_version"] == 1 and data["spec_version"] == 3 and data["stale"] is False
+    assert data["origin"] == "2026-12-08T11:50:00Z" and data["window_end"] == data["origin"]
+    assert data["as_of"] == "2026-12-08T12:05:00Z"
+    rows = data["rows"]
+    assert len(rows) == 2 * 4
+    assert {r["series_id"] for r in rows} == {"a", "b"}
+    assert sorted({r["h"] for r in rows}) == [1, 2, 3, 4]
+    assert set(rows[0]["quantiles"]) == {"q10", "q50", "q90"}
+    assert rows[0]["ds"] == "2026-12-08T12:00:00Z"
+    assert len(env.logged) == 1 and env.logged[0][0].model_version == 1
+    assert env.logged[0][1] == ("a", "b")
+
+
+def test_duplicate_series_ids_are_forecast_once(env: Env) -> None:
+    assert len(_post(env, series=["a", "a", "b"]).json()["rows"]) == 8
+
+
+def test_stale_history_is_409_unless_allowed(env: Env) -> None:
+    env.now = env.now + 2 * STEP  # the clock moved on, the store did not
+
+    refused = _post(env)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["stale"] == ["a", "b"]
+
+    allowed = _post(env, allow_stale=True)
+    assert allowed.status_code == 200
+    data = allowed.json()
+    assert data["stale"] is True and data["origin"] == "2026-12-08T11:50:00Z"
+    assert data["rows"][0]["ds"] == "2026-12-08T12:00:00Z"
+
+
+def test_stale_with_series_at_different_windows_cannot_be_answered(env: Env) -> None:
+    env.store.put("b", ORIGIN - STEP)
+    env.now = env.now + STEP
+    assert _post(env, allow_stale=True).status_code == 409
+
+
+def test_unknown_series_is_409_even_when_stale_is_allowed(env: Env) -> None:
+    got = _post(env, series=["a", "ghost"], allow_stale=True)
+    assert got.status_code == 409
+    assert "ghost" in got.json()["detail"]["stale"]
+
+
+def test_too_many_series_is_413(env: Env) -> None:
+    got = _post(env, series=["a", "b", "c", "d"])
+    assert got.status_code == 413
+
+
+def test_empty_series_is_422(env: Env) -> None:
+    assert _post(env, series=[]).status_code == 422
+
+
+def test_unknown_spec_is_404(env: Env) -> None:
+    assert _post(env, spec="nope").status_code == 404
+
+
+def test_model_version_needs_the_modeler_role(env: Env) -> None:
+    assert _post(env, model_version=1).status_code == 403
+    env.principal = Principal("m", frozenset({"modeler"}))
+    assert _post(env, model_version=1).status_code == 200
+
+
+def test_a_version_that_is_not_loaded_is_409_with_the_allowed_list(env: Env) -> None:
+    env.principal = Principal("m", frozenset({"modeler"}))
+    got = _post(env, model_version=9)
+    assert got.status_code == 409
+    assert got.json()["detail"]["allowed"] == [1]
+
+
+def test_overrides_are_422_when_the_spec_has_no_future_covariates(env: Env) -> None:
+    assert _post(env, overrides={"promo": {"2026-12-08T12:00:00Z": 1.0}}).status_code == 422
+    assert _post(env, overrides={}).status_code == 200
+    assert _post(env, overrides={"promo": {}}).status_code == 200
+
+
+def test_overrides_are_checked_against_the_targets_when_the_spec_declares_covariates() -> None:
+    env = Env(events=True)
+    env.store.put("a", ORIGIN)
+    ok = _post(env, series=["a"], overrides={"promo": {"2026-12-08T12:10:00Z": 1.0}})
+    assert ok.status_code == 200
+    assert ok.json()["overrides"] == {"promo": {"2026-12-08T12:10:00Z": 1.0}}
+    off_target = _post(env, series=["a"], overrides={"promo": {"2026-12-09T12:10:00Z": 1.0}})
+    assert off_target.status_code == 422
+    bad_key = _post(env, series=["a"], overrides={"promo": {"tomorrow": 1.0}})
+    assert bad_key.status_code == 422
+
+
+def test_readyz_needs_a_champion_and_an_answering_store(env: Env) -> None:
+    client = TestClient(env.app)
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/readyz").status_code == 200
+
+    env.store.down = True
+    down = client.get("/readyz")
+    assert down.status_code == 503 and down.json()["online_store"] is False
+    env.store.down = False
+
+
+def test_readyz_is_503_before_any_model_is_loaded() -> None:
+    env = Env()
+    env.cache._snapshot = type(env.cache._snapshot)({})
+    assert TestClient(env.app).get("/readyz").status_code == 503
+
+
+def test_features_returns_the_raw_window(env: Env) -> None:
+    client = TestClient(env.app)
+    got = client.get("/v1/online/features", params={"spec": NAME, "series_id": "a"})
+    assert got.status_code == 200
+    data = got.json()
+    assert data["window_end"] == "2026-12-08T11:50:00Z" and len(data["y"]) == len(data["ds"]) == 20
+    missing = client.get("/v1/online/features", params={"spec": NAME, "series_id": "zz"})
+    assert missing.status_code == 404
