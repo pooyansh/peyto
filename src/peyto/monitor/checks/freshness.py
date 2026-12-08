@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
 
+from peyto.monitor.checks.base import Observation
 from peyto.monitor.sink import MetricsSink
 from peyto.specs import loading
 from peyto.specs.model import ForecastSpec
@@ -16,7 +16,6 @@ from peyto.timegrid import TimeGrid, last_complete, to_utc
 
 __all__ = [
     "STALENESS_PERIODS",
-    "Observation",
     "online_freshness",
     "record_observation",
     "staleness_limit",
@@ -32,25 +31,6 @@ _LAST_MATERIALIZED = (
     " WHERE j.kind = 'materialize' AND j.state = 'SUCCEEDED' AND r.outcome = 'SUCCEEDED'"
     "   AND r.manifest ? 'materialized_to'"
 )
-
-
-@dataclass(frozen=True)
-class Observation:
-    """One check result (unified with the shared check interface at merge).
-
-    Attributes:
-        check: Check name, e.g. ``online_freshness``.
-        key: What was checked (the spec name for these checks).
-        value: The measurement (None when there is none, e.g. never materialized).
-        breached: Whether the value is past its limit.
-        details: JSON-able context.
-    """
-
-    check: str
-    key: str
-    value: float | None
-    breached: bool
-    details: Mapping[str, Any] = field(default_factory=dict)
 
 
 def staleness_limit(spec: ForecastSpec, grid: TimeGrid, now: datetime) -> timedelta:
@@ -93,18 +73,22 @@ def online_freshness(
         limit = staleness_limit(spec, loading.spec_grid(conn, spec), now)
         details: dict[str, Any] = {"limit_s": limit.total_seconds()}
         if last is None:
-            out.append(Observation(CHECK_NAME, name, None, True, {**details, "never": True}))
+            out.append(
+                Observation(CHECK_NAME, name, None, True, {**details, "never": True}, spec=name)
+            )
             continue
         age = now - last
         details["materialized_to"] = last.isoformat()
-        out.append(Observation(CHECK_NAME, name, age.total_seconds(), age > limit, details))
+        out.append(
+            Observation(CHECK_NAME, name, age.total_seconds(), age > limit, details, spec=name)
+        )
     return out
 
 
 def record_observation(sink: MetricsSink, obs: Observation, as_of: datetime) -> None:
-    """Write ``obs`` to ``monitoring.data_checks`` (spec = key) with its breach flag."""
+    """Write ``obs`` to ``monitoring.data_checks`` with its breach flag."""
     sink.write_data_check(
-        obs.key,
+        obs.spec or obs.key,
         obs.check,
         as_of,
         key=obs.key,

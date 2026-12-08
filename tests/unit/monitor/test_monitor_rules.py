@@ -11,6 +11,7 @@ from peyto.monitor import InMemorySink
 from peyto.monitor.alerts import AlertPayload, InMemoryAlertStore, NotifyError
 from peyto.monitor.checks.base import Observation
 from peyto.monitor.rules import (
+    AlertRule,
     ConfigError,
     MonitoringConfig,
     RuleEngine,
@@ -223,3 +224,11 @@ def test_no_webhook_configured_still_tracks_state() -> None:
     engine.evaluate([_obs("c", "k", 1)])
     assert notifier.sent == []
     assert store.rows[0].state == "open"
+
+
+def test_threshold_rule_falls_back_to_check_flag_when_value_is_missing() -> None:
+    rule = AlertRule(name="fresh", check="online_freshness", threshold=60)
+    never = Observation("online_freshness", "s", None, True, {"never": True}, spec="s")
+    fresh = Observation("online_freshness", "s", None, False, {}, spec="s")
+    assert rule.breached(never)
+    assert not rule.breached(fresh)

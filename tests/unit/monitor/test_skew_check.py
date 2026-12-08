@@ -15,7 +15,8 @@ import pytest
 from peyto.features import InMemoryFeatureSource
 from peyto.features.online import OnlineWindow
 from peyto.features.port import observation_table
-from peyto.monitor.checks.freshness import Observation, staleness_limit
+from peyto.monitor.checks.base import Observation
+from peyto.monitor.checks.freshness import staleness_limit
 from peyto.monitor.checks.skew import MAX_DETAIL_CELLS, online_skew
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, build_grid

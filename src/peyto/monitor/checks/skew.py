@@ -9,7 +9,7 @@ from typing import Any
 
 from peyto.features.online import OnlineFeatureSource, OnlineWindow, history_from_windows
 from peyto.features.port import FeatureSource
-from peyto.monitor.checks.freshness import Observation
+from peyto.monitor.checks.base import Observation
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods
 
@@ -106,4 +106,6 @@ def online_skew(
         bad += _mismatches(offline, spec, grid, as_of, sid, window)
     shown = [{"series": s, "ds": d.isoformat()} for s, d in bad[:MAX_DETAIL_CELLS]]
     details = {"sampled": len(sampled), "mismatches": shown, "truncated": len(bad) > len(shown)}
-    return Observation(CHECK_NAME, spec.metadata.name, float(len(bad)), bool(bad), details)
+    return Observation(
+        CHECK_NAME, spec.metadata.name, float(len(bad)), bool(bad), details, spec=spec.metadata.name
+    )

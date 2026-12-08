@@ -76,7 +76,7 @@ class AlertRule(BaseModel):
 
     def breached(self, obs: Observation) -> bool:
         """Whether ``obs`` breaches this rule."""
-        if self.threshold is None:
+        if self.threshold is None or obs.value is None:
             return obs.breached
         return _OPS[self.op or ">"](obs.value, self.threshold)
 
