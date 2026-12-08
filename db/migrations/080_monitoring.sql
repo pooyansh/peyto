@@ -1,0 +1,88 @@
+-- Monitoring: scored accuracy, data checks, alerts and component heartbeats.
+-- monitor_role appends accuracy and data checks (INSERT/SELECT only: no UPDATE/DELETE, so a
+-- re-score at a later as_of is a new row, never an update), opens/resolves alerts and upserts
+-- heartbeats (UPDATE on those two tables only). api_role and console_role read.
+CREATE SCHEMA IF NOT EXISTS monitoring;
+
+CREATE TABLE monitoring.accuracy (
+  spec          text        NOT NULL,
+  origin        timestamptz NOT NULL,
+  model_version int         NOT NULL,
+  series_id     text        NOT NULL,
+  ds            timestamptz NOT NULL,
+  h             int         NOT NULL,
+  y             float8      NOT NULL,
+  yhat          float8      NOT NULL,
+  abs_err       float8      NOT NULL,
+  as_of         timestamptz NOT NULL,
+  job_id        uuid        NOT NULL,
+  PRIMARY KEY (spec, origin, model_version, series_id, ds, as_of)
+);
+
+CREATE TABLE monitoring.data_checks (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  spec       text        NOT NULL,
+  check_name text        NOT NULL,
+  key        text        NOT NULL DEFAULT '',
+  value      float8,
+  as_of      timestamptz NOT NULL,
+  details    jsonb       NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX data_checks_lookup ON monitoring.data_checks (spec, check_name, as_of DESC);
+
+CREATE TABLE monitoring.alerts (
+  rule        text        NOT NULL,
+  key         text        NOT NULL,
+  state       text        NOT NULL CHECK (state IN ('open', 'resolved')),
+  first_seen  timestamptz NOT NULL,
+  last_seen   timestamptz NOT NULL,
+  resolved_at timestamptz,
+  details     jsonb       NOT NULL DEFAULT '{}'::jsonb,
+  CHECK ((state = 'resolved') = (resolved_at IS NOT NULL))
+);
+-- One open alert per (rule, key); resolved alerts are history and may repeat.
+CREATE UNIQUE INDEX alerts_one_open ON monitoring.alerts (rule, key) WHERE state = 'open';
+
+CREATE TABLE monitoring.heartbeats (
+  component text PRIMARY KEY,
+  at        timestamptz NOT NULL,
+  details   jsonb       NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- Accuracy by (spec, model_version, h) and by (spec, model_version, origin). Where a cell was
+-- scored more than once, only its latest as_of counts. bias = mean(yhat - y) (positive means
+-- over-forecast); wape = sum(abs_err) / sum(|y|) (NULL when sum|y| = 0); mae = mean(abs_err).
+CREATE VIEW monitoring.accuracy_summary AS
+WITH latest AS (
+  SELECT DISTINCT ON (spec, origin, model_version, series_id, ds)
+         spec, origin, model_version, h, y, yhat, abs_err
+    FROM monitoring.accuracy
+   ORDER BY spec, origin, model_version, series_id, ds, as_of DESC
+), agg AS (
+  SELECT spec, model_version, h, origin,
+         count(*)                           AS n,
+         sum(abs_err)                       AS sum_abs_err,
+         sum(abs(y))                        AS sum_abs_y,
+         sum(yhat - y)                      AS sum_err
+    FROM latest
+   GROUP BY GROUPING SETS ((spec, model_version, h), (spec, model_version, origin))
+)
+SELECT spec, model_version,
+       CASE WHEN h IS NOT NULL THEN 'h' ELSE 'origin' END AS grain,
+       h, origin, n,
+       sum_abs_err / NULLIF(sum_abs_y, 0) AS wape,
+       sum_abs_err / n                    AS mae,
+       sum_err / n                        AS bias
+  FROM agg;
+
+GRANT USAGE ON SCHEMA monitoring TO monitor_role, api_role, console_role;
+GRANT SELECT, INSERT ON monitoring.accuracy, monitoring.data_checks TO monitor_role;
+GRANT SELECT, INSERT, UPDATE ON monitoring.alerts, monitoring.heartbeats TO monitor_role;
+GRANT USAGE ON SEQUENCE monitoring.data_checks_id_seq TO monitor_role;
+GRANT SELECT ON monitoring.accuracy_summary TO monitor_role;
+GRANT SELECT ON ALL TABLES IN SCHEMA monitoring TO api_role, console_role;
+
+GRANT USAGE ON SCHEMA core, forecast TO monitor_role;
+GRANT SELECT ON forecast.forecasts, forecast.published TO monitor_role;
+GRANT SELECT ON core.jobs, core.runs, core.chains, core.spec_versions, core.specs,
+  core.calendars TO monitor_role;
