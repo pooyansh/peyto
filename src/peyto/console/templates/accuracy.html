@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% from "_macros.html" import when %}
+{% macro metrics(r) %}
+<td class="num">{{ r.n }}</td>
+<td class="num">{% if r.wape is not none %}{{ "%.3f"|format(r.wape) }}{% else %}-{% endif %}</td>
+<td class="num">{{ "%.3f"|format(r.mae) }}</td>
+<td class="num">{{ "%+.3f"|format(r.bias) }}</td>
+{% endmacro %}
+{% block content %}
+<h1>Accuracy{% if spec %} <span class="muted">/ {{ spec }}</span>{% endif %}</h1>
+{% if specs %}
+<p>Specs with scored forecasts:
+  {% for s in specs %}<a href="/accuracy?spec={{ s|urlencode }}">{{ s }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{% else %}<div class="empty">No scored forecasts yet.</div>{% endif %}
+{% if spec %}
+<h2>By horizon</h2>
+{% if by_h %}
+<table>
+  <tr><th class="num">Model</th><th class="num">h</th><th class="num">Cells</th><th class="num">WAPE</th><th class="num">MAE</th><th class="num">Bias</th></tr>
+  {% for r in by_h %}
+  <tr><td class="num">v{{ r.model_version }}</td><td class="num">{{ r.h }}</td>{{ metrics(r) }}</tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">Nothing scored for this spec.</div>{% endif %}
+<h2>By origin</h2>
+{% if by_origin %}
+<table>
+  <tr><th>Origin</th><th class="num">Model</th><th class="num">Cells</th><th class="num">WAPE</th><th class="num">MAE</th><th class="num">Bias</th></tr>
+  {% for r in by_origin %}
+  <tr><td class="mono">{{ r.origin|ts }}</td><td class="num">v{{ r.model_version }}</td>{{ metrics(r) }}</tr>
+  {% endfor %}
+</table>
+{% else %}<div class="empty">Nothing scored for this spec.</div>{% endif %}
+<p class="note">Where a cell was scored more than once, its latest score counts. Bias is mean(forecast - actual): positive means over-forecast.</p>
+{% endif %}
+{% endblock %}

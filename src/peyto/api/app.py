@@ -14,7 +14,17 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
-from peyto.api.routes import chains, forecasts, jobs, keys, meta, models, runs, specs
+from peyto.api.routes import (
+    chains,
+    forecasts,
+    jobs,
+    keys,
+    meta,
+    models,
+    monitoring,
+    runs,
+    specs,
+)
 from peyto.api.settings import ApiSettings
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
@@ -73,7 +83,7 @@ def create_app(
 
     app.include_router(meta.public_router)
     app.include_router(meta.public_router, prefix=API_PREFIX)
-    for module in (meta, keys, specs, chains, runs, jobs, forecasts, models):
+    for module in (meta, keys, specs, chains, runs, jobs, forecasts, models, monitoring):
         app.include_router(module.router, prefix=API_PREFIX)
     return app
 

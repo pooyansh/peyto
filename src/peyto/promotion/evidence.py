@@ -1,4 +1,4 @@
-"""Assemble promotion-gate evidence for a registered model version (private to the API).
+"""Assemble promotion-gate evidence for a registered model version.
 
 This module is the single seam between the gate and the evidence a version carries.
 
@@ -7,7 +7,9 @@ Sources
       the version with ``backtest_run_id`` (the backtest job id) and ``config_hash`` (its
       backtest + model config), and this module loads that job's ``forecast.backtests`` row.
       The state is the backtest *job's* state (``SUCCEEDED`` means the job succeeded), the spec
-      version and config hash come from the row, and the scores (``skill_vs_snaive``, ``wape``
+      version and config hash come from the row (and the backtest must have run on the
+      training window the version was fitted on: ``train_window`` tag vs the backtest run's
+      ``window``, else it is no evidence), and the scores (``skill_vs_snaive``, ``wape``
       and optionally ``event_window_error``, ``coverage80``) from the row's metrics. A version
       without ``backtest_run_id`` (or whose row is missing) has no backtest evidence.
     * The champion is scored on the same origins as the candidate when the backtest row
@@ -51,6 +53,7 @@ from peyto.specs.store import SpecNotFound
 __all__ = ["GateSetupError", "assemble_evidence", "version_problems"]
 
 BACKTEST_RUN_TAG = "backtest_run_id"
+TRAIN_WINDOW_TAG = "train_window"
 CONFORMANCE_TAG = "conformance"
 CONFORMANCE_PASSED = "passed"
 REQUIRED_TAGS = (
@@ -83,7 +86,9 @@ def version_problems(version: ModelVersion, horizon: int) -> list[str]:
 
 _BACKTEST_SQL = (
     "SELECT j.state, b.spec_version, b.config_hash, b.metrics, b.champion_version,"
-    " b.champion_metrics FROM forecast.backtests b JOIN core.jobs j ON j.id = b.job_id"
+    " b.champion_metrics, r.manifest #>> '{backtest,window}' AS window"
+    " FROM forecast.backtests b JOIN core.jobs j ON j.id = b.job_id"
+    " LEFT JOIN core.runs r ON r.job_id = b.job_id AND r.attempt = b.attempt"
     " WHERE b.job_id = %s ORDER BY b.attempt DESC LIMIT 1"
 )
 
@@ -98,7 +103,12 @@ class _BacktestRecord:
 
 
 def _backtest(conn: psycopg.Connection[Any], version: ModelVersion) -> _BacktestRecord | None:
-    """The backtest the version links to, or None when it has none or the row is unusable."""
+    """The backtest the version links to, or None when it has none or it is not evidence.
+
+    Not evidence: the row is unusable, or the backtest ran on another training window than the
+    one the version was fitted on (``train_window`` tag; versions registered without the tag
+    are not checked). Such a backtest describes a different model.
+    """
     try:
         job_id = UUID(version.tags.get(BACKTEST_RUN_TAG, ""))
     except ValueError:
@@ -110,6 +120,9 @@ def _backtest(conn: psycopg.Connection[Any], version: ModelVersion) -> _Backtest
     finally:
         conn.rollback()
     if row is None:
+        return None
+    trained_on = version.tags.get(TRAIN_WINDOW_TAG)
+    if trained_on is not None and row["window"] != trained_on:
         return None
     metrics: dict[str, float] = row["metrics"]
     if "skill_vs_snaive" not in metrics or "wape" not in metrics:

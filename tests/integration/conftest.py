@@ -94,6 +94,25 @@ def db(
             conn.close()
 
 
+@pytest.fixture
+def connect_as(
+    postgres_container: PostgresContainer, migrated_db: None
+) -> Iterator[Callable[..., psycopg.Connection[Any]]]:
+    """Factory: ``connect_as("monitor_role")`` opens an autocommit connection to forecast_app
+    as that cluster role; every connection it opened is closed at teardown. For code under test
+    that wants its own connections, pass ``lambda: connect_as("monitor_role")``."""
+    opened: list[psycopg.Connection[Any]] = []
+
+    def connect(role: str, *, autocommit: bool = True) -> psycopg.Connection[Any]:
+        conn = _connect(postgres_container, role, APP_DB, autocommit=autocommit)
+        opened.append(conn)
+        return conn
+
+    yield connect
+    for conn in opened:
+        conn.close()
+
+
 def _insert_job(conn: psycopg.Connection[Any], **overrides: Any) -> UUID:
     """Insert a minimal valid core.jobs row (connect as api_role) and return its id.
 

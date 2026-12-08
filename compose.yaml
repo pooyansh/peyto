@@ -146,6 +146,32 @@ services:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
 
+  monitor:
+    <<: *peyto
+    # Two loops in one process: the checks (alerts, decay retrain, heartbeat) and the
+    # `monitoring` queue worker (evaluate). Rules: deploy/monitoring.yaml.
+    command: ["peyto-monitor", "--config", "/etc/peyto/monitoring.yaml"]
+    environment:
+      PEYTO_MONITOR_DSN: postgresql://monitor_role@postgres:5432/forecast_app
+      # Decay-triggered retrain creates chains and auto-promotes as api_role. Unset it to turn
+      # that off; PEYTO_AUTO_PROMOTION=0 keeps the retrain but leaves promotion to a human.
+      PEYTO_MONITOR_API_DSN: postgresql://api_role@postgres:5432/forecast_app
+      PEYTO_AUTO_PROMOTION: ${PEYTO_AUTO_PROMOTION:-1}
+      PEYTO_ALERT_WEBHOOK: ${PEYTO_ALERT_WEBHOOK:-}
+      PEYTO_FEATURE_SOURCE: feast
+      <<: *feast-worker-env  # evaluate and the skew check read the offline history
+      PEYTO_MONITOR_ONLINE_USER: feast_serve  # the skew check reads the online store read-only
+      PEYTO_REGISTRY: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      PEYTO_WORKDIR: /var/lib/peyto/work
+      PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
+    volumes:
+      - ./deploy/monitoring.yaml:/etc/peyto/monitoring.yaml:ro
+      - workdir-mon:/var/lib/peyto/work
+    depends_on:
+      feast-apply: {condition: service_completed_successfully}
+      mlflow: {condition: service_started}
+
   serve:
     <<: *peyto
     # Optional: needs PEYTO_SERVE_SPECS, so a plain `docker compose up` does not start it.
@@ -181,3 +207,4 @@ volumes:
   mlartifacts:
   workdir-exp:
   workdir-inf:
+  workdir-mon:

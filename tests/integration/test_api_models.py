@@ -14,9 +14,9 @@ from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # 
 from contract import make_manifest, save_model
 from psycopg.types.json import Jsonb
 
-from peyto.api._gate_evidence import assemble_evidence
 from peyto.api.settings import ApiSettings
 from peyto.plugins.discovery import discover_plugins
+from peyto.promotion.evidence import assemble_evidence
 from peyto.registry import FilesystemRegistry, ReadOnlyRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore

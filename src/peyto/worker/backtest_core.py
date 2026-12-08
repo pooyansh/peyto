@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -26,7 +26,9 @@ __all__ = [
     "BacktestResult",
     "Champion",
     "benchmark_season",
+    "predict_benchmark",
     "run_backtest",
+    "shortest_series",
 ]
 
 log = logging.getLogger(__name__)
@@ -90,8 +92,8 @@ def benchmark_season(params: Mapping[str, Any], grid: TimeGrid, first_origin: da
     return max(1, len(grid.periods(to_utc(first_origin) - WEEK, to_utc(first_origin))))
 
 
-def _shortest_series(history: pa.Table, origin: datetime) -> int:
-    """Rows of the shortest series up to ``origin`` (a season cannot exceed it)."""
+def shortest_series(history: pa.Table, origin: datetime) -> int:
+    """Rows of the shortest series up to ``origin`` (a season cannot exceed it); 1 when empty."""
     known = history.filter(pc.less_equal(history["ds"], pa.scalar(origin, TS_UTC)))
     counts = known.group_by("series_id").aggregate([("ds", "count")])["ds_count"]
     return int(pc.min(counts).as_py() or 1)
@@ -103,9 +105,10 @@ def _predict_candidate(
     return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
 
 
-def _predict_benchmark(
+def predict_benchmark(
     benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs, season: Any
 ) -> pa.Table:
+    """The seasonal-naive benchmark's forecast table for ``inputs`` (no fit needed)."""
     model = build_plugin(benchmark, {"season_length": season})
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
@@ -152,6 +155,7 @@ def _walk_origins(
     benchmark: type[Forecaster],
     season: Any,
     champion: Champion | None,
+    window: int | None,
 ) -> _Walk:
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
     first = last = None
@@ -165,12 +169,12 @@ def _walk_origins(
             source,
             origin=origin,
             as_of=as_of,
-            window=training_window(spec),
+            window=window,
             require_fresh=False,
             history=history,
         )
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
-        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs, season))
+        forecasts["benchmark"].append(predict_benchmark(benchmark, spec, inputs, season))
         if champion is not None:
             try:
                 forecasts["champion"].append(_predict_champion(champion, spec, inputs))
@@ -197,6 +201,7 @@ def run_backtest(
     check: Callable[[], None] | None = None,
     history_end: datetime | None = None,
     benchmark_cls: type[Forecaster] | None = None,
+    window: int | Literal["spec"] | None = "spec",
 ) -> BacktestResult:
     """Walk-forward score ``plugin_cls`` (and the champion) against a seasonal-naive benchmark.
 
@@ -215,18 +220,21 @@ def run_backtest(
         check: Called before each origin; an exception it raises aborts the backtest.
         history_end: Newest ``ds`` to read; defaults to ``as_of``.
         benchmark_cls: Benchmark plugin; defaults to the installed seasonal naive.
+        window: Periods of history each fit sees; ``None`` is all history and ``"spec"`` (the
+            default) the spec's own rule (``training_window``).
 
     Raises:
         ValueError: If there is no history or nothing matured to score against.
     """
     benchmark = benchmark_cls or discover_plugins()[BENCHMARK_PLUGIN]
+    fit_window = training_window(spec) if window == "spec" else window
     history = _read_history(spec, source, as_of, history_end or as_of)
     last_observed: datetime = pc.max(history["ds"]).as_py()
     origins = backtest_origins(spec, grid, last_observed)
 
     season = benchmark_season(spec.model.params, grid, origins[0])
     if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
-        season = min(season, _shortest_series(history, origins[0]))
+        season = min(season, shortest_series(history, origins[0]))
     walk = _walk_origins(
         spec,
         grid,
@@ -239,6 +247,7 @@ def run_backtest(
         benchmark=benchmark,
         season=season,
         champion=champion,
+        window=fit_window,
     )
     actuals = _between(history, walk.first, walk.last)
     scored = {

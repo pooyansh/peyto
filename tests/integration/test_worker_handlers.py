@@ -16,12 +16,12 @@ from api_job_support import AT, job_row, register_model, scalar, spec_content, w
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
-from peyto.api._gate_evidence import assemble_evidence
 from peyto.contracts import Capabilities
 from peyto.features import InMemoryFeatureSource
 from peyto.jobqueue import LeaseLost, QueueClient
 from peyto.plugins.discovery import discover_plugins
 from peyto.plugins.seasonal_naive import SeasonalNaive
+from peyto.promotion.evidence import assemble_evidence
 from peyto.promotion.gate import evaluate as gate_evaluate
 from peyto.registry import FilesystemRegistry
 from peyto.specs.model import ForecastSpec
@@ -372,6 +372,64 @@ def test_train_ignores_a_backtest_from_another_plugin_version(env: Env) -> None:
     )
     env.train()
     assert not _tags(env, 1).get("backtest_run_id")
+
+
+WINDOW = "2h"  # 12 periods on the 10-minute grid
+WINDOW_PERIODS = 12
+
+
+def test_backtest_honours_the_payload_window_and_the_train_it_feeds_matches_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.worker import backtest_core
+
+    windows: list[int | None] = []
+    real = backtest_core.build_inputs
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        windows.append(kwargs["window"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backtest_core, "build_inputs", spy)
+    job_id = env.job(
+        kind="backtest",
+        queue="experiment",
+        payload=psycopg.types.json.Jsonb({"window": WINDOW, "strategy": "full"}),
+    )
+    assert env.run("experiment", "exp_role")
+    assert env.row(job_id)["state"] == "SUCCEEDED", env.row(job_id)["error"]
+    assert set(windows) == {WINDOW_PERIODS}
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert manifest["backtest"]["window"] == str(WINDOW_PERIODS)
+
+    env.train(window=WINDOW)
+    tags = _tags(env, 1)
+    assert tags["backtest_run_id"] == str(job_id)
+    assert tags["train_window"] == str(WINDOW_PERIODS)
+
+
+def test_backtest_without_a_window_records_the_specs_own(env: Env) -> None:
+    job_id = env.backtest()  # the spec is expanding: all history
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert manifest["backtest"]["window"] == "all"
+
+
+def test_train_ignores_a_backtest_run_on_another_window(env: Env) -> None:
+    env.backtest()  # all history
+    env.train(window=WINDOW)
+    assert not _tags(env, 1).get("backtest_run_id")
+
+
+def test_gate_rejects_a_backtest_run_on_another_window_than_the_trained_one(env: Env) -> None:
+    env.backtest()
+    env.train()
+    registry = FilesystemRegistry(env.registry_root)
+    _, evidence = assemble_evidence(env.db["api"], registry, env.spec, 1)
+    assert evidence.backtest is not None  # both ran on all history
+
+    registry.set_tag(env.spec, 1, "train_window", str(WINDOW_PERIODS))
+    _, mismatched = assemble_evidence(env.db["api"], registry, env.spec, 1)
+    assert mismatched.backtest is None
 
 
 def test_train_attaches_the_succeeded_attempt_not_the_latest_written_row(env: Env) -> None:

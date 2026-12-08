@@ -1,6 +1,6 @@
 """Model routes: versions, runnable check, gate dry run, promotion, rollback and history.
 
-Evidence for the gate is assembled by :mod:`peyto.api._gate_evidence`; its docstring lists which
+Evidence for the gate is assembled by :mod:`peyto.promotion.evidence`; its docstring lists which
 sources are placeholders until M6 workers record backtest evidence.
 """
 
@@ -14,9 +14,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from peyto.api._gate_evidence import GateSetupError, assemble_evidence, version_problems
 from peyto.api.deps import APPROVER, VIEWER, Principal, get_conn, get_registry, require_role
 from peyto.promotion import service
+from peyto.promotion.evidence import GateSetupError, assemble_evidence, version_problems
 from peyto.promotion.gate import Evidence, GateConfig, GateResult, evaluate
 from peyto.promotion.service import GateFailed, PromotionError, PromotionRecord
 from peyto.registry import (

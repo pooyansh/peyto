@@ -71,7 +71,7 @@ button { font: inherit; padding: 7px 14px; border: 0; border-radius: 4px; backgr
   <span class="brand">peyto console</span>
   <nav>
     {% for href, label in [("/", "Overview"), ("/chains", "Chains"), ("/runs", "Runs"),
-                           ("/publishing", "Publishing"), ("/models", "Models"), ("/time", "Time grid")] %}
+                           ("/publishing", "Publishing"), ("/models", "Models"), ("/accuracy", "Accuracy"), ("/time", "Time grid")] %}
     <a href="{{ href }}"{% if request_path == href or (href != "/" and request_path.startswith(href + "/")) %} class="active"{% endif %}>{{ label }}</a>
     {% endfor %}
   </nav>

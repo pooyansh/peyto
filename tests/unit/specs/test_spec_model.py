@@ -232,3 +232,29 @@ def test_spec_without_retrain_hashes_as_before(spec_dict: dict[str, Any]) -> Non
     from peyto.specs.store import canonical_json
 
     assert "retrain" not in canonical_json(ForecastSpec.model_validate(spec_dict))
+
+
+def test_online_staleness_defaults_to_unset(spec_dict: dict[str, Any]) -> None:
+    assert ForecastSpec.model_validate(spec_dict).monitoring.online_staleness is None
+
+
+def test_online_staleness_parses_a_duration(spec_dict: dict[str, Any]) -> None:
+    _set(spec_dict, "monitoring.online_staleness", "36h")
+    spec = ForecastSpec.model_validate(spec_dict)
+    assert spec.monitoring.online_staleness == timedelta(hours=36)
+    assert spec.monitoring.model_dump(mode="json")["online_staleness"] == "36h"
+
+
+@pytest.mark.parametrize("bad", ["0m", "soon", "-1h"])
+def test_online_staleness_rejects_invalid(spec_dict: dict[str, Any], bad: Any) -> None:
+    _set(spec_dict, "monitoring.online_staleness", bad)
+    with pytest.raises(ValidationError):
+        ForecastSpec.model_validate(spec_dict)
+
+
+def test_unset_online_staleness_is_left_out_of_the_stored_content(
+    spec_dict: dict[str, Any],
+) -> None:
+    from peyto.specs.store import canonical_json
+
+    assert "online_staleness" not in canonical_json(ForecastSpec.model_validate(spec_dict))

@@ -18,10 +18,11 @@ DSN_VARS = {
     "worker-inf": "PEYTO_APP_DSN",
     "console": "PEYTO_CONSOLE_DSN",
     "serve": "PEYTO_SERVE_DSN",
+    "monitor": "PEYTO_MONITOR_DSN",
 }
 EXPECTED_SERVICES = {
     "postgres", "feast-db", "migrate", "feast-apply", "mlflow", "api", "worker-exp", "worker-inf",
-    "console", "serve",
+    "console", "serve", "monitor",
 }  # fmt: skip
 
 
@@ -56,6 +57,7 @@ def test_dsns_are_not_shared_and_use_distinct_roles(
         "worker-inf": "inf_role",
         "console": "console_role",
         "serve": "serve_role",
+        "monitor": "monitor_role",
     }
 
 
@@ -83,6 +85,26 @@ def test_serve_reads_features_as_its_own_read_only_login(
     assert services["serve"]["command"][0] == "peyto-serve"
     deps = services["serve"]["depends_on"]
     assert deps["feast-apply"]["condition"] == "service_completed_successfully"
+
+
+def test_monitor_runs_both_loops_with_its_own_login_and_read_only_online_access(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    monitor = services["monitor"]
+    env = _env(monitor)
+    assert monitor["command"][:2] == ["peyto-monitor", "--config"]
+    assert "@postgres:" in env["PEYTO_MONITOR_DSN"]
+    # Offline history for evaluate/skew as the workers' login; online reads as feast_serve.
+    assert (env["FEAST_PG_HOST"], env["FEAST_PG_USER"]) == ("feast-db", "feast_worker")
+    assert env["PEYTO_MONITOR_ONLINE_USER"] == "feast_serve"
+    assert env["PEYTO_ALERT_WEBHOOK"].startswith("${PEYTO_ALERT_WEBHOOK")
+    assert env["PEYTO_AUTO_PROMOTION"].startswith("${PEYTO_AUTO_PROMOTION")
+    # Decay retrain and auto-promotion act as the API's role, and need the registry.
+    assert env["PEYTO_MONITOR_API_DSN"].split("://")[1].split("@")[0] == "api_role"
+    assert env["PEYTO_REGISTRY"] == "mlflow"
+    deps = monitor["depends_on"]
+    assert deps["feast-apply"]["condition"] == "service_completed_successfully"
+    assert any("monitoring.yaml" in str(v) for v in monitor["volumes"])
 
 
 def test_serve_is_opt_in_through_a_compose_profile(
@@ -151,7 +173,7 @@ def test_docker_compose_config_validates_with_the_serve_profile() -> None:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf", "serve"])
+@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf", "serve", "monitor"])
 def test_registry_env_is_shared_by_api_and_workers(
     services: dict[str, dict[str, Any]], name: str
 ) -> None:
