@@ -85,6 +85,28 @@ def test_raising_handler_fails_job_and_keeps_manifest(
     assert run_manifest(db["super"], job_id)["kind"] == "evaluate"
 
 
+def test_failure_on_a_dead_app_connection_is_recorded_through_a_fresh_one(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def die(ctx: WorkerContext, conn: Any, lease: Lease, keeper: LeaseKeeper) -> None:
+        conn.close()
+        raise ValueError("connection died")
+
+    monkeypatch.setitem(handlers.HANDLERS, "evaluate", die)
+    job_id = insert_job(db["api"], kind="evaluate", queue="inference")
+    ctx = _ctx(postgres_container, tmp_path, "inf_role")
+    conn = ctx.connect()
+    assert run_once(ctx, "inference", conn) is True
+    assert conn.closed  # run() reconnects on its next iteration
+    row = job_row(db["super"], job_id)
+    assert row["state"] == "FAILED"
+    assert row["error"] == "ValueError: connection died"
+
+
 def test_lease_lost_never_finishes(
     db: Db,
     insert_job: Callable[..., UUID],

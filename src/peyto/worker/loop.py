@@ -26,6 +26,17 @@ def _fail(conn: psycopg.Connection[Any], lease: Lease, message: str) -> None:
         log.warning("finish(FAILED) refused, lease lost: job=%s", lease.job.id)
 
 
+def _fail_job(
+    ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, message: str
+) -> None:
+    """Record FAILED; through a fresh connection when ``conn`` died (``run`` reopens its own)."""
+    if not conn.closed:
+        _fail(conn, lease, message)
+        return
+    with contextlib.closing(ctx.connect()) as fresh:
+        _fail(fresh, lease, message)
+
+
 def _dispatch(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
@@ -54,7 +65,7 @@ def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> b
     except Exception as exc:
         # Broad on purpose: any handler failure becomes a FAILED job, never a dead worker.
         log.exception("job failed: job=%s kind=%s", lease.job.id, lease.job.kind)
-        _fail(conn, lease, f"{type(exc).__name__}: {exc}")
+        _fail_job(ctx, conn, lease, f"{type(exc).__name__}: {exc}")
     finally:
         keeper.stop()
     return True
