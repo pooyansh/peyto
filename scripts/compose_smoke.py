@@ -1,0 +1,478 @@
+"""Smoke test of the whole peyto stack running in Docker Compose.
+
+Drives one real forecast through the running containers: register a spec, load observations
+into the feature store, backtest, train, promote, materialize and predict through the API, then
+read the published forecast, ask serve for the same origin and look the spec up in the console.
+Prints a PASS/FAIL table per service and exits non-zero on any failure.
+
+Bring the stack up first (see docs/deploy.md, "Smoke-test the stack")::
+
+    PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
+    uv run python scripts/compose_smoke.py
+
+Environment (defaults match compose.yaml):
+    PEYTO_SMOKE_PROJECT  compose project name (peyto-smoke)
+    PEYTO_SMOKE_API_URL, PEYTO_SMOKE_SERVE_URL, PEYTO_SMOKE_CONSOLE_URL, PEYTO_SMOKE_MLFLOW_URL
+    PEYTO_SMOKE_TIMEOUT  seconds to wait for each job or readiness probe (240)
+
+Database access stays inside the containers (neither Postgres publishes a host port): the
+first admin key comes from ``peyto-api create-key`` and the observations are loaded by a short
+script run in the ``api`` container as the ``feature_loader`` login.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import secrets
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+__all__ = ["main"]
+
+SPEC_NAME = "smoke_10m"
+SERIES = ("s0", "s1", "s2")
+HORIZON = 6
+QUANTILES = ("q10", "q50", "q90")
+POLL_SECONDS = 2.0
+FLOAT32_RTOL = 1e-6  # published columns are float4
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+LONG_RUNNING = (
+    "postgres",
+    "feast-db",
+    "mlflow",
+    "api",
+    "worker-exp",
+    "worker-inf",
+    "serve",
+    "console",
+)
+ONE_SHOTS = ("migrate", "feast-apply")
+ALL_SERVICES = (*ONE_SHOTS, *LONG_RUNNING)
+
+# Runs in the api container (it has psycopg, pyarrow and peyto) as the feature_loader login.
+# loaded_at is now: the key includes it, so re-running the test in one period does not collide.
+LOAD_SNIPPET = """
+import json, sys
+from datetime import UTC, datetime, timedelta
+import psycopg
+from peyto.features.postgres import load_feast_observations
+from peyto.testing.synthetic import make_inputs
+from peyto.timegrid import FixedGrid, last_complete
+
+grid = FixedGrid(timedelta(minutes=10), "UTC")
+lag = timedelta(minutes=2)
+now = datetime.now(UTC)
+origin = last_complete(grid, now, lag)
+history = make_inputs(grid, n_series=3, n_periods=200, horizon=6, at=now, data_lag=lag).history
+with psycopg.connect(
+    host="feast-db", user="feature_loader", dbname="peyto_features", autocommit=True
+) as conn:
+    n = load_feast_observations(conn, history, datetime.now(UTC))
+print(json.dumps({"origin": origin.start.isoformat(), "rows": n}))
+"""
+
+
+@dataclass
+class Report:
+    """Per-service check results."""
+
+    checks: dict[str, list[tuple[bool, str]]] = field(default_factory=dict)
+    containers: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def record(self, service: str, ok: bool, detail: str) -> bool:
+        """Store one check outcome and echo it."""
+        self.checks.setdefault(service, []).append((ok, detail))
+        print(f"  [{'ok' if ok else 'FAIL'}] {service}: {detail}", flush=True)
+        return ok
+
+    def table(self) -> bool:
+        """Print the PASS/FAIL table; True when every service passed."""
+        rows = []
+        for service in ALL_SERVICES:
+            items = self.checks.get(service, [])
+            info = self.containers.get(service, {})
+            state = info.get("State", "missing")
+            if state == "exited":
+                state = f"exited({info.get('ExitCode')})"
+            ok = bool(items) and all(good for good, _ in items)
+            failures = "; ".join(text for good, text in items if not good)
+            rows.append((service, info.get("Name", "-"), state, ok, failures))
+        width = max(len(r[1]) for r in rows)
+        print(f"\n{'SERVICE':<12} {'CONTAINER':<{width}} {'STATE':<11} RESULT")
+        for service, name, state, ok, failures in rows:
+            print(
+                f"{service:<12} {name:<{width}} {state:<11} {'PASS' if ok else 'FAIL'}  {failures}"
+            )
+        return all(r[3] for r in rows)
+
+
+class SmokeError(Exception):
+    """A step failed; the flow stops and the table is printed."""
+
+
+def compose(project: str, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``docker compose -p project --profile serve ...`` from the repo root."""
+    cmd = ["docker", "compose", "-p", project, "--profile", "serve", *args]
+    return subprocess.run(
+        cmd, input=stdin, capture_output=True, text=True, check=False, cwd=REPO_ROOT, timeout=300
+    )
+
+
+def check_containers(project: str, report: Report) -> None:
+    """Every expected service has its own container; long-running ones run, one-shots exit 0."""
+    done = compose(project, "ps", "-a", "--format", "json")
+    if done.returncode != 0:
+        raise SmokeError(f"docker compose ps failed: {done.stderr.strip()}")
+    text = done.stdout.strip()
+    parsed = (
+        json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines()]
+    )
+    report.containers = {c["Service"]: c for c in parsed}
+    ids = [c["ID"] for c in parsed]
+    report.record("postgres", len(set(ids)) == len(ids), f"{len(ids)} distinct containers")
+    for service in ALL_SERVICES:
+        info = report.containers.get(service)
+        if info is None:
+            report.record(service, False, "no container")
+        elif service in ONE_SHOTS:
+            ok = info["State"] == "exited" and info["ExitCode"] == 0
+            report.record(service, ok, f"state={info['State']} exit={info['ExitCode']}")
+        else:
+            health = info.get("Health") or "none"
+            ok = info["State"] == "running" and health in ("healthy", "none")
+            report.record(service, ok, f"state={info['State']} health={health}")
+
+
+def wait_for(probe: Callable[[], str | None], what: str, timeout: float) -> None:
+    """Poll ``probe`` (None means success, else the reason) until it succeeds or times out."""
+    deadline = time.monotonic() + timeout
+    reason: str | None = "never ran"
+    while time.monotonic() < deadline:
+        reason = probe()
+        if reason is None:
+            return
+        time.sleep(POLL_SECONDS)
+    raise SmokeError(f"timed out waiting for {what}: {reason}")
+
+
+def http_status(client: httpx.Client, url: str) -> tuple[int | None, str]:
+    """GET ``url``; returns (status or None on connection error, body text or error)."""
+    try:
+        resp = client.get(url)
+    except httpx.HTTPError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return resp.status_code, resp.text
+
+
+def check_http(
+    report: Report, client: httpx.Client, service: str, url: str, expect: str | None = None
+) -> bool:
+    """GET ``url`` expecting 200 (and ``expect`` in the body when given)."""
+    code, body = http_status(client, url)
+    ok = code == 200 and (expect is None or expect in body)
+    return report.record(service, ok, f"GET {url} -> {code}" + ("" if ok else f" {body[:200]}"))
+
+
+def create_key(project: str, principal: str, roles: str) -> str:
+    """Create an API key through the api container's ``peyto-api create-key`` bootstrap."""
+    done = compose(
+        project, "exec", "-T", "api", "peyto-api", "create-key", "--principal", principal,
+        "--roles", roles,
+    )  # fmt: skip
+    key = done.stdout.strip()
+    if done.returncode != 0 or not key.startswith("pk_"):
+        raise SmokeError(f"create-key {principal} failed: {done.stderr.strip() or key}")
+    return key
+
+
+def spec_document() -> dict[str, Any]:
+    """The smoke spec: 10-minute fixed grid, seasonal-naive model, Feast-backed target."""
+    return {
+        "metadata": {"name": SPEC_NAME, "owner": "smoke-test"},
+        "data": {
+            "series_keys": ["entity_id"],
+            "target": {"feature_view": "target_values", "column": "y"},
+            "features": {
+                "feast_project": "forecasting",
+                "feature_service": "target_values_v1",
+                "history": {"feature_view": "target_recent", "column": "y_window"},
+                "static": [],
+                "lags": {"source": "plugin"},
+                "history_window": 400,
+            },
+        },
+        "time": {
+            "timezone": "UTC",
+            "grid": {"kind": "fixed", "every": "10m"},
+            "data_lag": "2m",
+            "runs": [{"name": "tick", "on": "period", "steps": ["predict"], "deadline": "3650d"}],
+        },
+        "model": {
+            "plugin": "seasonal_naive",
+            "plugin_version": ">=0.1,<1",
+            "params": {"season_length": 5},
+            "quantiles": [0.1, 0.5, 0.9],
+            "seed": 42,
+        },
+        "horizon": {"steps": HORIZON, "gap": 0},
+        "backtest": {
+            "strategy": "expanding",
+            "n_origins": 6,
+            "step": 5,
+            "metrics": ["wape"],
+            "breakdowns": ["h"],
+        },
+        # Synthetic data cannot beat the seasonal-naive benchmark by a margin: the gate only
+        # requires the evidence to exist; backtest, loadability and approval still run.
+        "promotion": {
+            "gate": {
+                "metric": "skill_vs_snaive",
+                "min": -1.0,
+                "coverage_band": None,
+                "approval": "required",
+            }
+        },
+        "monitoring": {"actuals": {"feature_service": "labels_daily_v1"}},
+    }
+
+
+class Api:
+    """Thin authenticated client of the control-plane API."""
+
+    def __init__(self, base: str) -> None:
+        self.client = httpx.Client(base_url=base, timeout=30)
+
+    def call(self, method: str, path: str, key: str, ok: tuple[int, ...], **kw: Any) -> Any:
+        """One request; raises SmokeError with the body unless the status is in ``ok``."""
+        resp = self.client.request(method, path, headers={"X-API-Key": key}, **kw)
+        if resp.status_code not in ok:
+            raise SmokeError(f"{method} {path} -> {resp.status_code}: {resp.text[:400]}")
+        return resp.json() if resp.content else None
+
+    def wait_jobs(self, key: str, job_ids: list[str], timeout: float, what: str) -> None:
+        """Wait until every job SUCCEEDED; fail fast on FAILED/CANCELLED, printing the states."""
+        states: dict[str, str] = {}
+
+        def probe() -> str | None:
+            for job_id in job_ids:
+                job = self.call("GET", f"/v1/jobs/{job_id}", key, (200,))
+                states[job_id] = f"{job['kind']}={job['state']} err={job['error']}"
+                if job["state"] in ("FAILED", "CANCELLED", "DEAD"):
+                    raise SmokeError(f"{what}: job {job_id} {states[job_id]}")
+            pending = [s for s in states.values() if "=SUCCEEDED" not in s]
+            return None if not pending else "; ".join(pending)
+
+        try:
+            wait_for(probe, what, timeout)
+        except SmokeError as exc:
+            print(f"job states: {states}", file=sys.stderr)
+            raise exc
+
+
+def load_observations(project: str, report: Report) -> str:
+    """Load synthetic history as feature_loader inside the api container; returns the origin."""
+    done = compose(project, "exec", "-T", "api", "python", "-", stdin=LOAD_SNIPPET)
+    if done.returncode != 0:
+        report.record("feast-db", False, f"load failed: {done.stderr.strip()[-300:]}")
+        raise SmokeError("could not load observations")
+    info = json.loads(done.stdout.strip().splitlines()[-1])
+    report.record("feast-db", True, f"loaded {info['rows']} rows as feature_loader")
+    origin: str = info["origin"]
+    return origin
+
+
+def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float) -> None:
+    """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
+    api = Api(urls["api"])
+    tag = secrets.token_hex(3)
+    admin = create_key(project, f"smoke-admin-{tag}", "admin")
+    modeler = create_key(project, f"smoke-modeler-{tag}", "modeler")
+    approver = create_key(project, f"smoke-approver-{tag}", "approver")
+    viewer = create_key(project, f"smoke-viewer-{tag}", "viewer")
+    report.record("api", True, "bootstrapped admin/modeler/approver/viewer keys (peyto-api)")
+
+    registered = api.call("POST", "/v1/specs", modeler, (200, 201), json=spec_document())
+    report.record("api", True, f"spec {SPEC_NAME} v{registered['version']} registered")
+    origin = load_observations(project, report)
+
+    def submit(kind: str) -> str:
+        body = {"spec": SPEC_NAME, "kind": kind, "origin": origin}
+        job = api.call("POST", "/v1/runs", modeler, (202,), json=body)
+        return str(job["job_id"])
+
+    backtest = submit("backtest")
+    api.wait_jobs(modeler, [backtest], timeout, "backtest")
+    train = submit("train")
+    api.wait_jobs(modeler, [train], timeout, "train")
+    report.record("worker-exp", True, "backtest and train jobs SUCCEEDED")
+
+    versions = api.call("GET", f"/v1/models/{SPEC_NAME}/versions", viewer, (200,))
+    version = max(v["number"] for v in versions)
+    api.call(
+        "PUT", f"/v1/models/{SPEC_NAME}/aliases/champion", approver, (200,),
+        json={"version": version, "reason": "compose smoke test"},
+    )  # fmt: skip
+    report.record("mlflow", True, f"model v{version} registered and promoted to champion")
+
+    # Gap: an official predict step created by POST /v1/chains is never pinned to the champion
+    # and the worker fails it ("no model version pinned"). POST /v1/runs pins the champion, so
+    # materialize goes through a chain and predict through a run.
+    chain = api.call(
+        "POST", "/v1/chains", admin, (200, 201),
+        json={
+            "spec": SPEC_NAME,
+            "steps": ["materialize"],
+            "origin": origin,
+            "materialize_trigger": f"smoke-{tag}",
+        },
+    )  # fmt: skip
+    wait_for(
+        lambda: chain_status(api, viewer, chain["chain_id"], timeout), "materialize chain", timeout
+    )
+    predict = api.call(
+        "POST", "/v1/runs", admin, (202,),
+        json={"spec": SPEC_NAME, "kind": "predict", "origin": origin, "purpose": "official"},
+    )  # fmt: skip
+    api.wait_jobs(viewer, [str(predict["job_id"])], timeout, "official predict")
+    report.record("worker-inf", True, "materialize and official predict jobs SUCCEEDED")
+    published = published_forecast(api, viewer, origin)
+    report.record("api", True, f"published forecast read: {len(published)} rows at {origin}")
+    check_serve(report, urls["serve"], viewer, published, origin, timeout)
+    check_console(report, urls["console"])
+
+
+def chain_status(api: Api, key: str, chain_id: str, timeout: float) -> str | None:
+    """None once the chain SUCCEEDED; raises on failure, else the current status."""
+    view = api.call("GET", f"/v1/chains/{chain_id}", key, (200,))
+    steps = [f"{s['kind']}={s['state']}({s['error']})" for s in view["steps"]]
+    if view["status"] in ("FAILED", "CANCELLED"):
+        raise SmokeError(f"chain {view['status']}: {steps}")
+    return None if view["status"] == "SUCCEEDED" else f"{view['status']} {steps}"
+
+
+def published_forecast(api: Api, key: str, origin: str) -> dict[tuple[str, int], dict[str, Any]]:
+    """All published rows of the smoke spec at ``origin`` keyed by (series_id, h)."""
+    rows: dict[tuple[str, int], dict[str, Any]] = {}
+    cursor: str | None = None
+    while True:
+        params = {"spec": SPEC_NAME, "origin": origin, **({"cursor": cursor} if cursor else {})}
+        page = api.call("GET", "/v1/forecasts", key, (200,), params=params)
+        rows.update({(r["series_id"], r["h"]): r for r in page["items"]})
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    if len(rows) != len(SERIES) * HORIZON:
+        raise SmokeError(f"expected {len(SERIES) * HORIZON} published rows, got {len(rows)}")
+    return rows
+
+
+def check_serve(
+    report: Report,
+    base: str,
+    viewer: str,
+    published: dict[tuple[str, int], dict[str, Any]],
+    origin: str,
+    timeout: float,
+) -> None:
+    """serve becomes ready, then returns the published numbers for the same origin."""
+    client = httpx.Client(base_url=base, timeout=30)
+    check_http(report, client, "serve", f"{base}/healthz")
+
+    def ready() -> str | None:
+        code, body = http_status(client, "/readyz")
+        return None if code == 200 else f"{code} {body[:200]}"
+
+    # serve only loads the champion on its next refresh (PEYTO_SERVE_REFRESH_SECONDS, 60s).
+    wait_for(ready, "serve /readyz", timeout)
+    report.record("serve", True, "GET /readyz -> 200")
+    body = {"spec": SPEC_NAME, "series": list(SERIES)}
+    headers = {"X-API-Key": viewer}
+    resp = client.post("/v1/online/forecast", json=body, headers=headers)
+    if resp.status_code == 409:  # the clock moved past the origin's history: still same origin
+        resp = client.post(
+            "/v1/online/forecast", json={**body, "allow_stale": True}, headers=headers
+        )
+    if resp.status_code != 200:
+        raise SmokeError(f"serve forecast -> {resp.status_code}: {resp.text[:300]}")
+    online = resp.json()
+    mismatches = compare(published, online)
+    ok = not mismatches and online["origin"].startswith(origin[:16])
+    report.record(
+        "serve", ok, f"online forecast equals published ({len(online['rows'])} rows, "
+        f"stale={online['stale']}, origin={online['origin']})"
+        + ("" if ok else f" {mismatches[:3]}"),
+    )  # fmt: skip
+
+
+def compare(published: dict[tuple[str, int], dict[str, Any]], online: dict[str, Any]) -> list[str]:
+    """Differences between published rows and the online response (float32 tolerance)."""
+    problems: list[str] = []
+    if len(online["rows"]) != len(published):
+        problems.append(f"row count {len(online['rows'])} != {len(published)}")
+    for row in online["rows"]:
+        stored = published.get((row["series_id"], row["h"]))
+        if stored is None:
+            problems.append(f"unexpected {row['series_id']} h={row['h']}")
+            continue
+        pairs = [(row["mean"], stored["yhat"])] + [
+            (row["quantiles"][q], stored[q]) for q in QUANTILES
+        ]
+        problems += [
+            f"{row['series_id']} h={row['h']}: {a} != {b}"
+            for a, b in pairs
+            if not math.isclose(a, b, rel_tol=FLOAT32_RTOL, abs_tol=1e-6)
+        ]
+    return problems
+
+
+def check_console(report: Report, base: str) -> None:
+    """The console renders the spec's chains and published forecast."""
+    client = httpx.Client(base_url=base, timeout=30)
+    check_http(report, client, "console", f"{base}/healthz")
+    for path in (f"/chains?spec={SPEC_NAME}", f"/publishing?spec={SPEC_NAME}"):
+        check_http(report, client, "console", f"{base}{path}", expect=SPEC_NAME)
+
+
+def main() -> int:
+    """Run every check against the running stack; returns the process exit code."""
+    env = os.environ.get
+    project = env("PEYTO_SMOKE_PROJECT", "peyto-smoke")
+    urls = {
+        "api": env("PEYTO_SMOKE_API_URL", "http://localhost:8000"),
+        "serve": env("PEYTO_SMOKE_SERVE_URL", "http://localhost:8001"),
+        "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://localhost:8002"),
+        "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://localhost:5000"),
+    }
+    timeout = float(env("PEYTO_SMOKE_TIMEOUT", "240"))
+    report = Report()
+    probe = httpx.Client(timeout=10)
+    print(f"compose project {project}")
+    try:
+        check_containers(project, report)
+        check_http(report, probe, "mlflow", f"{urls['mlflow']}/health", expect="OK")
+        for path in ("healthz", "readyz"):
+            wait_for(
+                lambda p=path: None if http_status(probe, f"{urls['api']}/{p}")[0] == 200 else p,
+                f"api /{path}",
+                timeout,
+            )
+            report.record("api", True, f"GET /{path} -> 200")
+        run_flow(project, report, urls, timeout)
+    except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
+        print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
+        report.record("api", False, f"aborted: {exc}"[:300])
+    return 0 if report.table() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
