@@ -1,0 +1,210 @@
+"""In-memory model cache for online serving.
+
+Per spec the cache serves at most three versions: the champion, the previous champion and one
+optional preload. New versions are loaded in :meth:`ModelCache.refresh` (never on the request
+path) and published by replacing one immutable mapping, so readers see either the old or the
+new state, never a mix.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from peyto.contracts import Forecaster
+from peyto.promotion.service import ALIAS_PREVIOUS
+from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
+
+__all__ = [
+    "MAX_VERSIONS_PER_SPEC",
+    "LoadedModel",
+    "ModelCache",
+    "ModelLoader",
+    "VersionNotServed",
+    "registry_loader",
+]
+
+logger = logging.getLogger(__name__)
+
+MAX_VERSIONS_PER_SPEC = 3
+
+
+@dataclass(frozen=True)
+class LoadedModel:
+    """A served model version.
+
+    Attributes:
+        version: Registry version number.
+        model: The restored forecaster.
+        plugin: Plugin name.
+        params: Plugin parameters recorded in the artifact.
+    """
+
+    version: int
+    model: Forecaster
+    plugin: str
+    params: Mapping[str, Any]
+
+
+ModelLoader = Callable[[str, int], LoadedModel]
+"""Loads ``(spec, version)``; called only from :meth:`ModelCache.refresh`."""
+
+
+class VersionNotServed(LookupError):
+    """The requested version is not loaded for the spec (the API answers 409)."""
+
+    def __init__(self, spec: str, version: int | None, allowed: tuple[int, ...]) -> None:
+        self.spec = spec
+        self.version = version
+        self.allowed = allowed
+        what = "no champion" if version is None else f"version {version} is not served"
+        super().__init__(f"spec {spec!r}: {what}; allowed versions: {list(allowed)}")
+
+
+def registry_loader(registry: ModelRegistry) -> ModelLoader:
+    """Loader that restores a version through the registry (model name = spec name)."""
+
+    def load(spec: str, version: int) -> LoadedModel:
+        loaded = registry.load(spec, version)
+        return LoadedModel(
+            version=version,
+            model=loaded.forecaster,
+            plugin=loaded.artifact.plugin,
+            params=loaded.artifact.params,
+        )
+
+    return load
+
+
+@dataclass(frozen=True)
+class _SpecState:
+    champion: int | None
+    models: Mapping[int, LoadedModel]
+
+
+_Snapshot = Mapping[str, _SpecState]
+
+
+class ModelCache:
+    """Champion, previous champion and optional preload per served spec.
+
+    The previous champion is the registry's ``@previous_champion`` alias when set; otherwise
+    the last champion this cache itself served before the current one.
+    """
+
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        specs: tuple[str, ...],
+        *,
+        loader: ModelLoader | None = None,
+        preload: Mapping[str, int] | None = None,
+    ) -> None:
+        self._registry = registry
+        self._specs = specs
+        self._loader = loader if loader is not None else registry_loader(registry)
+        self._preload = dict(preload or {})
+        self._snapshot: _Snapshot = MappingProxyType({})
+        self._served_before: dict[str, int] = {}
+        self._refresh_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def get(self, spec: str, version: int | None = None) -> LoadedModel:
+        """The loaded model for ``spec``; ``version=None`` means the champion.
+
+        Raises:
+            VersionNotServed: If the version (or a champion) is not loaded.
+        """
+        state = self._snapshot.get(spec)
+        if state is None:
+            raise VersionNotServed(spec, version, ())
+        wanted = state.champion if version is None else version
+        model = state.models.get(wanted) if wanted is not None else None
+        if model is None:
+            raise VersionNotServed(spec, version, tuple(sorted(state.models)))
+        return model
+
+    def versions(self, spec: str) -> tuple[int, ...]:
+        """Loaded versions of ``spec``, ascending (empty if unknown)."""
+        state = self._snapshot.get(spec)
+        return tuple(sorted(state.models)) if state else ()
+
+    def ready(self) -> bool:
+        """True when every served spec has a champion loaded."""
+        snapshot = self._snapshot
+        return all(
+            (state := snapshot.get(spec)) is not None
+            and state.champion is not None
+            and state.champion in state.models
+            for spec in self._specs
+        )
+
+    def refresh(self) -> None:
+        """Resolve aliases, load new versions and atomically publish the result.
+
+        A spec whose refresh fails keeps its previously served state.
+        """
+        with self._refresh_lock:
+            old = self._snapshot
+            new: dict[str, _SpecState] = {}
+            for spec in self._specs:
+                state = self._refresh_spec(spec, old.get(spec))
+                if state is not None:
+                    new[spec] = state
+            self._snapshot = MappingProxyType(new)
+
+    def _refresh_spec(self, spec: str, old: _SpecState | None) -> _SpecState | None:
+        try:
+            wanted = self._wanted_versions(spec, old)
+            loaded = old.models if old is not None else {}
+            models = {v: loaded[v] if v in loaded else self._loader(spec, v) for v in wanted}
+        except Exception:
+            logger.exception("refresh of spec %r failed; keeping previous state", spec)
+            return old
+        return _SpecState(champion=wanted[0] if wanted else None, models=MappingProxyType(models))
+
+    def _wanted_versions(self, spec: str, old: _SpecState | None) -> list[int]:
+        champion = self._registry.resolve(spec, ALIAS_CHAMPION)
+        if champion is None:
+            raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
+        previous = self._registry.resolve(spec, ALIAS_PREVIOUS)
+        if previous is None:
+            # No registry alias: fall back to the champion this cache served before.
+            if old is not None and old.champion is not None and old.champion != champion:
+                self._served_before[spec] = old.champion
+            previous = self._served_before.get(spec)
+        wanted = [champion]
+        for extra in (previous, self._preload.get(spec)):
+            if extra is not None and extra not in wanted:
+                wanted.append(extra)
+        return wanted[:MAX_VERSIONS_PER_SPEC]
+
+    def start(self, interval: float) -> None:
+        """Refresh once now, then every ``interval`` seconds on a background thread."""
+        if self._thread is not None:
+            raise RuntimeError("cache already started")
+        self.refresh()
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, args=(interval,), name="model-cache-refresh", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background thread (no-op if not started)."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+
+    def _run(self, interval: float) -> None:
+        while not self._stop.wait(interval):
+            try:
+                self.refresh()
+            except Exception:
+                logger.exception("model cache refresh failed; keeping previous mapping")
