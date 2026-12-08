@@ -18,6 +18,14 @@ x-feast-worker-env: &feast-worker-env
   FEAST_PG_DB: peyto_features
   FEAST_PG_USER: feast_worker
 
+# serve's Feast client login (feast_serve, db/features/015): reads the registry and the online
+# store, nothing else.
+x-feast-serve-env: &feast-serve-env
+  FEAST_PG_HOST: feast-db
+  FEAST_PG_PORT: "5432"
+  FEAST_PG_DB: peyto_features
+  FEAST_PG_USER: feast_serve
+
 services:
   postgres:
     image: postgres:16
@@ -132,6 +140,23 @@ services:
       PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
     volumes:
       - workdir-inf:/var/lib/peyto/work
+    depends_on:
+      feast-apply: {condition: service_completed_successfully}
+      mlflow: {condition: service_started}
+
+  serve:
+    <<: *peyto
+    command: ["peyto-serve", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      PEYTO_SERVE_DSN: postgresql://serve_role@postgres:5432/forecast_app
+      # Comma-separated spec names to serve, e.g. "entity_daily,entity_10m"; required.
+      PEYTO_SERVE_SPECS: ${PEYTO_SERVE_SPECS:-}
+      PEYTO_SERVE_PRELOAD: ${PEYTO_SERVE_PRELOAD:-}
+      PEYTO_SERVE_MAX_SERIES: ${PEYTO_SERVE_MAX_SERIES:-100}
+      <<: *feast-serve-env
+      PEYTO_REGISTRY: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    ports: ["8001:8001"]
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
