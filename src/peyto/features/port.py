@@ -47,12 +47,17 @@ class FeatureSource(Protocol):
         end: datetime,
         as_of: datetime,
         series: Sequence[str] | None = None,
+        periods: Sequence[datetime] | None = None,
     ) -> pa.Table:
         """Observations with start <= ds <= end, as known at as_of.
 
         Point-in-time: for each (series_id, ds), the row with the latest loaded_at <= as_of
         (corrections are new rows). Schema: series_id string, ds timestamp[us, UTC], y float64,
         sorted by (series_id, ds). ``start=None`` means from the first observation.
+
+        ``periods`` optionally lists the candidate period starts (the time grid). Adapters that
+        scan (memory, Postgres) ignore it; adapters that join an entity frame (Feast) use it
+        and otherwise derive candidates from their store.
         """
         ...
 

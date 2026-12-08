@@ -9,10 +9,6 @@ import pandas as pd
 import psycopg
 import pytest
 from feast import FeatureStore
-from testcontainers.community.postgres import PostgresContainer
-
-from peyto.feast_repo import apply_repo
-from peyto.feast_repo.config import DsnParts, repo_config
 
 ENTITY = "e1"
 PERIOD = "2026-01-01T00:00:00+00:00"
@@ -21,23 +17,9 @@ T2 = datetime(2026, 3, 1, tzinfo=UTC)
 EPS = timedelta(seconds=1)
 
 
-def feast_dsn(container: PostgresContainer, database: str) -> DsnParts:
-    """DSN parts for the `feast` role (trust auth, so no password)."""
-    return DsnParts(
-        host=container.get_container_host_ip(),
-        port=int(container.get_exposed_port(5432)),
-        database=database,
-        user="feast",
-    )
-
-
-@pytest.fixture(scope="module")
-def store(postgres_container: PostgresContainer, features_db: str) -> FeatureStore:
-    # Applied once per module: FeatureStore.teardown() leaves feature_view_version_history
-    # behind, so a later re-apply of the same view would hit a unique-key violation.
-    fs = FeatureStore(config=repo_config(feast_dsn(postgres_container, features_db)))
-    apply_repo(fs)
-    return fs
+@pytest.fixture
+def store(feast_store: FeatureStore) -> FeatureStore:
+    return feast_store
 
 
 @pytest.fixture(autouse=True)

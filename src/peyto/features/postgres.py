@@ -77,8 +77,9 @@ class PostgresFeatureSource:
         end: datetime,
         as_of: datetime,
         series: Sequence[str] | None = None,
+        periods: Sequence[datetime] | None = None,
     ) -> pa.Table:
-        """See FeatureSource.history."""
+        """See FeatureSource.history (``periods`` is ignored: this adapter scans)."""
         params: list[Any] = [dataset, end, start, start, as_of]
         clause = ""
         if series is not None:

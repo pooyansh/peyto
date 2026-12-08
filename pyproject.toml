@@ -104,3 +104,7 @@ extend-immutable-calls = ["fastapi.Depends", "peyto.api.deps.require_role"]
 python_version = "3.12"
 strict = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*"]
+ignore_missing_imports = true

@@ -154,3 +154,33 @@ def features_conns(
     finally:
         for conn in conns.values():
             conn.close()
+
+
+@pytest.fixture(scope="session")
+def feast_dsn(postgres_container: PostgresContainer, features_db: str) -> Any:
+    """DsnParts for the `feast` role (trust auth, so no password)."""
+    from peyto.feast_repo.config import DsnParts
+
+    return DsnParts(
+        host=postgres_container.get_container_host_ip(),
+        port=int(postgres_container.get_exposed_port(5432)),
+        database=features_db,
+        user="feast",
+    )
+
+
+@pytest.fixture(scope="session")
+def feast_store(feast_dsn: Any) -> Any:
+    """A FeatureStore with the peyto repo applied.
+
+    Session scoped: FeatureStore.teardown() leaves feature_view_version_history behind, so a
+    later re-apply of the same view would hit a unique-key violation.
+    """
+    from feast import FeatureStore
+
+    from peyto.feast_repo import apply_repo
+    from peyto.feast_repo.config import repo_config
+
+    store = FeatureStore(config=repo_config(feast_dsn))
+    apply_repo(store)
+    return store
