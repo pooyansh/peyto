@@ -14,10 +14,10 @@ import psycopg
 from fastapi import HTTPException
 
 from peyto.api.deps import Principal
-from peyto.specs.calendars import PostgresCalendarSource
+from peyto.specs import loading
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import SpecNotFound, SpecStore, SpecVersion
-from peyto.timegrid import GridError, TimeGrid, build_grid, last_complete, to_utc
+from peyto.specs.store import SpecNotFound, SpecVersion
+from peyto.timegrid import GridError, TimeGrid, last_complete, to_utc
 
 __all__ = [
     "decode_cursor",
@@ -48,16 +48,15 @@ def load_spec(
 ) -> tuple[SpecVersion, ForecastSpec]:
     """Load a stored spec version (latest by default); 404 when unknown."""
     try:
-        stored = SpecStore().get(conn, name, version)
+        return loading.load_spec(conn, name, version)
     except SpecNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return stored, stored.to_spec()
 
 
 def spec_grid(conn: psycopg.Connection[Any], spec: ForecastSpec) -> TimeGrid:
     """The spec's time grid, with named calendars read from Postgres; 422 if it cannot be built."""
     try:
-        return build_grid(spec.time.grid, spec.time.timezone, PostgresCalendarSource(conn))
+        return loading.spec_grid(conn, spec)
     except (GridError, ValueError, ZoneInfoNotFoundError) as exc:
         # ZoneInfoNotFoundError is a KeyError; ValueError covers bad zone keys and grid params.
         raise HTTPException(status_code=422, detail=f"cannot build grid: {exc}") from exc

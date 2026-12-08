@@ -43,8 +43,9 @@ from peyto.promotion.gate import (
     LoadableEvidence,
 )
 from peyto.registry import ModelRegistry, ModelVersion, runnable
+from peyto.specs.loading import load_spec
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import SpecNotFound, SpecStore
+from peyto.specs.store import SpecNotFound
 
 __all__ = ["GateSetupError", "assemble_evidence", "version_problems"]
 
@@ -119,8 +120,7 @@ def _load_spec(
     spec_name = version.tags.get("spec_name", "")
     try:
         number = int(version.tags["spec_version"])
-        stored = SpecStore().get(conn, spec_name, number)
-        spec = stored.to_spec()
+        stored, spec = load_spec(conn, spec_name, number)
     except (KeyError, ValueError, SpecNotFound) as exc:
         raise GateSetupError(
             f"spec {spec_name!r} version {version.tags.get('spec_version')!r} "

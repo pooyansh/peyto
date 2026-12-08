@@ -1,6 +1,7 @@
 """ForecastSpec models and the four-layer validation."""
 
 from peyto.specs.calendars import PostgresCalendarSource
+from peyto.specs.loading import load_spec, load_spec_with_grid, spec_grid
 from peyto.specs.model import (
     Actuals,
     Backtest,
@@ -56,6 +57,9 @@ __all__ = [
     "SpecVersion",
     "ValidationIssue",
     "ValidationReport",
+    "load_spec",
+    "load_spec_with_grid",
     "load_spec_yaml",
+    "spec_grid",
     "validate_spec",
 ]

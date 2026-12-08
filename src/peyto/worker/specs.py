@@ -11,10 +11,9 @@ import psycopg
 from peyto.contracts import Forecaster
 from peyto.jobqueue.client import Job
 from peyto.plugins.discovery import discover_plugins
-from peyto.specs.calendars import PostgresCalendarSource
+from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
-from peyto.specs.store import SpecStore
-from peyto.timegrid import TimeGrid, build_grid
+from peyto.timegrid import TimeGrid
 
 __all__ = ["backtest_config_hash", "build_plugin", "load_job_spec", "plugin_class"]
 
@@ -28,9 +27,7 @@ def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec
     """
     if job.spec_name is None:
         raise ValueError(f"{job.kind} job {job.id} has no spec_name")
-    stored = SpecStore().get(conn, job.spec_name, job.spec_version)
-    spec = stored.to_spec()
-    grid = build_grid(spec.time.grid, spec.time.timezone, PostgresCalendarSource(conn))
+    stored, spec, grid = load_spec_with_grid(conn, job.spec_name, job.spec_version)
     return spec, grid, stored.version
 
 
