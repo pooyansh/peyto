@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from pydantic import PlainSerializer, PlainValidator
 
@@ -89,7 +91,8 @@ def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datet
 
     Integer lags are always ``k`` periods deep (no resolution needed). Duration lags are
     computed **exactly** over every period in the 366-day scan window before ``at``, using
-    bisect over precomputed period starts. The result is the deepest value over all lags
+    bisect over precomputed period starts. A duration lag that doesn't resolve to an exact
+    period start is skipped (resolves to null). The result is the deepest value over all lags
     plus ``window``.
     """
     for lag in lags:
@@ -104,33 +107,36 @@ def max_resolved_lag(grid: TimeGrid, lags: Sequence[Lag], window: int, at: datet
     # Duration lags: exact computation over all periods
     duration_lags = [lag.every for lag in lags if isinstance(lag, DurationLag)]
     if duration_lags:
-        periods = grid.periods(scan_start, at)
+        # Look-back reach: targets of the first periods in the window need this extra range
+        reach = max(duration_lags) + timedelta(days=1)
+        periods = grid.periods(scan_start - reach, at)
         starts = [p.start for p in periods]
+        # Only iterate over periods starting at or after scan_start
+        first = bisect_left(starts, scan_start)
         for every in duration_lags:
-            deepest = max(deepest, _duration_depth_exact(starts, every, grid.tz))
+            deepest = max(deepest, _duration_depth_exact(starts, first, every, grid.tz))
 
     return deepest + window
 
 
-def _duration_depth_exact(starts: list[datetime], every: timedelta, tz: Any) -> int:
-    """Compute the maximum depth for a duration lag over all periods exactly."""
-    from bisect import bisect_left
+def _duration_depth_exact(
+    starts: list[datetime], first: int, every: timedelta, tz: ZoneInfo
+) -> int:
+    """Compute the maximum depth for a duration lag over all periods exactly.
 
+    Only exact matches count; a target that doesn't land on a period start is skipped.
+    """
     deepest = 0
-    for i, start in enumerate(starts):
-        # Resolve the target time (start - every in local time, then back to UTC)
-        target_local = start.astimezone(tz) - every
-        target = target_local.astimezone(tz).replace(tzinfo=None)
-        target_utc = target.replace(tzinfo=tz).astimezone(start.tzinfo)
+    for i in range(first, len(starts)):
+        start = starts[i]
+        # Simpler target computation: aware wall-clock arithmetic
+        target = (start.astimezone(tz) - every).astimezone(UTC)
 
         # Find where target would be in the sorted starts list
-        j = bisect_left(starts, target_utc)
+        j = bisect_left(starts, target)
 
-        # If target exists exactly, depth is i - j
-        if j < len(starts) and starts[j] == target_utc:
+        # Only exact matches count (no "nearest period before")
+        if j < len(starts) and starts[j] == target:
             deepest = max(deepest, i - j)
-        # If target is in a gap, find the nearest period before it
-        elif j > 0:
-            deepest = max(deepest, i - (j - 1))
 
     return deepest
