@@ -251,7 +251,7 @@ def test_the_chain_carries_the_rule_payload_and_the_train_waits_on_the_backtest(
         "promotion": "approve",
         "window": "90d",
     }
-    assert backtest["payload"]["rule"] == "full-on-decay"
+    assert backtest["payload"] == train["payload"]  # the evidence describes the trained model
     assert (train["queue"], train["purpose"], train["model_version"]) == (
         "experiment",
         "adhoc",

@@ -16,7 +16,9 @@ Action
     A chain ``[backtest, train]`` (purpose ``adhoc``) is created through the job queue as
     ``api_role`` (``create_chain``, no HTTP). The train job's payload carries the rule's
     ``strategy``, ``budget``, ``replay`` and ``window`` (the train handler honours the window,
-    which closes I-15 for decay triggers), the rule name, and its ``promotion`` mode. The chain
+    which closes I-15 for decay triggers), the rule name, and its ``promotion`` mode. The
+    backtest step gets the same payload, so the backtest evidence is of the model that gets
+    trained (the gate also rejects a backtest run on another window). The chain
     key is ``retrain:<spec>:<rule>:<last evaluated origin>``, so a rule fires at most once per
     last origin however often the monitor cycles.
 
@@ -288,7 +290,7 @@ class DecayRetrain:
         name = spec.metadata.name
         grid = loading.spec_grid(conn, spec)
         origin = last_complete(grid, now, spec.time.data_lag).start
-        common = {"retrain": True, "trigger": "decay", "rule": fired.rule.name}
+        payload = _train_payload(fired.rule, fired.last_origin)
         with contextlib.closing(self._connect()) as actions:
             result = create_chain(
                 actions,
@@ -301,10 +303,9 @@ class DecayRetrain:
                 submitted_by=RETRAIN_SUBMITTER,
                 chain_key=_chain_key(name, fired),
                 spec_version=version.version,
-                step_payloads={
-                    "backtest": common,
-                    "train": _train_payload(fired.rule, fired.last_origin),
-                },
+                # The same payload for both steps: the backtest that becomes the gate's evidence
+                # must use the window, strategy, budget and replay of the model being trained.
+                step_payloads={"backtest": payload, "train": payload},
             )
         self._sink.write_data_check(
             name,

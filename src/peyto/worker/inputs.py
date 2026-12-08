@@ -22,6 +22,7 @@ __all__ = [
     "history_start",
     "payload_window",
     "training_window",
+    "window_label",
 ]
 
 
@@ -45,6 +46,11 @@ def history_start(grid: TimeGrid, origin: datetime, window: int) -> datetime:
 def training_window(spec: ForecastSpec) -> int | None:
     """Periods of history a fit sees: the spec's ``history_window`` when rolling, else all."""
     return spec.data.features.history_window if spec.backtest.strategy == "rolling" else None
+
+
+def window_label(window: int | None) -> str:
+    """The window as recorded on a backtest manifest and a version tag: periods, or ``all``."""
+    return "all" if window is None else str(window)
 
 
 def payload_window(

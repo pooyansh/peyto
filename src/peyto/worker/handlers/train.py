@@ -24,7 +24,7 @@ from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker.context import WorkerContext
-from peyto.worker.inputs import build_inputs, payload_window
+from peyto.worker.inputs import build_inputs, payload_window, window_label
 from peyto.worker.specs import fit_model, load_job_spec, plugin_class
 
 __all__ = ["handle_train"]
@@ -38,8 +38,10 @@ _EVIDENCE_SQL = (
     "SELECT b.job_id, b.metrics FROM forecast.backtests b"
     " JOIN core.jobs j ON j.id = b.job_id AND j.state = 'SUCCEEDED'"
     " AND b.attempt = j.attempts"  # the attempt that succeeded, as the gate reads it
+    " JOIN core.runs r ON r.job_id = b.job_id AND r.attempt = b.attempt"
     " WHERE b.spec = %s AND b.spec_version = %s AND b.config_hash = %s"
     " AND b.plugin = %s AND b.plugin_version = %s"
+    " AND r.manifest #>> '{{backtest,window}}' = %s"  # trained on the window it was scored on
     " {extra} ORDER BY b.created_at DESC LIMIT 1"
 )
 
@@ -62,17 +64,26 @@ def _find_evidence(
     spec: ForecastSpec,
     spec_version: int,
     cls: type[Forecaster],
+    window: int | None,
 ) -> _Evidence | None:
-    """Newest successful backtest of this spec version, config and plugin version.
+    """Newest successful backtest of this spec version, config, plugin version and window.
 
     Only the attempt that succeeded counts (``attempt = jobs.attempts``), so a row left by a
     lost attempt is never attached.
 
     Preference: ``payload.backtest_job_id`` (no fallback when given), then a ``depends_on``
-    job, then the latest.
+    job, then the latest. A backtest that did not run on ``window`` (what this train fits on)
+    does not describe this model and is never evidence, whichever tier finds it.
     """
     job = lease.job
-    base = (spec.metadata.name, spec_version, config_hash(spec), cls.name, cls.version)
+    base = (
+        spec.metadata.name,
+        spec_version,
+        config_hash(spec),
+        cls.name,
+        cls.version,
+        window_label(window),
+    )
     explicit = job.payload.get("backtest_job_id")
     tiers: list[tuple[str, tuple[Any, ...]]] = []
     if explicit:
@@ -91,7 +102,12 @@ def _find_evidence(
 
 
 def _training_inputs(
-    ctx: WorkerContext, spec: ForecastSpec, grid: TimeGrid, lease: Lease, origin: datetime
+    ctx: WorkerContext,
+    spec: ForecastSpec,
+    grid: TimeGrid,
+    lease: Lease,
+    origin: datetime,
+    window: int | None,
 ) -> ForecastInputs:
     return build_inputs(
         spec,
@@ -99,7 +115,7 @@ def _training_inputs(
         ctx.features,
         origin=origin,
         as_of=lease.as_of,
-        window=payload_window(lease.job.payload, spec, grid, origin),
+        window=window,
         require_fresh=False,
     )
 
@@ -153,7 +169,7 @@ def _run_id(conn: psycopg.Connection[Any], lease: Lease) -> str:
 
 
 def _tags(
-    cls: type[Forecaster], lease: Lease, cfg_hash: str, choice: StrategyChoice
+    cls: type[Forecaster], lease: Lease, cfg_hash: str, choice: StrategyChoice, window: int | None
 ) -> dict[str, str]:
     tags = {
         "conformance": "passed" if _conformance_passed(cls) else "failed",
@@ -161,6 +177,8 @@ def _tags(
         "train_origin": lease.job.origin.isoformat() if lease.job.origin else "",
         # The gate requires the backtest to have run on this exact backtest+model config.
         "config_hash": cfg_hash,
+        # The window the model was fitted on; the gate only accepts a backtest run on it.
+        "train_window": window_label(window),
     }
     if lease.job.submitted_by:
         tags["submitted_by"] = lease.job.submitted_by
@@ -201,13 +219,14 @@ def handle_train(
     choice = choose_strategy(
         _requested_strategy(payload), cls, ctx.registry.resolve(name, ALIAS_CHAMPION)
     )
-    inputs = _training_inputs(ctx, spec, grid, lease, origin)
+    window = payload_window(payload, spec, grid, origin)
+    inputs = _training_inputs(ctx, spec, grid, lease, origin, window)
     keeper.check()
     model, choice = _fit(ctx, spec, cls, inputs, choice, dict(payload.get("budget") or {}))
 
     out_dir = ctx.workdir / str(lease.job.id) / str(lease.attempt)
     artifact = model.save(str(out_dir))
-    evidence = _find_evidence(conn, lease, spec, spec_version, cls)
+    evidence = _find_evidence(conn, lease, spec, spec_version, cls, window)
     cfg_hash = config_hash(spec)
     registration = RegistrationManifest(
         run_id=_run_id(conn, lease),
@@ -224,7 +243,7 @@ def handle_train(
     keeper.check()
     metrics = evidence.metrics if evidence else {}
     version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
-    tags = _tags(cls, lease, cfg_hash, choice)
+    tags = _tags(cls, lease, cfg_hash, choice, window)
     for key, value in tags.items():
         ctx.registry.set_tag(name, version, key, value)
     queue = QueueClient(conn)

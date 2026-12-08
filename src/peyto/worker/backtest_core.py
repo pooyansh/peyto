@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -152,6 +152,7 @@ def _walk_origins(
     benchmark: type[Forecaster],
     season: Any,
     champion: Champion | None,
+    window: int | None,
 ) -> _Walk:
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
     first = last = None
@@ -165,7 +166,7 @@ def _walk_origins(
             source,
             origin=origin,
             as_of=as_of,
-            window=training_window(spec),
+            window=window,
             require_fresh=False,
             history=history,
         )
@@ -197,6 +198,7 @@ def run_backtest(
     check: Callable[[], None] | None = None,
     history_end: datetime | None = None,
     benchmark_cls: type[Forecaster] | None = None,
+    window: int | Literal["spec"] | None = "spec",
 ) -> BacktestResult:
     """Walk-forward score ``plugin_cls`` (and the champion) against a seasonal-naive benchmark.
 
@@ -215,11 +217,14 @@ def run_backtest(
         check: Called before each origin; an exception it raises aborts the backtest.
         history_end: Newest ``ds`` to read; defaults to ``as_of``.
         benchmark_cls: Benchmark plugin; defaults to the installed seasonal naive.
+        window: Periods of history each fit sees; ``None`` is all history and ``"spec"`` (the
+            default) the spec's own rule (``training_window``).
 
     Raises:
         ValueError: If there is no history or nothing matured to score against.
     """
     benchmark = benchmark_cls or discover_plugins()[BENCHMARK_PLUGIN]
+    fit_window = training_window(spec) if window == "spec" else window
     history = _read_history(spec, source, as_of, history_end or as_of)
     last_observed: datetime = pc.max(history["ds"]).as_py()
     origins = backtest_origins(spec, grid, last_observed)
@@ -239,6 +244,7 @@ def run_backtest(
         benchmark=benchmark,
         season=season,
         champion=champion,
+        window=fit_window,
     )
     actuals = _between(history, walk.first, walk.last)
     scored = {

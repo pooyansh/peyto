@@ -65,7 +65,7 @@ from peyto.timegrid import (
 )
 from peyto.timegrid.period import next_periods
 from peyto.worker.context import WorkerContext
-from peyto.worker.inputs import build_inputs
+from peyto.worker.inputs import build_inputs, payload_window
 from peyto.worker.loop import run_once
 
 pytestmark = pytest.mark.integration
@@ -551,6 +551,14 @@ def test_evaluate_scores_the_published_forecast_then_decay_retrains_and_auto_pro
     )
     assert [(k, st) for k, st, _ in jobs] == [("backtest", "SUCCEEDED"), ("train", "SUCCEEDED")]
     assert jobs[1][2]["window"] == "20d" and jobs[1][2]["strategy"] == "full"
+    window = payload_window({"window": "20d"}, sl.spec, sl.grid, sl.origin)
+    assert window is not None
+    backtest_window = sl.scalar(
+        "SELECT r.manifest -> 'backtest' ->> 'window' FROM core.runs r JOIN core.jobs j"
+        " ON j.id = r.job_id WHERE j.kind = 'backtest' AND starts_with(j.idempotency_key,"
+        " 'retrain:')"
+    )
+    assert backtest_window == str(window)  # the evidence was scored on the trained window
     assert registry.resolve(sl.name, "champion") == 1  # nothing promoted yet
 
     # the monitor loop promotes it through the full gate, audited as system:auto

@@ -19,6 +19,7 @@ from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, Champion, run_backtest
 from peyto.worker.context import WorkerContext
+from peyto.worker.inputs import payload_window, window_label
 from peyto.worker.specs import load_job_spec, plugin_class
 
 __all__ = ["handle_backtest"]
@@ -112,7 +113,10 @@ def handle_backtest(
     The benchmark is seasonal naive. The current champion (if any) is scored like the
     candidate: at every origin its plugin is refitted with its saved params on that origin's
     inputs, so it is never scored on data it trained on. A champion that cannot be loaded or run
-    here is skipped (no champion metrics) and the reason goes to the run manifest. Features are
+    here is skipped (no champion metrics) and the reason goes to the run manifest. Every fit sees
+    the window the train job of the same retrain would (``payload_window``: the payload's
+    ``window``, else the spec's rule), recorded as ``window`` in the manifest, so the evidence
+    describes the model that gets trained. Features are
     read once: the full history known at the job's ``as_of`` (the origins depend on the last
     observation, so the read cannot be bounded sooner); each origin's window and the actuals
     are slices of that one table.
@@ -121,6 +125,7 @@ def handle_backtest(
     plugins = discover_plugins()
     cls = plugin_class(spec, plugins)
     champion, skipped = _load_champion(ctx, spec.metadata.name, plugins)
+    window = payload_window(lease.job.payload, spec, grid, lease.job.origin or lease.as_of)
     result = run_backtest(
         spec,
         grid,
@@ -131,6 +136,7 @@ def handle_backtest(
         check=keeper.check,
         history_end=lease.job.origin or lease.as_of,
         benchmark_cls=plugins[BENCHMARK_PLUGIN],
+        window=window,
     )
     skipped = result.champion_skipped or skipped
     keeper.check()
@@ -147,6 +153,7 @@ def handle_backtest(
                 "cells": result.cells.num_rows,
                 "spec_version": spec_version,
                 "config_hash": config_hash(spec),
+                "window": window_label(window),
                 "champion_version": result.champion_version,
             },
             **({"champion_skipped": skipped} if skipped else {}),
