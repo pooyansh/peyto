@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
 import pyarrow.compute as pc
 
-from peyto.contracts import ForecastInputs, ForecastOutput
-from peyto.jobqueue.client import Lease, QueueClient
-from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
+from peyto.contracts import Forecaster, ForecastInputs, ForecastOutput
+from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
+from peyto.jobqueue.lease import LeaseKeeper
 from peyto.plugins.discovery import discover_plugins
 from peyto.publish import (
     create_staging,
@@ -124,22 +125,21 @@ def _store_adhoc(conn: psycopg.Connection[Any], lease: Lease, rows: list[dict[st
 
 def _forecast(
     ctx: WorkerContext,
-    conn: psycopg.Connection[Any],
-    lease: Lease,
     spec: ForecastSpec,
     inputs: ForecastInputs,
     version: int,
+    plugins: Mapping[str, type[Forecaster]],
 ) -> ForecastOutput | str:
     """The forecast, or the reason this version cannot serve the request."""
     name = spec.metadata.name
     try:
-        loaded = ctx.registry.load(name, version)
+        loaded = ctx.registry.load(name, version, plugins=plugins)
     except (VersionNotFound, PluginNotInstalled) as exc:
         return str(exc)
     problems = runnable(
         ctx.registry.get_version(name, version),
         loaded.artifact,
-        installed=discover_plugins(),
+        installed=plugins,
         horizon_requested=spec.horizon.gap + spec.horizon.steps,
     )
     if problems:
@@ -180,7 +180,7 @@ def handle_predict(
         _defer_or_fail(conn, lease, spec, grid, stale)
         return
     keeper.check()
-    result = _forecast(ctx, conn, lease, spec, inputs, job.model_version)
+    result = _forecast(ctx, spec, inputs, job.model_version, discover_plugins())
     if isinstance(result, str):
         QueueClient(conn).finish(lease, "FAILED", result, strict=True)
         return

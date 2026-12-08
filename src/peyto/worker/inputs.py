@@ -7,8 +7,9 @@ from datetime import datetime
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
-from peyto.contracts import ForecastInputs
+from peyto.contracts import TS_UTC, ForecastInputs
 from peyto.features import FeatureSource
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, previous_periods, target_periods, to_utc
@@ -48,14 +49,26 @@ def training_window(spec: ForecastSpec) -> int | None:
 
 
 def _stale_series(history: pa.Table, expected: Sequence[str] | None, origin: datetime) -> list[str]:
-    last: dict[str, datetime] = {}
-    ids: list[Any] = history.column("series_id").to_pylist()
-    stamps: list[Any] = history.column("ds").to_pylist()
-    for sid, ds in zip(ids, stamps, strict=True):
-        if sid not in last or ds > last[sid]:
-            last[sid] = ds
-    names = sorted(set(last) | set(expected or ()))
-    return [n for n in names if last.get(n) != origin]
+    """Series (seen or expected) whose newest observation is not exactly at ``origin``."""
+    newest = history.group_by("series_id").aggregate([("ds", "max")])
+    is_fresh = pc.equal(newest["ds_max"], pa.scalar(origin, TS_UTC))
+    ids: Any = newest["series_id"]
+    fresh: set[str] = set(ids.filter(is_fresh).to_pylist())
+    names = sorted(set(ids.to_pylist()) | set(expected or ()))
+    return [n for n in names if n not in fresh]
+
+
+def _slice_history(
+    history: pa.Table, start: datetime | None, end: datetime, series: Sequence[str] | None
+) -> pa.Table:
+    """Rows of a pre-read ``history`` with ``start <= ds <= end`` (and in ``series``)."""
+    ds = history["ds"]
+    keep = pc.less_equal(ds, pa.scalar(end, TS_UTC))
+    if start is not None:
+        keep = pc.and_(keep, pc.greater_equal(ds, pa.scalar(start, TS_UTC)))
+    if series is not None:
+        keep = pc.and_(keep, pc.is_in(history["series_id"], pa.array(list(series), pa.string())))
+    return history.filter(keep)
 
 
 def build_inputs(
@@ -68,6 +81,7 @@ def build_inputs(
     window: int | None,
     series: Sequence[str] | None = None,
     require_fresh: bool = True,
+    history: pa.Table | None = None,
 ) -> ForecastInputs:
     """Read point-in-time history and assemble inputs for one origin.
 
@@ -80,6 +94,8 @@ def build_inputs(
         window: Number of periods ending at the origin; None reads all history.
         series: Restrict to these series; None means all.
         require_fresh: Require every series' last ``ds`` to equal the origin.
+        history: A pre-read observation table (as known at ``as_of``) covering at least the
+            window; when given it is sliced instead of reading ``source`` again.
 
     Returns:
         Inputs with targets ``gap+1..gap+steps`` after the origin.
@@ -90,17 +106,20 @@ def build_inputs(
     """
     origin = to_utc(origin)
     start = None if window is None else history_start(grid, origin, window)
-    history = source.history(
-        spec.data.target.feature_view, start=start, end=origin, as_of=as_of, series=series
-    )
+    if history is None:
+        observed = source.history(
+            spec.data.target.feature_view, start=start, end=origin, as_of=as_of, series=series
+        )
+    else:
+        observed = _slice_history(history, start, origin, series)
     if require_fresh:
-        stale = _stale_series(history, series, origin)
-        if stale or history.num_rows == 0:
+        stale = _stale_series(observed, series, origin)
+        if stale or observed.num_rows == 0:
             raise StaleHistory(origin, stale)
     steps, gap = spec.horizon.steps, spec.horizon.gap
     targets = target_periods(grid, origin, steps, gap)
     return ForecastInputs(
-        history=history,
+        history=observed,
         origin=origin,
         targets=tuple(p.start for p in targets),
         steps_ahead=tuple(range(gap + 1, gap + steps + 1)),

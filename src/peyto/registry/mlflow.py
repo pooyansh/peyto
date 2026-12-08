@@ -306,7 +306,9 @@ class MlflowRegistry:
             raise VersionNotFound(f"unknown model {name!r}")
         return tuple(self._to_version(mv, aliases) for mv in sorted(found, key=_number))
 
-    def load(self, name: str, version: int) -> LoadedModel:
+    def load(
+        self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
+    ) -> LoadedModel:
         """Download the version's artifacts and restore its forecaster (cached)."""
         key = (name, version)
         with self._cache_lock:
@@ -319,12 +321,14 @@ class MlflowRegistry:
                 cached = self._cache.get(key)
             if cached is not None:
                 return cached
-            loaded = self._download_and_load(name, version)
+            loaded = self._download_and_load(name, version, plugins)
             with self._cache_lock:
                 self._cache[key] = loaded
             return loaded
 
-    def _download_and_load(self, name: str, version: int) -> LoadedModel:
+    def _download_and_load(
+        self, name: str, version: int, plugins: Mapping[str, type[Any]] | None
+    ) -> LoadedModel:
         info = self.get_version(name, version)
         mv = self._get_mv(name, version)
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -337,6 +341,7 @@ class MlflowRegistry:
                 str(local / "artifacts" / "model_dir"),
                 artifact,
                 image_tag=info.tags.get("image_tag"),
+                plugins=plugins,
             )
         except BaseException:
             shutil.rmtree(dest, ignore_errors=True)

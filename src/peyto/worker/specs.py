@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import psycopg
@@ -29,13 +30,19 @@ def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec
     return spec, grid, stored.version
 
 
-def plugin_class(spec: ForecastSpec) -> type[Forecaster]:
+def plugin_class(
+    spec: ForecastSpec, plugins: Mapping[str, type[Forecaster]] | None = None
+) -> type[Forecaster]:
     """The installed plugin class the spec asks for.
+
+    Args:
+        spec: The spec naming the plugin.
+        plugins: Installed plugins by name; defaults to :func:`discover_plugins`.
 
     Raises:
         LookupError: If the plugin is not installed in this image.
     """
-    installed = discover_plugins()
+    installed = discover_plugins() if plugins is None else plugins
     cls = installed.get(spec.model.plugin)
     if cls is None:
         raise LookupError(f"plugin {spec.model.plugin!r} is not installed in this image")

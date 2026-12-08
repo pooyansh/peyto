@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -154,3 +155,39 @@ def test_run_exits_when_idle_after_draining(
     ctx = _ctx(postgres_container, tmp_path, "exp_role")
     run(ctx, "experiment", stop=threading.Event(), poll=0.01, exit_when_idle=True)
     assert [_job(db, i)["state"] for i in ids] == ["SUCCEEDED", "SUCCEEDED"]
+
+
+def test_run_once_leaves_a_passed_connection_open(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+) -> None:
+    job_id = insert_job(db["api"], kind="materialize", queue="experiment", spec_name=None)
+    ctx = _ctx(postgres_container, tmp_path, "exp_role")
+    with ctx.connect() as conn:
+        assert run_once(ctx, "experiment", conn) is True
+        assert not conn.closed
+        assert run_once(ctx, "experiment", conn) is False
+    assert _job(db, job_id)["state"] == "SUCCEEDED"
+
+
+def test_run_reconnects_after_a_database_connection_error(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+) -> None:
+    job_id = insert_job(db["api"], kind="materialize", queue="experiment", spec_name=None)
+    real = _ctx(postgres_container, tmp_path, "exp_role")
+    attempts: list[int] = []
+
+    def flaky() -> psycopg.Connection[Any]:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("database down")
+        return real.connect()  # type: ignore[no-any-return]
+
+    ctx = dataclasses.replace(real, connect=flaky)
+    run(ctx, "experiment", stop=threading.Event(), poll=0.01, exit_when_idle=True)
+    assert _job(db, job_id)["state"] == "SUCCEEDED"

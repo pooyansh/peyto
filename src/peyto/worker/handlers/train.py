@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,7 +34,6 @@ log = logging.getLogger(__name__)
 FEAST_REPO_SHA_NONE = "none"
 DEV_IMAGE_TAG = "dev"
 STRATEGIES = ("full", "incremental")
-_conformance_cache: dict[tuple[str, str], bool] = {}
 
 _EVIDENCE_SQL = (
     "SELECT b.job_id, b.metrics FROM forecast.backtests b"
@@ -49,12 +49,10 @@ class _Evidence:
     metrics: dict[str, float]
 
 
+@functools.cache
 def _conformance_passed(cls: type[Forecaster]) -> bool:
-    """Run CMP-1 once per plugin class and version in this process."""
-    key = (cls.name, cls.version)
-    if key not in _conformance_cache:
-        _conformance_cache[key] = run_conformance(cls).ok
-    return _conformance_cache[key]
+    """Run CMP-1 once per plugin class in this process."""
+    return run_conformance(cls).ok
 
 
 def _find_evidence(

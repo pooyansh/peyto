@@ -9,7 +9,7 @@ from typing import Any
 import psycopg
 import pyarrow as pa
 
-from peyto.features.port import OBSERVATION_SCHEMA
+from peyto.features.port import observation_table
 
 __all__ = ["PostgresFeatureSource", "load_observations"]
 
@@ -54,16 +54,8 @@ class PostgresFeatureSource:
         with self._conn.cursor() as cur:
             cur.execute(_HISTORY_SQL.format(series_clause=clause), params)
             rows = cur.fetchall()
-        if not rows:
-            return OBSERVATION_SCHEMA.empty_table()
-        return pa.table(
-            {
-                "series_id": [r[0] for r in rows],
-                "ds": [r[1] for r in rows],
-                "y": [r[2] for r in rows],
-            },
-            schema=OBSERVATION_SCHEMA,
-        )
+        series_id, ds, y = zip(*rows, strict=True) if rows else ((), (), ())
+        return observation_table(series_id, ds, y)
 
     def series(self, dataset: str, *, as_of: datetime) -> tuple[str, ...]:
         """See FeatureSource.series."""

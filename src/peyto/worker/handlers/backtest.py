@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from psycopg.types.json import Jsonb
 
-from peyto.contracts import Forecaster
+from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
@@ -27,16 +27,12 @@ from peyto.worker.specs import build_plugin, fit_model, load_job_spec, plugin_cl
 
 __all__ = ["handle_backtest"]
 
-log = logging.getLogger(__name__)
-
 BENCHMARK_PLUGIN = "seasonal_naive"
 DEFAULT_SEASON = 1
-CELL_BATCH = 5000
 
-_CELL_SQL = (
-    "INSERT INTO forecast.backtest_cells"
-    " (job_id, attempt, scored, origin, series_id, ds, h, y, yhat, abs_err)"
-    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+_CELL_COPY = (
+    "COPY forecast.backtest_cells"
+    " (job_id, attempt, scored, origin, series_id, ds, h, y, yhat, abs_err) FROM STDIN"
 )
 _BACKTEST_SQL = (
     "INSERT INTO forecast.backtests (job_id, attempt, spec, spec_version, config_hash, plugin,"
@@ -45,18 +41,22 @@ _BACKTEST_SQL = (
 )
 
 
-def _predict_candidate(cls: type[Forecaster], spec: ForecastSpec, inputs: Any) -> pa.Table:
+def _predict_candidate(
+    cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs
+) -> pa.Table:
     return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
 
 
-def _predict_benchmark(spec: ForecastSpec, inputs: Any) -> pa.Table:
-    cls = discover_plugins()[BENCHMARK_PLUGIN]
+def _predict_benchmark(
+    benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs
+) -> pa.Table:
     season = spec.model.params.get("season_length", DEFAULT_SEASON)
-    model = build_plugin(cls, {"season_length": season})
+    model = build_plugin(benchmark, {"season_length": season})
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
 
-def _last_observed(ctx: WorkerContext, spec: ForecastSpec, lease: Lease) -> datetime:
+def _read_history(ctx: WorkerContext, spec: ForecastSpec, lease: Lease) -> pa.Table:
+    """The job's one feature read: all history known at ``as_of`` up to the job's origin."""
     history = ctx.features.history(
         spec.data.target.feature_view,
         start=None,
@@ -65,25 +65,23 @@ def _last_observed(ctx: WorkerContext, spec: ForecastSpec, lease: Lease) -> date
     )
     if history.num_rows == 0:
         raise ValueError("no observations known at the job's as_of")
-    last: datetime = pc.max(history["ds"]).as_py()
-    return last
+    return history
 
 
-def _cell_rows(lease: Lease, scored: str, cells: pa.Table) -> list[tuple[Any, ...]]:
-    data = cells.to_pydict()
-    return [
-        (lease.job.id, lease.attempt, scored, o, sid, ds, h, y, mean, err)
-        for sid, o, ds, h, y, mean, err in zip(
-            data["series_id"],
-            data["origin"],
-            data["ds"],
-            data["h"],
-            data["y"],
-            data["mean"],
-            data["abs_err"],
-            strict=True,
-        )
-    ]
+def _between(table: pa.Table, first: datetime, last: datetime) -> pa.Table:
+    """Rows with ``first <= ds <= last``."""
+    ds = table["ds"]
+    keep = pc.and_(
+        pc.greater_equal(ds, pa.scalar(first, TS_UTC)), pc.less_equal(ds, pa.scalar(last, TS_UTC))
+    )
+    return table.filter(keep)
+
+
+def _cell_rows(lease: Lease, scored: str, cells: pa.Table) -> Iterator[tuple[Any, ...]]:
+    columns = [cells[c].to_pylist() for c in ("series_id", "origin", "ds", "h", "y", "mean")]
+    errors = cells["abs_err"].to_pylist()
+    for sid, origin, ds, h, y, mean, err in zip(*columns, errors, strict=True):
+        yield (lease.job.id, lease.attempt, scored, origin, sid, ds, h, y, mean, err)
 
 
 def _store(
@@ -101,9 +99,9 @@ def _store(
 ) -> None:
     with conn.transaction(), conn.cursor() as cur:
         for label, cells in scored.items():
-            rows = _cell_rows(lease, label, cells)
-            for i in range(0, len(rows), CELL_BATCH):
-                cur.executemany(_CELL_SQL, rows[i : i + CELL_BATCH])
+            with cur.copy(_CELL_COPY) as copy:
+                for row in _cell_rows(lease, label, cells):
+                    copy.write_row(row)
         cur.execute(
             _BACKTEST_SQL,
             (
@@ -126,10 +124,13 @@ def _run_origins(
     ctx: WorkerContext,
     spec: ForecastSpec,
     grid: TimeGrid,
-    cls: type[Forecaster],
     lease: Lease,
     keeper: LeaseKeeper,
+    *,
+    history: pa.Table,
     origins: tuple[datetime, ...],
+    cls: type[Forecaster],
+    benchmark: type[Forecaster],
     champion: Forecaster | None,
 ) -> tuple[dict[str, list[pa.Table]], datetime, datetime]:
     forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
@@ -144,9 +145,10 @@ def _run_origins(
             as_of=lease.as_of,
             window=training_window(spec),
             require_fresh=False,
+            history=history,
         )
         forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
-        forecasts["benchmark"].append(_predict_benchmark(spec, inputs))
+        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs))
         if champion is not None:
             table = champion.predict(inputs, quantiles=spec.model.quantiles).table
             forecasts["champion"].append(table)
@@ -156,26 +158,49 @@ def _run_origins(
     return forecasts, first, last
 
 
+def _load_champion(
+    ctx: WorkerContext, name: str, plugins: Mapping[str, type[Forecaster]]
+) -> tuple[int | None, Forecaster | None]:
+    version = ctx.registry.resolve(name, ALIAS_CHAMPION)
+    if version is None:
+        return None, None
+    return version, ctx.registry.load(name, version, plugins=plugins).forecaster
+
+
 def handle_backtest(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
     """Score the model on walk-forward origins, store the cells and summary, finish SUCCEEDED.
 
     The benchmark is seasonal naive. The current champion (if any) is loaded and scored on
-    the same origins without refitting.
+    the same origins without refitting. Features are read once: the full history known at the
+    job's ``as_of`` (the origins depend on the last observation, so the read cannot be bounded
+    sooner); each origin's window and the actuals are slices of that one table.
     """
     spec, grid, spec_version = load_job_spec(conn, lease.job)
-    cls = plugin_class(spec)
+    plugins = discover_plugins()
+    cls = plugin_class(spec, plugins)
+    benchmark = plugins[BENCHMARK_PLUGIN]
     name = spec.metadata.name
-    origins = backtest_origins(spec, grid, _last_observed(ctx, spec, lease))
+    history = _read_history(ctx, spec, lease)
+    last_observed: datetime = pc.max(history["ds"]).as_py()
+    origins = backtest_origins(spec, grid, last_observed)
 
-    champion_version = ctx.registry.resolve(name, ALIAS_CHAMPION)
-    champion = ctx.registry.load(name, champion_version).forecaster if champion_version else None
-    forecasts, first, last = _run_origins(ctx, spec, grid, cls, lease, keeper, origins, champion)
-
-    actuals = ctx.features.history(
-        spec.data.target.feature_view, start=first, end=last, as_of=lease.as_of
+    champion_version, champion = _load_champion(ctx, name, plugins)
+    forecasts, first, last = _run_origins(
+        ctx,
+        spec,
+        grid,
+        lease,
+        keeper,
+        history=history,
+        origins=origins,
+        cls=cls,
+        benchmark=benchmark,
+        champion=champion,
     )
+
+    actuals = _between(history, first, last)
     scored = {
         label: score_forecasts(pa.concat_tables(tables), actuals)
         for label, tables in forecasts.items()
@@ -197,7 +222,7 @@ def handle_backtest(
         origins=origins,
         scored=scored,
         metrics=metrics,
-        champion_version=champion_version if champion is not None else None,
+        champion_version=champion_version,
         champion_metrics=champion_metrics,
     )
     queue = QueueClient(conn)

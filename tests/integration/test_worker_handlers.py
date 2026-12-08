@@ -183,6 +183,21 @@ def test_backtest_writes_cells_and_summary_and_succeeds(env: Env) -> None:
     assert manifest["backtest"]["origins"] == N_ORIGINS
 
 
+def test_backtest_reads_the_feature_source_once_per_job(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[Any] = []
+    original = env.features.history
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        reads.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.features, "history", counting)
+    env.backtest()
+    assert len(reads) == 1
+
+
 def test_backtest_scores_the_current_champion_without_refitting(env: Env, tmp_path: Path) -> None:
     version = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
     job_id = env.backtest()

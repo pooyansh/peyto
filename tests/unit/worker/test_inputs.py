@@ -121,6 +121,22 @@ def test_build_inputs_series_filter(
     assert set(inputs.history.column("series_id").to_pylist()) == {"s1"}
 
 
+@pytest.mark.parametrize("window", [None, 10])
+@pytest.mark.parametrize("series", [None, ["s1"]])
+def test_build_inputs_from_a_pre_read_history_matches_reading_the_source(
+    grid: TimeGrid,
+    source: InMemoryFeatureSource,
+    origin: datetime,
+    window: int | None,
+    series: list[str] | None,
+) -> None:
+    wide = source.history(DATASET, start=None, end=AS_OF, as_of=AS_OF)  # newer than the origin
+    direct = _build(grid, source, origin, window=window, series=series)
+    sliced = _build(grid, source, origin, window=window, series=series, history=wide)
+    assert sliced.history.equals(direct.history)
+    assert sliced.targets == direct.targets
+
+
 def _stale_source(grid: TimeGrid, origin: datetime) -> InMemoryFeatureSource:
     prev = previous_periods(grid, origin, 5)
     assert prev is not None
