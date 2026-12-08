@@ -45,6 +45,48 @@ promotion: { gate: { metric: skill_vs_snaive, min: 0.05, approval: required } }
 - **Publishing:** each (spec, origin) is published exactly once.
 - **Promotion:** a new model version reaches production only by passing a promotion gate. Every change is audited and can be rolled back.
 
+## Model plugins
+
+A model is a plain Python class that peyto finds through a package entry point. The platform gives it validated inputs and takes back a forecast table in a fixed shape. It never reaches into your training code, so a seasonal-naive baseline, a gradient-boosted model and a pretrained foundation model all run through the same queue, backtests and promotion gate.
+
+```python
+class MyModel:
+    name = "my_model"              # what a spec names in model.plugin
+    version = "1.0.0"
+    capabilities = Capabilities(   # what the model needs and can do
+        requires_fit=True, global_model=True, output="quantile", deterministic=True,
+        past_covariates=False, future_covariates=False, static_covariates=False,
+    )
+    params_schema = MyParams       # a pydantic model; validates the spec's model.params
+
+    def fit(self, inputs: ForecastInputs, *, seed=None) -> Self: ...
+    def predict(self, inputs: ForecastInputs, *, quantiles=(0.5,)) -> ForecastOutput: ...
+    def save(self, directory: str) -> ArtifactManifest: ...
+    @classmethod
+    def load(cls, directory: str, manifest: ArtifactManifest) -> Self: ...
+```
+
+```toml
+# your package's pyproject.toml
+[project.entry-points."peyto.models"]
+my_model = "my_package.model:MyModel"
+```
+
+The model never works with calendars or dates. `ForecastInputs` carries the history up to the origin as an Arrow table (`series_id`, `ds`, `y`), plus the exact target periods and their step numbers. Those come from the spec's time grid, so the same model runs unchanged on 10-minute bars or on market days with holidays. Inputs are checked on the way in: a history row after the origin is rejected, so a model cannot leak the future even by accident.
+
+`predict` returns one row per series and target: `series_id`, `origin`, `ds`, `h`, `mean` and one column per requested quantile (`q10`, `q50`, `q90`). Capabilities let the platform reject a spec the model can't serve when the spec is validated, rather than in a failed run. One example is a spec that asks for covariates the model doesn't read.
+
+The path from a new class to production:
+
+| Step | What happens |
+|---|---|
+| **Install** | The package goes into the worker image. Discovery refuses two packages that claim the same model name. |
+| **Conformance gate** | The model runs on synthetic data on a daily market grid and a 10-minute grid, with and without a forecast gap. The gate checks output shape, monotone quantiles, a lossless save/load round trip, determinism, that undeclared covariates are ignored, and edge cases such as all-zero or one-row series. |
+| **Backtest** | A worker runs a walk-forward backtest that scores the model against seasonal-naive and the current champion on the same origins. |
+| **Promotion** | If it clears the spec's gate and is approved, it becomes champion, and inference workers load it from the registry. |
+
+You can try a model on exactly the inputs production would see before any of this, from a notebook with `peyto.experiment` ([docs/experiment.md](docs/experiment.md)). The reference implementation is [`seasonal_naive`](src/peyto/plugins/seasonal_naive.py).
+
 ## Highlights
 
 - 🗄️ **Feature-store first.** Every model reads its inputs from one feature store, as of a point in time. A backtest therefore sees exactly what was known on that day and nothing later, so the accuracy you measure is the accuracy you get. Training and serving share the same feature definitions, and any past forecast can be rebuilt to explain what the model saw.
