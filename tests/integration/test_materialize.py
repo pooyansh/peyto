@@ -10,12 +10,16 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from api_job_support import job_row, run_manifest, worker_ctx
+from api_job_support import AT, job_row, run_manifest, spec_content, worker_ctx
 from feast import FeatureStore
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.features.factory import build_feature_source
 from peyto.features.feast import FeastFeatureSource
+from peyto.plugins.discovery import discover_plugins
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecStore
+from peyto.worker.handlers.materialize import online_windows
 from peyto.worker.loop import run_once
 
 Db = dict[str, psycopg.Connection[Any]]
@@ -28,7 +32,7 @@ def feast_source(
     feast_source_for: Callable[..., FeastFeatureSource], features_conns: Db
 ) -> FeastFeatureSource:
     features_conns["super"].execute("TRUNCATE features.target_values, online.peyto_target_values")
-    return feast_source_for("feature_reader")
+    return feast_source_for("feast_worker")
 
 
 def _put(conn: psycopg.Connection[Any], y: float) -> None:
@@ -167,3 +171,53 @@ def test_materialize_runs_as_the_narrowed_feast_worker_role(
     source.materialize(now - timedelta(minutes=20))
 
     assert _online_for(feast_store, "as_worker") == [3.0]
+
+
+def test_materialize_job_rebuilds_target_recent_with_the_largest_window_of_the_specs(
+    db: Db,
+    features_conns: Db,
+    insert_job: Callable[..., UUID],
+    postgres_container: PostgresContainer,
+    tmp_path: Path,
+    feast_source: FeastFeatureSource,
+    feast_store: FeatureStore,
+) -> None:
+    features_conns["super"].execute("TRUNCATE features.target_recent, online.peyto_target_recent")
+    names = []
+    for window in (6, 8):
+        content = spec_content(f"recent_{window}")
+        content["data"]["target"]["feature_view"] = "target_values"
+        content["data"]["features"]["history_window"] = window
+        SpecStore().register(
+            db["api"],
+            ForecastSpec.model_validate(content),
+            submitted_by="alice",
+            plugins=discover_plugins(),
+            at=AT,
+        )
+        names.append(content["metadata"]["name"])
+    now = datetime.now(UTC)
+    # The rebuild only reads the recent periods of the spec's grid (10 minutes), so the ten
+    # values sit on the ten-minute periods just before now.
+    newest = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
+    for day in range(10):
+        stamp = newest - timedelta(minutes=10 * (9 - day))
+        features_conns["loader"].execute(
+            "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
+            " VALUES ('w', %s, %s, %s)",
+            (stamp.isoformat(), float(day), now - timedelta(minutes=30)),
+        )
+
+    job = _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
+
+    # Specs left by other tests may share the dataset: L is the largest window of all of them.
+    longest = online_windows(db["super"])["target_values"]
+    assert longest >= 8
+    got = feast_store.get_online_features(
+        features=feast_store.get_feature_service("target_recent_online_v1"),
+        entity_rows=[{"entity_id": "w"}],
+    ).to_dict()
+    assert list(got["y_window"][0]) == [float(v) for v in range(10)][-longest:]
+    assert run_manifest(db["super"], job)["target_recent_rows"] == {"target_values": 1}
+    db["super"].execute("DELETE FROM core.spec_versions WHERE spec_name = ANY(%s)", (names,))
+    db["super"].execute("DELETE FROM core.specs WHERE name = ANY(%s)", (names,))

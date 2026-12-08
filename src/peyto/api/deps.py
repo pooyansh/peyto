@@ -15,16 +15,21 @@ from peyto.registry import ModelRegistry
 
 __all__ = [
     "ADMIN",
+    "API_KEY_HEADER",
     "APPROVER",
     "MODELER",
+    "PRINCIPAL_SQL",
     "SERVICE",
     "VIEWER",
     "Principal",
+    "connect",
+    "connect_kwargs",
     "get_conn",
     "get_principal",
     "get_registry",
     "get_settings",
     "hash_key",
+    "principal_from_row",
     "require_role",
 ]
 
@@ -43,6 +48,9 @@ _SATISFIED_BY: dict[str, frozenset[str]] = {
 API_KEY_HEADER = "X-API-Key"
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 10_000
+PRINCIPAL_SQL = (
+    "SELECT principal, roles FROM core.api_keys WHERE key_sha256 = %s AND revoked_at IS NULL"
+)
 
 
 @dataclass(frozen=True)
@@ -79,14 +87,23 @@ def get_registry(request: Request) -> ModelRegistry:
     return registry
 
 
+def connect_kwargs() -> dict[str, Any]:
+    """``psycopg.connect`` keywords of the services' connections: timeouts, no autocommit."""
+    return {
+        "autocommit": False,
+        "connect_timeout": CONNECT_TIMEOUT_S,
+        "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+    }
+
+
 def connect(dsn: str) -> psycopg.Connection[Any]:
     """Open a short-lived non-autocommit connection with a statement timeout."""
-    return psycopg.connect(
-        dsn,
-        autocommit=False,
-        connect_timeout=CONNECT_TIMEOUT_S,
-        options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-    )
+    return psycopg.connect(dsn, **connect_kwargs())
+
+
+def principal_from_row(row: tuple[Any, ...]) -> Principal:
+    """The principal of a ``core.api_keys`` row (``PRINCIPAL_SQL``)."""
+    return Principal(name=row[0], roles=frozenset(row[1]))
 
 
 def get_conn(settings: ApiSettings = Depends(get_settings)) -> Iterator[psycopg.Connection[Any]]:
@@ -103,21 +120,23 @@ def get_principal(request: Request, conn: psycopg.Connection[Any] = Depends(get_
     key = request.headers.get(API_KEY_HEADER)
     row = None
     if key:
-        row = conn.execute(
-            "SELECT principal, roles FROM core.api_keys "
-            "WHERE key_sha256 = %s AND revoked_at IS NULL",
-            (hash_key(key),),
-        ).fetchone()
+        row = conn.execute(PRINCIPAL_SQL, (hash_key(key),)).fetchone()
         conn.rollback()
     if row is None:
         raise HTTPException(status_code=401, detail="missing or unknown API key")
-    return Principal(name=row[0], roles=frozenset(row[1]))
+    return principal_from_row(row)
 
 
-def require_role(*roles: str) -> Callable[[Principal], Principal]:
-    """Dependency factory: 403 unless the principal holds one of ``roles`` (admin always does)."""
+def require_role(
+    *roles: str, resolver: Callable[..., Principal] = get_principal
+) -> Callable[[Principal], Principal]:
+    """Dependency factory: 403 unless the principal holds one of ``roles`` (admin always does).
 
-    def check(principal: Principal = Depends(get_principal)) -> Principal:
+    ``resolver`` is the dependency that authenticates the caller (the API's per-request
+    connection by default; serve passes its pooled, cached one).
+    """
+
+    def check(principal: Principal = Depends(resolver)) -> Principal:
         if not principal.has_any(roles):
             raise HTTPException(
                 status_code=403, detail=f"requires one of the roles: {', '.join(roles)}"

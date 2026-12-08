@@ -11,13 +11,13 @@ import pytest
 from peyto.experiment import backtest_local, build_inputs, entity_frame, register
 from peyto.experiment.backtest import with_params
 from peyto.features import InMemoryFeatureSource
+from peyto.features.errors import StaleHistory
 from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
 from peyto.registry import FilesystemRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.testing.synthetic import default_grid, make_inputs
 from peyto.timegrid import TimeGrid, last_complete, previous_periods
-from peyto.worker.inputs import StaleHistory
 from peyto.worker.inputs import build_inputs as worker_build_inputs
 
 DATASET = "target_daily"

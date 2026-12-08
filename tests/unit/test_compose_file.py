@@ -17,10 +17,11 @@ DSN_VARS = {
     "worker-exp": "PEYTO_APP_DSN",
     "worker-inf": "PEYTO_APP_DSN",
     "console": "PEYTO_CONSOLE_DSN",
+    "serve": "PEYTO_SERVE_DSN",
 }
 EXPECTED_SERVICES = {
     "postgres", "feast-db", "migrate", "feast-apply", "mlflow", "api", "worker-exp", "worker-inf",
-    "console",
+    "console", "serve",
 }  # fmt: skip
 
 
@@ -54,6 +55,7 @@ def test_dsns_are_not_shared_and_use_distinct_roles(
         "worker-exp": "exp_role",
         "worker-inf": "inf_role",
         "console": "console_role",
+        "serve": "serve_role",
     }
 
 
@@ -67,6 +69,28 @@ def test_workers_never_get_the_api_role_and_read_features_separately(
     assert env["PEYTO_FEATURE_SOURCE"] == "feast"
     assert (env["FEAST_PG_HOST"], env["FEAST_PG_USER"]) == ("feast-db", "feast_worker")
     assert "@postgres:" in env["PEYTO_APP_DSN"]
+
+
+def test_serve_reads_features_as_its_own_read_only_login(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    env = _env(services["serve"])
+    assert (env["FEAST_PG_HOST"], env["FEAST_PG_USER"]) == ("feast-db", "feast_serve")
+    assert "@postgres:" in env["PEYTO_SERVE_DSN"]
+    assert "api_role" not in " ".join(env.values())
+    assert "PEYTO_API_DSN" not in env and "PEYTO_FEATURE_SOURCE" not in env
+    assert services["serve"]["ports"] == ["8001:8001"]
+    assert services["serve"]["command"][0] == "peyto-serve"
+    deps = services["serve"]["depends_on"]
+    assert deps["feast-apply"]["condition"] == "service_completed_successfully"
+
+
+def test_serve_is_opt_in_through_a_compose_profile(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    # It exits 2 without PEYTO_SERVE_SPECS, so a plain `docker compose up` must not start it.
+    assert services["serve"]["profiles"] == ["serve"]
+    assert all("profiles" not in svc for name, svc in services.items() if name != "serve")
 
 
 def test_workers_run_their_own_queue(services: dict[str, dict[str, Any]]) -> None:
@@ -113,7 +137,21 @@ def test_docker_compose_config_validates() -> None:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf"])
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
+def test_docker_compose_config_validates_with_the_serve_profile() -> None:
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("docker compose unavailable")
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(COMPOSE), "--profile", "serve", "config", "-q"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf", "serve"])
 def test_registry_env_is_shared_by_api_and_workers(
     services: dict[str, dict[str, Any]], name: str
 ) -> None:

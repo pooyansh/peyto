@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 peyto-console = "peyto.console.app:main"
 peyto-api = "peyto.api.app:main"
+peyto-serve = "peyto.serve.app:main"
 peyto-worker = "peyto.worker.cli:main"
 peyto-migrate = "peyto.migrate:main"
 peyto-feast-apply = "peyto.feast_repo.cli:main"
@@ -40,7 +41,7 @@ console = [
 ]
 api = [
     "fastapi>=0.115",
-    "psycopg[binary]>=3.2",
+    "psycopg[binary,pool]>=3.2",
     "uvicorn>=0.30",
 ]
 
@@ -58,7 +59,7 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "pyarrow-stubs>=20.0.0.20260819",
-    "psycopg[binary]>=3.2",
+    "psycopg[binary,pool]>=3.2",
     "testcontainers[postgres]>=4.15.0",
     "mlflow>=2.17",
     "fastapi>=0.115",

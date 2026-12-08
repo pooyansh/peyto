@@ -7,21 +7,27 @@ registry and each feature source (Postgres table, Feast), on a daily market grid
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import psycopg
 import pyarrow as pa
 import pytest
-from api_job_support import AT, scalar, spec_content, worker_ctx
+from api_fixtures import make_key
+from api_job_support import APP_DB, AT, scalar, spec_content, worker_ctx
+from fastapi.testclient import TestClient
 from feast import FeatureStore
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.api._gate_evidence import assemble_evidence
+from peyto.api.deps import connect_kwargs
+from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
 from peyto.features.postgres import (
     PostgresFeatureSource,
@@ -32,15 +38,24 @@ from peyto.jobqueue.chains import create_chain
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
 from peyto.promotion.gate import evaluate as gate_evaluate
-from peyto.registry import FilesystemRegistry, ReadOnlyRegistry
+from peyto.registry import (
+    FilesystemRegistry,
+    ReadOnlyRegistry,
+    RegistrationManifest,
+)
+from peyto.serve.app import create_app
+from peyto.serve.models import ModelCache, postgres_spec_loader
+from peyto.serve.requests_log import postgres_request_log
+from peyto.serve.settings import ServeSettings
 from peyto.specs.calendars import PostgresCalendarSource
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
 from peyto.testing.calendars import MARKET_HOLIDAYS, MARKET_TZ, weekdays
 from peyto.testing.synthetic import make_inputs
-from peyto.timegrid import CalendarGrid, FixedGrid, TimeGrid, last_complete
+from peyto.timegrid import CalendarGrid, FixedGrid, TimeGrid, last_complete, period_starting
 from peyto.timegrid.period import next_periods
 from peyto.worker.context import WorkerContext
+from peyto.worker.inputs import build_inputs
 from peyto.worker.loop import run_once
 
 pytestmark = pytest.mark.integration
@@ -53,6 +68,7 @@ N_SERIES = 3
 FIRST_DAY = date(2024, 1, 1)  # >= history_window (400) listed days before the origin
 LAST_DAY = date(2027, 6, 30)
 MAX_JOBS = 20
+QUANTILES = ("q10", "q50", "q90")
 
 
 @dataclass(frozen=True)
@@ -268,9 +284,13 @@ def _split_at_origin(table: pa.Table, origin: datetime) -> tuple[pa.Table, pa.Ta
     return table.filter(keep), table.filter([not k for k in keep])
 
 
-def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -> None:
+def _train_promote_publish(sl: Slice, upto_origin: pa.Table) -> Any:
+    """Load history up to the origin, then backtest, train, promote and publish the origin.
+
+    Returns:
+        The official materialize + predict chain.
+    """
     case, db = sl.case, sl.db
-    upto_origin, after = _split_at_origin(_history(sl, 1), sl.origin)
     sl.load(upto_origin)
 
     # experiment queue: backtest then train
@@ -311,6 +331,13 @@ def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -
     )
     assert sl.drain("inference", "inf_role") == 2
     assert sl.states(official.job_ids) == [("SUCCEEDED", None), ("SUCCEEDED", None)]
+    return official
+
+
+def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -> None:
+    case, db = sl.case, sl.db
+    upto_origin, after = _split_at_origin(_history(sl, 1), sl.origin)
+    official = _train_promote_publish(sl, upto_origin)
     published = sl.scalar(
         "SELECT count(*) FROM forecast.published WHERE spec = %s AND origin = %s",
         sl.name,
@@ -380,3 +407,206 @@ def test_slice_backtest_train_promote_predict_publish_and_late_data(sl: Slice) -
         .fetchall()
     )
     assert [h for (h,) in steps] == list(range(1, case.horizon + 1))
+
+
+# --- online serving parity (CMP-6): serve answers what the official batch run published ---
+
+
+@dataclass
+class Serving:
+    """A serve app wired to the slice's databases, registry and Feast store."""
+
+    client: TestClient
+    cache: ModelCache
+    registry: FilesystemRegistry
+    viewer: dict[str, str]
+    modeler: dict[str, str]
+    now: list[datetime]
+
+
+def _serving(sl: Slice, feast_dsn: Any, origin: datetime) -> Serving:
+    """Serve app with real auth, spec catalog, registry, online store and request log.
+
+    The clock is frozen at the instant the origin period becomes complete, so
+    ``last_complete(now)`` is the batch run's origin.
+    """
+    from peyto.feast_repo.config import repo_config
+
+    host = sl.container.get_container_host_ip()
+    port = int(sl.container.get_exposed_port(5432))
+    dsn = f"postgresql://serve_role@{host}:{port}/{APP_DB}"
+    period = period_starting(sl.grid, origin)
+    assert period is not None
+    now = [period.end + _delay(sl.case)]
+    registry = FilesystemRegistry(sl.tmp_path / "reg")
+    pool: ConnectionPool[Any] = ConnectionPool(
+        dsn, min_size=1, max_size=2, kwargs=connect_kwargs(), open=True
+    )
+    pool.wait()
+    cache = ModelCache(ReadOnlyRegistry(registry), (sl.name,), postgres_spec_loader(pool))
+    cache.refresh()
+    store = FeatureStore(config=repo_config(replace(feast_dsn, user="feast_serve")))
+    settings = ServeSettings(dsn=dsn, specs=(sl.name,))
+    app = create_app(
+        settings,
+        cache=cache,
+        online=FeastOnlineSource(store),
+        clock=lambda: now[0],
+        request_log=postgres_request_log(pool),
+    )
+    app.state.pool = pool  # the test owns the pool (TestClient does not run the lifespan)
+    return Serving(
+        TestClient(app),
+        cache,
+        registry,
+        {"X-API-Key": make_key(sl.db["api"], f"viewer-{sl.name}", ["viewer"])},
+        {"X-API-Key": make_key(sl.db["api"], f"modeler-{sl.name}", ["modeler"])},
+        now,
+    )
+
+
+def _published(sl: Slice) -> dict[tuple[str, int], dict[str, float]]:
+    with sl.db["super"].cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT series_id, h, yhat, q10, q50, q90 FROM forecast.forecasts"
+            " WHERE spec = %s AND origin = %s",
+            (sl.name, sl.origin),
+        )
+        return {(r["series_id"], r["h"]): r for r in cur.fetchall()}
+
+
+def _batch_rows(sl: Slice, registry: FilesystemRegistry) -> dict[tuple[str, int], dict[str, float]]:
+    """The batch predict path re-run in double precision (the published columns are float4)."""
+    spec = sl.spec
+    inputs = build_inputs(
+        spec,
+        sl.grid,
+        sl.features,
+        origin=sl.origin,
+        as_of=_official_as_of(sl),
+        window=spec.data.features.history_window,
+    )
+    output = registry.load(sl.name, 1).forecaster.predict(inputs, quantiles=spec.model.quantiles)
+    rows = output.table.to_pylist()
+    return {(r["series_id"], r["h"]): r for r in rows}
+
+
+def _assert_equals_published(sl: Slice, registry: FilesystemRegistry, body: dict[str, Any]) -> None:
+    """Online rows equal the batch forecast: to rtol 1e-9, and exactly what was published."""
+    published = _published(sl)
+    batch = _batch_rows(sl, registry)
+    assert len(body["rows"]) == len(published) == len(batch) == N_SERIES * sl.case.horizon
+    for row in body["rows"]:
+        key = (row["series_id"], row["h"])
+        values = {"mean": row["mean"], **row["quantiles"]}
+        stored = {"mean": published[key]["yhat"], **{q: published[key][q] for q in QUANTILES}}
+        for name, online in values.items():
+            assert online == pytest.approx(batch[key][name], rel=1e-9)
+            # Published columns are float4: the online double must round to the stored value.
+            assert np.float32(online) == np.float32(stored[name])
+
+
+def _official_as_of(sl: Slice) -> datetime:
+    row = (
+        sl.db["super"]
+        .execute(
+            "SELECT as_of FROM core.jobs WHERE spec_name = %s AND kind = 'predict' AND origin = %s",
+            (sl.name, sl.origin),
+        )
+        .fetchone()
+    )
+    assert row is not None
+    as_of: datetime = row[0]
+    return as_of
+
+
+@pytest.fixture
+def served(sl: Slice, feast_dsn: Any) -> Serving:
+    if sl.source != "feast":
+        pytest.skip("online serving reads the Feast online store")
+    upto_origin, _ = _split_at_origin(_history(sl, 1), sl.origin)
+    _train_promote_publish(sl, upto_origin)
+    # Rebuild target_recent and materialize at the predict job's as_of A.
+    sl.features.materialize(_official_as_of(sl), windows={DATASETS["feast"]: 400})
+    return _serving(sl, feast_dsn, sl.origin)
+
+
+def _forecast(served: Serving, sl: Slice, **extra: Any) -> Any:
+    headers = served.modeler if "model_version" in extra else served.viewer
+    body = {"spec": sl.name, "series": [f"s{i}" for i in range(N_SERIES)], **extra}
+    return served.client.post("/v1/online/forecast", json=body, headers=headers)
+
+
+def test_online_forecast_equals_the_published_batch_forecast(sl: Slice, served: Serving) -> None:
+    got = _forecast(served, sl)
+
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["model_version"] == 1 and body["stale"] is False
+    assert datetime.fromisoformat(body["origin"]) == sl.origin
+    _assert_equals_published(sl, served.registry, body)
+    logged = (
+        sl.db["super"]
+        .execute(
+            "SELECT model_version, origin, series_ids FROM forecast.online_requests"
+            " WHERE spec = %s",
+            (sl.name,),
+        )
+        .fetchall()
+    )
+    assert logged == [(1, sl.origin, ["s0", "s1", "s2"])]
+
+
+def test_online_forecast_is_stale_once_the_clock_moves_past_the_loaded_history(
+    sl: Slice, served: Serving
+) -> None:
+    served.now[0] = next_periods(sl.grid, sl.origin, 1)[0].end + _delay(sl.case)
+
+    assert _forecast(served, sl).status_code == 409
+    late = _forecast(served, sl, allow_stale=True)
+    assert late.status_code == 200 and late.json()["stale"] is True
+    _assert_equals_published(sl, served.registry, late.json())
+
+
+def test_a_champion_promoted_mid_flight_is_served_after_one_refresh(
+    sl: Slice, served: Serving
+) -> None:
+    assert _forecast(served, sl).json()["model_version"] == 1
+
+    # Register an identical second version and make it champion.
+    loaded = served.registry.load(sl.name, 1)
+    model_dir = sl.tmp_path / "v2"
+    artifact = loaded.forecaster.save(str(model_dir))
+    manifest = RegistrationManifest(
+        run_id="e2e-v2",
+        spec_name=sl.name,
+        spec_version=1,
+        spec_hash="h",
+        plugin=sl.case.plugin,
+        plugin_version="0.1.0",
+        feast_repo_sha="sha",
+        image_tag="img:e2e",
+    )
+    v2 = served.registry.register(sl.name, str(model_dir), artifact, manifest, {})
+    served.registry.set_alias(sl.name, "previous_champion", 1)  # what a promotion records
+    served.registry.set_alias(sl.name, "champion", v2)
+
+    assert _forecast(served, sl).json()["model_version"] == 1  # nothing swapped yet
+    served.cache.refresh()  # one refresh interval later
+    after = _forecast(served, sl)
+    assert after.json()["model_version"] == v2
+    _assert_equals_published(sl, served.registry, after.json())
+    # The previous champion is still servable by version (modeler role) and unchanged.
+    previous = _forecast(served, sl, model_version=1)
+    assert previous.json()["model_version"] == 1
+    _assert_equals_published(sl, served.registry, previous.json())
+    unloaded = _forecast(served, sl, model_version=99)
+    assert unloaded.status_code == 409 and unloaded.json()["detail"]["allowed"] == [1, v2]
+    # model_version is a modeler privilege.
+    as_viewer = served.client.post(
+        "/v1/online/forecast",
+        json={"spec": sl.name, "series": ["s0"], "model_version": 1},
+        headers=served.viewer,
+    )
+    assert as_viewer.status_code == 403
+    assert served.client.post("/v1/online/forecast", json={}).status_code == 401

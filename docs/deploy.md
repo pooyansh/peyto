@@ -2,7 +2,8 @@
 
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
 `mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
-`api` (:8000), `worker-exp`, `worker-inf` and `console` (:8002). One image serves every peyto
+`api` (:8000), `worker-exp`, `worker-inf` and `console` (:8002); `serve` (:8001) is optional and
+starts only with `--profile serve` (see Online serving). One image serves every peyto
 service; only the command differs.
 
 ## Migrations
@@ -20,6 +21,7 @@ The `migrate` service uses a superuser DSN for both databases; run it before upg
 | api | `PEYTO_API_DSN` | `api_role` |
 | worker-exp | `PEYTO_APP_DSN`, `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | `exp_role`, `feast_worker` |
 | worker-inf | `PEYTO_APP_DSN`, `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | `inf_role`, `feast_worker` |
+| serve | `PEYTO_SERVE_DSN`, `FEAST_PG_*` | `serve_role`, `feast_serve` |
 | console | `PEYTO_CONSOLE_DSN` | `console_role` |
 | feast-apply | `FEAST_PG_*` | `feast` |
 | migrate | `PEYTO_MIGRATE_APP_DSN`, `PEYTO_MIGRATE_FEATURES_DSN` | superuser |
@@ -50,20 +52,54 @@ before the end of the last run and re-upserts the latest value per key. A loader
 set `event_timestamp` no older than its commit time minus that overlap, or the row never reaches
 the online store.
 
+## Online serving (serve, :8001)
+
+`peyto-serve` answers `POST /v1/online/forecast` with the registry's `@champion` and the
+online store. It needs the same API keys as the API (`X-API-Key`; any role may read, a request
+that sets `model_version` needs the `modeler` role). Settings:
+
+| Variable | Meaning |
+|---|---|
+| `PEYTO_SERVE_DSN` | platform Postgres as `serve_role` (reads keys, specs, calendars and forecasts; inserts `forecast.online_requests`, nothing else) |
+| `PEYTO_SERVE_SPECS` | comma-separated spec names to serve (required; the compose file passes it through from the environment) |
+| `PEYTO_SERVE_PRELOAD` | `spec=version` pairs to keep loaded besides the champion and the previous champion |
+| `PEYTO_SERVE_MAX_SERIES` | most series per request, default 100 (413 above it) |
+| `PEYTO_SERVE_REFRESH_SECONDS` | how often aliases are re-resolved and specs reloaded, default 60 |
+| `FEAST_PG_*` | the online store and registry, logged in as `feast_serve` (SELECT only) |
+| `PEYTO_REGISTRY`, `MLFLOW_TRACKING_URI` | the registry, read-only, as for the API and workers |
+
+serve starts after `feast-apply`. It holds at most three versions per spec and swaps them
+atomically after a refresh, so a champion promoted while it runs is served within
+`PEYTO_SERVE_REFRESH_SECONDS` and no response mixes versions. `GET /readyz` is 200 only when
+every served spec has a champion loaded and the online store answers; `GET /healthz` is
+liveness. Online answers need a fresh `target_recent`: the `materialize` step rebuilds it every
+period, and a request whose history ends before the origin is 409 unless `allow_stale` is set.
+
+serve is under the compose profile `serve`: a plain `docker compose up` does not start it (it
+exits with status 2 without `PEYTO_SERVE_SPECS`). Start the stack with it using
+`PEYTO_SERVE_SPECS=entity_daily docker compose --profile serve up`.
+
+serve keeps a small connection pool to the platform database. API keys are looked up through
+it and cached per key for 30 seconds, so a revoked key can still be used for up to 30 seconds.
+The request log is written after the response is sent. Specs and their grids are reloaded with
+the models every `PEYTO_SERVE_REFRESH_SECONDS`, so a response always pairs one spec version with
+its model. `overrides` in the request body are not supported yet and answer 422.
+
+
 ## Registry settings
 
-The API and both workers read the registry location from the same variables:
+The API, serve and both workers read the registry location from the same variables:
 `PEYTO_REGISTRY` (`filesystem` or `mlflow`, default `filesystem`), `PEYTO_REGISTRY_ROOT`
 (required for `filesystem`), `MLFLOW_TRACKING_URI` (required for `mlflow`) and the optional
 `MLFLOW_REGISTRY_URI` and `PEYTO_MLFLOW_ARTIFACT_ROOT`. The inference worker wraps the registry
 read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
-`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `worker-exp` and `worker-inf`.
+`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf`.
 
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.
 In production, remove that, set a password for every login role
 (`ALTER ROLE api_role PASSWORD ...`, likewise `exp_role`, `inf_role`, `console_role`,
-`feature_reader`, `feature_loader`, `feast`, `feast_worker`), put it in that service's DSN, and keep the databases off
+`feature_reader`, `feature_loader`, `feast`, `feast_worker`, `feast_serve`, `serve_role`), put it in that service's DSN, and keep the databases off
 public networks. The MLflow service installs `psycopg2-binary` at start for convenience; bake a
 pinned image for production.

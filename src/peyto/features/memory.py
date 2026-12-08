@@ -69,6 +69,12 @@ class InMemoryFeatureSource:
             )
         )
 
-    def materialize(self, end: datetime) -> Mapping[str, Any]:
+    def materialize(
+        self,
+        end: datetime,
+        *,
+        windows: Mapping[str, int] | None = None,
+        since: Mapping[str, datetime] | None = None,
+    ) -> Mapping[str, Any]:
         """See FeatureSource.materialize: nothing to do for a plain source."""
         return {"materialize": "noop: plain feature source"}

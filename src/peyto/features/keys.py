@@ -9,7 +9,10 @@ from datetime import datetime
 
 from peyto.timegrid import to_utc
 
-__all__ = ["parse_target_key", "target_key"]
+__all__ = ["RECENT_VIEW", "parse_target_key", "target_key"]
+
+# The Feast view that serves a window of recent history online (spec ``history.feature_view``).
+RECENT_VIEW = "target_recent"
 
 
 def target_key(start: datetime) -> str:

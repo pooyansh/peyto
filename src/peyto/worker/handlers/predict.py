@@ -11,6 +11,7 @@ import psycopg
 import pyarrow.compute as pc
 
 from peyto.contracts import Forecaster, ForecastInputs, ForecastOutput
+from peyto.features.errors import StaleHistory
 from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.plugins.discovery import discover_plugins
@@ -25,7 +26,7 @@ from peyto.registry import PluginNotInstalled, VersionNotFound, runnable
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
 from peyto.worker.context import WorkerContext
-from peyto.worker.inputs import StaleHistory, build_inputs
+from peyto.worker.inputs import build_inputs
 from peyto.worker.output import sanity_check, to_rows
 from peyto.worker.specs import load_job_spec
 
