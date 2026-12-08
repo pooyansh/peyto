@@ -72,3 +72,29 @@ def test_materialize_incremental_serves_latest_value_online(
         entity_rows=[{"entity_id": ENTITY, "target_ts": PERIOD}],
     ).to_dict()
     assert online["y"] == [2.0]
+
+
+def test_reapply_without_teardown_keeps_one_copy_of_each_object(store: FeatureStore) -> None:
+    # What the feast-apply service does on every `compose up`.
+    from peyto.feast_repo import apply_repo
+
+    apply_repo(store)
+    apply_repo(store)
+    assert [v.name for v in store.list_feature_views()] == ["target_values"]
+    assert [s.name for s in store.list_feature_services()] == ["target_values_v1"]
+    assert sorted(e.name for e in store.list_entities()) == ["entity_id", "target_ts"]
+
+
+def test_feast_apply_cli_is_idempotent_and_reports_missing_settings(
+    feast_dsn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.feast_repo.cli import main
+
+    monkeypatch.setenv("FEAST_PG_HOST", feast_dsn.host)
+    monkeypatch.setenv("FEAST_PG_PORT", str(feast_dsn.port))
+    monkeypatch.setenv("FEAST_PG_DB", feast_dsn.database)
+    monkeypatch.setenv("FEAST_PG_USER", feast_dsn.user)
+    assert main() == 0
+    assert main() == 0
+    monkeypatch.delenv("FEAST_PG_HOST")
+    assert main() == 2
