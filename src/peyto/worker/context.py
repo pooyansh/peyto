@@ -12,6 +12,7 @@ import psycopg
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper
+from peyto.monitor import MetricsSink
 from peyto.registry import ModelRegistry
 
 __all__ = ["Handler", "WorkerContext"]
@@ -28,6 +29,7 @@ class WorkerContext:
         image_tag: Container image tag, recorded in manifests.
         workdir: Scratch directory for model artifacts.
         worker_id: Identity used in the lease token.
+        sink: Monitoring output (the ``monitoring`` queue's handlers); None elsewhere.
     """
 
     connect: Callable[[], psycopg.Connection[Any]]
@@ -36,6 +38,7 @@ class WorkerContext:
     image_tag: str | None
     workdir: Path
     worker_id: str
+    sink: MetricsSink | None = None
 
 
 Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]
