@@ -491,3 +491,49 @@ def test_adhoc_requires_model_version(db: Db, daily_grid: CalendarGrid) -> None:
             purpose="adhoc",
         )
     assert _count(db, "core.chains") == 0
+
+
+def test_a_chain_with_its_own_keys_and_step_payloads(db: Db, ten_min_grid: FixedGrid) -> None:
+    payload = {"window": "20d", "rule": "r"}
+    kwargs: dict[str, Any] = {
+        "spec_name": "s",
+        "steps": {"backtest": payload, "train": {**payload, "last": 1}},
+        "grid": ten_min_grid,
+        "data_lag": LAG_2M,
+        "origin": datetime(2026, 12, 8, 10, 10, tzinfo=UTC),
+        "purpose": "adhoc",
+        "submitted_by": "system:test",
+        "chain_key": "retrain:s:r:1",
+        "job_keys": {"backtest": "retrain:s:r:1:backtest", "train": "retrain:s:r:1:train"},
+        "spec_version": 3,
+    }
+    res = create_chain(db["api"], **kwargs)
+    assert res.created
+    backtest, train = (_job(db, job_id) for job_id in res.job_ids)
+    assert _chain(db, res.chain_id)["idempotency_key"] == "retrain:s:r:1"
+    assert _chain(db, res.chain_id)["steps"] == ["backtest", "train"]
+    assert (backtest["idempotency_key"], train["idempotency_key"]) == (
+        "retrain:s:r:1:backtest",
+        "retrain:s:r:1:train",
+    )
+    assert backtest["payload"] == payload and train["payload"] == {**payload, "last": 1}
+    assert train["depends_on"] == [backtest["id"]]
+    assert backtest["spec_version"] == train["spec_version"] == 3
+    assert backtest["model_version"] is None  # an own-keyed adhoc chain needs no model version
+    again = create_chain(db["api"], **kwargs)
+    assert (again.created, again.job_ids) == (False, res.job_ids)
+
+
+def test_job_keys_must_name_exactly_the_steps(db: Db, ten_min_grid: FixedGrid) -> None:
+    with pytest.raises(ValueError, match="job_keys"):
+        create_chain(
+            db["api"],
+            spec_name="s",
+            steps=["backtest", "train"],
+            grid=ten_min_grid,
+            data_lag=LAG_2M,
+            origin=datetime(2026, 12, 8, 10, 10, tzinfo=UTC),
+            purpose="adhoc",
+            chain_key="k",
+            job_keys={"backtest": "k:backtest"},
+        )

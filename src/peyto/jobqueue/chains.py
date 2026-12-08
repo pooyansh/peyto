@@ -65,7 +65,7 @@ def create_chain(
     conn: psycopg.Connection[Any],
     *,
     spec_name: str,
-    steps: Sequence[str],
+    steps: Sequence[str] | Mapping[str, Mapping[str, Any]],
     grid: TimeGrid,
     data_lag: timedelta,
     scheduled_at: datetime | None = None,
@@ -75,8 +75,8 @@ def create_chain(
     model_version: int | None = None,
     trigger: str | None = None,
     chain_key: str | None = None,
+    job_keys: Mapping[str, str] | None = None,
     spec_version: int | None = None,
-    step_payloads: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -91,17 +91,21 @@ def create_chain(
     ``attempt_base = attempts`` and ``deferrals = 0`` — a fresh budget of exactly
     ``max_attempts`` while attempt numbers (fencing tokens) keep increasing.
 
-    ``chain_key`` replaces the derived chain key (and gives each job the key
-    ``<chain_key>:<step>``) for chains with their own identity, such as a decay retrain,
-    which has no model version yet; ``spec_version`` pins the spec version the jobs run
-    against and ``step_payloads`` gives a step its job payload.
+    ``steps`` is a sequence of step names, or a mapping from step name to that step's job
+    payload (in step order). ``chain_key`` replaces the derived chain key, and ``job_keys``
+    (one idempotency key per step, computed by the caller) the derived job keys, for chains with
+    their own identity, such as a decay retrain, which has no model version yet;
+    ``spec_version`` pins the spec version the jobs run against.
 
     Raises:
         ValueError: If neither/both of scheduled_at/origin are given, steps are empty
             or unknown, the purpose is not official/adhoc/shadow, adhoc/shadow lacks
-            model_version (and has no ``chain_key``), or a materialize step lacks trigger.
+            model_version (and has no ``chain_key``), a materialize step lacks trigger, or
+            ``job_keys`` does not name exactly the steps.
         InvalidOriginError: If a submitted origin is not a period start of the grid.
     """
+    payloads: Mapping[str, Mapping[str, Any]] = steps if isinstance(steps, Mapping) else {}
+    steps = list(steps)
     if (scheduled_at is None) == (origin is None):
         raise ValueError("exactly one of scheduled_at or origin is required")
     if not steps:
@@ -115,6 +119,10 @@ def create_chain(
         raise ValueError(f"purpose {purpose!r} requires model_version")
     if "materialize" in steps and trigger is None:
         raise ValueError("a materialize step requires trigger")
+    if job_keys is not None and set(job_keys) != set(steps):
+        raise ValueError(
+            f"job_keys must name exactly the steps {list(steps)}, got {list(job_keys)}"
+        )
 
     if scheduled_at is not None:
         resolved = last_complete(grid, scheduled_at, data_lag).start
@@ -125,10 +133,18 @@ def create_chain(
         if not hit or hit[0].start != resolved:
             raise InvalidOriginError(f"{resolved.isoformat()} is not a period start of the grid")
 
-    own_key = chain_key is not None
     chain_key = chain_key or f"{purpose}:{spec_name}:{resolved.isoformat()}"
-    job_keys = [
-        _step_key(step, chain_key, own_key, purpose, spec_name, resolved, model_version, trigger)
+    keys = [
+        job_keys[step]
+        if job_keys is not None
+        else _default_job_key(
+            step,
+            purpose=purpose,
+            spec_name=spec_name,
+            origin=resolved,
+            model_version=model_version,
+            trigger=trigger,
+        )
         for step in steps
     ]
 
@@ -154,7 +170,7 @@ def create_chain(
             chain_id = row["id"]
 
         job_ids: list[UUID] = []
-        for step, key in zip(steps, job_keys, strict=True):
+        for step, key in zip(steps, keys, strict=True):
             kind, queue = STEP_TARGETS[step]
             cur.execute(
                 "INSERT INTO core.jobs"
@@ -175,7 +191,7 @@ def create_chain(
                     key,
                     submitted_by,
                     None if step == "materialize" else spec_version,
-                    Jsonb(dict((step_payloads or {}).get(step, {}))),
+                    Jsonb(dict(payloads.get(step, {}))),
                 ),
             )
             row = cur.fetchone()
@@ -204,18 +220,15 @@ def create_chain(
     return ChainResult(chain_id=chain_id, job_ids=tuple(job_ids), created=created)
 
 
-def _step_key(
+def _default_job_key(
     step: str,
-    chain_key: str,
-    own_key: bool,
+    *,
     purpose: str,
     spec_name: str,
     origin: datetime,
     model_version: int | None,
     trigger: str | None,
 ) -> str:
-    if own_key:
-        return f"{chain_key}:{step}"
     if step == "materialize":
         return job_key(purpose="materialize", scope=spec_name, trigger=trigger)
     return job_key(

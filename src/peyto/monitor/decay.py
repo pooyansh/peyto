@@ -325,22 +325,23 @@ class DecayRetrain:
         name, spec = loaded.name, loaded.spec
         origin = last_complete(loaded.grid, now, spec.time.data_lag).start
         payload = _train_payload(fired.rule, fired.last_origin)
+        chain_key = _chain_key(name, fired)
         with contextlib.closing(self._connect()) as actions:
             result = create_chain(
                 actions,
                 spec_name=name,
-                steps=["backtest", "train"],
+                # The same payload for both steps: the backtest that becomes the gate's
+                # evidence must use the window, strategy, budget and replay of the model
+                # being trained.
+                steps={"backtest": payload, "train": payload},
                 grid=loaded.grid,
                 data_lag=spec.time.data_lag,
                 origin=origin,
                 purpose="adhoc",
                 submitted_by=RETRAIN_SUBMITTER,
-                chain_key=_chain_key(name, fired),
+                chain_key=chain_key,
+                job_keys={"backtest": f"{chain_key}:backtest", "train": f"{chain_key}:train"},
                 spec_version=loaded.version,
-                # The same payload for both steps: the backtest that becomes the gate's
-                # evidence must use the window, strategy, budget and replay of the model
-                # being trained.
-                step_payloads={"backtest": payload, "train": payload},
             )
         self._record_triggered(conn, name, fired, result.chain_id, now)
         log.info("decay retrain %s/%s submitted: chain %s", name, fired.rule.name, result.chain_id)
