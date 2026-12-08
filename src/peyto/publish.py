@@ -23,7 +23,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from peyto.jobqueue.client import Lease
+from peyto.jobqueue.client import Lease, LeaseLost
 
 __all__ = [
     "PublishResult",
@@ -102,14 +102,17 @@ def create_staging(conn: psycopg.Connection[Any], lease: Lease) -> str | None:
     return None if value is None else str(value)
 
 
-def publish(conn: psycopg.Connection[Any], lease: Lease) -> PublishResult:
+def publish(conn: psycopg.Connection[Any], lease: Lease, *, strict: bool = False) -> PublishResult:
     """inf_role: fenced publish + finish in one transaction. Stop the keeper first.
 
     'published' finishes the job SUCCEEDED; 'already_published' and
     'spec_not_registered' finish it FAILED. 'lease_lost' means the token no longer
     matches: stop working — the job stays with whoever holds it now.
+
+    Raises:
+        LeaseLost: If the result is 'lease_lost' and ``strict`` is set.
     """
-    return cast(
+    result = cast(
         PublishResult,
         _scalar(
             conn,
@@ -117,6 +120,9 @@ def publish(conn: psycopg.Connection[Any], lease: Lease) -> PublishResult:
             (lease.job.id, lease.worker_id, lease.attempt),
         ),
     )
+    if strict and result == "lease_lost":
+        raise LeaseLost(f"publish refused: job={lease.job.id} attempt={lease.attempt}")
+    return result
 
 
 def discard_staging(conn: psycopg.Connection[Any], lease: Lease) -> bool:

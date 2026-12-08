@@ -12,15 +12,15 @@ import pyarrow.compute as pc
 from psycopg.types.json import Jsonb
 
 from peyto.contracts import Forecaster
-from peyto.jobqueue.client import Lease
+from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.metrics import score_forecasts, summarize
 from peyto.plugins.discovery import discover_plugins
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.timegrid import TimeGrid
-from peyto.worker.context import WorkerContext, record_manifest
-from peyto.worker.handlers._util import end_job, finite_metrics
+from peyto.worker.context import WorkerContext
+from peyto.worker.handlers._util import finite_metrics
 from peyto.worker.inputs import backtest_origins, build_inputs
 from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
 
@@ -204,8 +204,8 @@ def handle_backtest(
         champion_version=champion_version if champion is not None else None,
         champion_metrics=champion_metrics,
     )
-    record_manifest(
-        conn,
+    queue = QueueClient(conn)
+    queue.record_manifest(
         lease,
         {
             "backtest": {
@@ -216,5 +216,6 @@ def handle_backtest(
                 "champion_version": champion_version,
             }
         },
+        strict=True,
     )
-    end_job(conn, lease, "SUCCEEDED")
+    queue.finish(lease, "SUCCEEDED", strict=True)

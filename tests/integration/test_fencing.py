@@ -283,3 +283,22 @@ def test_context_manager_stops_thread(
     assert not threads[0].is_alive()  # __exit__ stopped and joined the thread
     keeper.stop()  # idempotent: a second stop is a no-op
     assert keeper.lost is False
+
+
+def test_strict_finish_and_manifest_raise_lease_lost_only_for_a_wrong_token(
+    db: Db, insert_job: Callable[..., UUID]
+) -> None:
+    insert_job(db["api"])
+    inf = QueueClient(db["inf"])
+    lease = inf.claim("inference", "w1")
+    assert lease is not None
+    impostor = Lease(lease.job, "w2", lease.attempt, lease.as_of)
+    with pytest.raises(LeaseLost, match="finish refused"):
+        inf.finish(impostor, "SUCCEEDED", strict=True)
+    with pytest.raises(LeaseLost, match="manifest refused"):
+        inf.record_manifest(impostor, {"k": 1}, strict=True)
+    assert inf.record_manifest(impostor, {"k": 1}) is False  # tolerant by default
+    assert inf.record_manifest(lease, {"k": 1}, strict=True) is True
+    assert inf.finish(lease, "SUCCEEDED", strict=True) is True
+    with pytest.raises(LeaseLost):
+        inf.finish(lease, "SUCCEEDED", strict=True)  # already finished: the fence refuses

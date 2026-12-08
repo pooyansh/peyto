@@ -15,15 +15,14 @@ from psycopg.rows import dict_row
 
 from peyto.conformance import run_conformance
 from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
-from peyto.jobqueue.client import Lease
+from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.registry import RegistrationManifest
 from peyto.retrain import StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
-from peyto.worker.context import WorkerContext, record_manifest
-from peyto.worker.handlers._util import end_job
+from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import build_inputs
 from peyto.worker.specs import build_plugin, load_job_spec, plugin_class
 
@@ -225,9 +224,10 @@ def handle_train(
     tags = _tags(cls, lease, cfg_hash, choice)
     for key, value in tags.items():
         ctx.registry.set_tag(name, version, key, value)
-    record_manifest(
-        conn,
+    queue = QueueClient(conn)
+    queue.record_manifest(
         lease,
         {"train": {"model_version": version, "strategy": choice.strategy, "tags": tags}},
+        strict=True,
     )
-    end_job(conn, lease, "SUCCEEDED")
+    queue.finish(lease, "SUCCEEDED", strict=True)

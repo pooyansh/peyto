@@ -3,7 +3,8 @@
 Every worker state change goes through the SECURITY DEFINER functions in
 ``020_queue_functions.sql``; this module is a thin typed wrapper. The lease token
 is ``(worker_id, attempts)`` — a False return means the token no longer matches
-(lease lost) and the caller must stop.
+(lease lost) and the caller must stop. Methods a worker drives take ``strict=True`` to raise
+``LeaseLost`` instead of returning False.
 """
 
 from __future__ import annotations
@@ -16,10 +17,15 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
-__all__ = ["DEFAULT_LEASE_SECONDS", "Job", "Lease", "QueueClient"]
+__all__ = ["DEFAULT_LEASE_SECONDS", "Job", "Lease", "LeaseLost", "QueueClient"]
 
 DEFAULT_LEASE_SECONDS = 120  # a RUNNING job whose heartbeat is older than this is reaped
+
+
+class LeaseLost(Exception):
+    """The lease token no longer matches: stop working, do not publish."""
 
 
 @dataclass(frozen=True)
@@ -76,6 +82,12 @@ class Lease:
     worker_id: str
     attempt: int
     as_of: datetime
+
+
+def _fenced(accepted: bool, strict: bool, action: str, lease: Lease) -> bool:
+    if strict and not accepted:
+        raise LeaseLost(f"{action} refused: job={lease.job.id} attempt={lease.attempt}")
+    return accepted
 
 
 class QueueClient:
@@ -135,20 +147,30 @@ class QueueClient:
         lease: Lease,
         state: Literal["SUCCEEDED", "FAILED", "CANCELLED"],
         error: str | None = None,
+        *,
+        strict: bool = False,
     ) -> bool:
-        """Fenced finish. FAILED/CANCELLED propagates UPSTREAM_FAILED downstream."""
-        return bool(
+        """Fenced finish. FAILED/CANCELLED propagates UPSTREAM_FAILED downstream.
+
+        Raises:
+            LeaseLost: If the fence refuses and ``strict`` is set (otherwise returns False).
+        """
+        done = bool(
             self._scalar(
                 "SELECT core.finish_job(%s, %s, %s, %s, %s)",
                 (lease.job.id, state, error, lease.worker_id, lease.attempt),
             )
         )
+        return _fenced(done, strict, "finish", lease)
 
     def defer(self, lease: Lease, *, delay_seconds: int, reason: str, deadline: datetime) -> bool:
         """Give the job back with a backoff (e.g. stale history); doesn't cost an attempt.
 
         Refused (False) once ``deadline`` has passed or when the job pins its as_of;
         the caller then finishes the job FAILED. The backoff is clamped to the deadline.
+
+        A lost lease is also a refusal; the queue cannot tell the two apart, so there is no
+        ``strict`` mode here: the strict ``finish`` that follows a refusal raises ``LeaseLost``.
         """
         return bool(
             self._scalar(
@@ -156,6 +178,22 @@ class QueueClient:
                 (lease.job.id, lease.worker_id, lease.attempt, delay_seconds, reason, deadline),
             )
         )
+
+    def record_manifest(
+        self, lease: Lease, manifest: Mapping[str, Any], *, strict: bool = False
+    ) -> bool:
+        """Merge ``manifest`` into this attempt's run row (fenced).
+
+        Raises:
+            LeaseLost: If the fence refuses and ``strict`` is set (otherwise returns False).
+        """
+        done = bool(
+            self._scalar(
+                "SELECT core.record_run_manifest(%s::uuid, %s, %s::int, %s)",
+                (lease.job.id, lease.worker_id, lease.attempt, Jsonb(dict(manifest))),
+            )
+        )
+        return _fenced(done, strict, "manifest", lease)
 
     def cancel(self, job_id: UUID) -> bool:
         """Cancel a PENDING job (api_role only); dependents become UPSTREAM_FAILED."""

@@ -8,11 +8,11 @@ from typing import Any
 
 import psycopg
 
-from peyto.jobqueue.client import Lease, QueueClient
-from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
+from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
+from peyto.jobqueue.lease import LeaseKeeper
 from peyto.publish import discard_staging
 from peyto.worker import handlers
-from peyto.worker.context import WorkerContext, record_manifest
+from peyto.worker.context import WorkerContext
 
 __all__ = ["run", "run_once"]
 
@@ -40,10 +40,10 @@ def _fail(conn: psycopg.Connection[Any], lease: Lease, message: str) -> None:
 def _dispatch(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
-    record_manifest(
-        conn,
+    QueueClient(conn).record_manifest(
         lease,
         {"worker": ctx.worker_id, "image_tag": ctx.image_tag, "kind": lease.job.kind},
+        strict=True,
     )
     handler = handlers.HANDLERS.get(lease.job.kind)
     if handler is None:

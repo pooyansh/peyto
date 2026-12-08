@@ -8,14 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-from psycopg.types.json import Jsonb
 
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
-from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
+from peyto.jobqueue.lease import LeaseKeeper
 from peyto.registry import ModelRegistry
 
-__all__ = ["Handler", "WorkerContext", "record_manifest"]
+__all__ = ["Handler", "WorkerContext"]
 
 
 @dataclass(frozen=True)
@@ -41,19 +40,3 @@ class WorkerContext:
 
 Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]
 """A handler must end the job itself: finish, defer, or publish."""
-
-
-def record_manifest(conn: psycopg.Connection[Any], lease: Lease, manifest: dict[str, Any]) -> None:
-    """Merge ``manifest`` into this attempt's run row (fenced).
-
-    Raises:
-        LeaseLost: If the fence refuses the write.
-    """
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT core.record_run_manifest(%s::uuid, %s, %s::int, %s)",
-            (lease.job.id, lease.worker_id, lease.attempt, Jsonb(manifest)),
-        )
-        row = cur.fetchone()
-    if not (row and row[0]):
-        raise LeaseLost(f"manifest refused: job={lease.job.id} attempt={lease.attempt}")

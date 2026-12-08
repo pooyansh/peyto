@@ -18,8 +18,7 @@ from peyto.publish import create_staging, discard_staging, insert_staged, publis
 from peyto.registry import PluginNotInstalled, VersionNotFound, runnable
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
-from peyto.worker.context import WorkerContext, record_manifest
-from peyto.worker.handlers._util import end_job
+from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import StaleHistory, build_inputs
 from peyto.worker.output import sanity_check, to_rows
 from peyto.worker.specs import load_job_spec
@@ -70,7 +69,9 @@ def _defer_or_fail(
         )
         if deferred:
             return
-    end_job(conn, lease, "FAILED", f"stale history: {', '.join(stale.stale)}")
+    QueueClient(conn).finish(
+        lease, "FAILED", f"stale history: {', '.join(stale.stale)}", strict=True
+    )
 
 
 def _n_series(inputs: ForecastInputs) -> int:
@@ -112,11 +113,9 @@ def _publish_official(
         insert_staged(conn, table, rows[i : i + INSERT_BATCH])
     keeper.check()
     keeper.stop()  # heartbeats must have ceased before publish
-    result = publish(conn, lease)
+    result = publish(conn, lease, strict=True)
     if result == "published":
         return
-    if result == "lease_lost":
-        raise LeaseLost(f"publish refused: job={lease.job.id} attempt={lease.attempt}")
     # already_published / spec_not_registered: publish already finished the job FAILED.
     log.warning("publish refused (%s): job=%s", result, lease.job.id)
     discard_staging(conn, lease)
@@ -125,7 +124,7 @@ def _publish_official(
 def _store_adhoc(conn: psycopg.Connection[Any], lease: Lease, rows: list[dict[str, Any]]) -> None:
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(_ADHOC_SQL, _adhoc_rows(rows, lease.job.purpose))
-    end_job(conn, lease, "SUCCEEDED")
+    QueueClient(conn).finish(lease, "SUCCEEDED", strict=True)
 
 
 def _forecast(
@@ -166,10 +165,10 @@ def handle_predict(
     """
     job = lease.job
     if job.model_version is None:
-        end_job(conn, lease, "FAILED", "no model version pinned")
+        QueueClient(conn).finish(lease, "FAILED", "no model version pinned", strict=True)
         return
     if job.origin is None:
-        end_job(conn, lease, "FAILED", "predict job has no origin")
+        QueueClient(conn).finish(lease, "FAILED", "predict job has no origin", strict=True)
         return
     spec, grid, _ = load_job_spec(conn, job)
     try:
@@ -188,7 +187,7 @@ def handle_predict(
     keeper.check()
     result = _forecast(ctx, conn, lease, spec, inputs, job.model_version)
     if isinstance(result, str):
-        end_job(conn, lease, "FAILED", result)
+        QueueClient(conn).finish(lease, "FAILED", result, strict=True)
         return
     rows = to_rows(
         result,
@@ -198,8 +197,8 @@ def handle_predict(
         attempt=lease.attempt,
         model_version=job.model_version,
     )
-    record_manifest(
-        conn, lease, {"predict": {"model_version": job.model_version, "rows": len(rows)}}
+    QueueClient(conn).record_manifest(
+        lease, {"predict": {"model_version": job.model_version, "rows": len(rows)}}, strict=True
     )
     if job.purpose == OFFICIAL:
         _publish_official(conn, lease, keeper, rows)

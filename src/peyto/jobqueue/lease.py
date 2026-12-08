@@ -18,13 +18,9 @@ from typing import Any, Self
 
 import psycopg
 
-from peyto.jobqueue.client import Lease, QueueClient
+from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 
 __all__ = ["LeaseKeeper", "LeaseLost"]
-
-
-class LeaseLost(Exception):
-    """The lease token no longer matches: stop working, do not publish."""
 
 
 class LeaseKeeper:

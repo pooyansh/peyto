@@ -7,9 +7,9 @@ from peyto.jobqueue.chains import (
     create_chain,
     derive_chain_status,
 )
-from peyto.jobqueue.client import Job, Lease, QueueClient
+from peyto.jobqueue.client import Job, Lease, LeaseLost, QueueClient
 from peyto.jobqueue.keys import job_key
-from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
+from peyto.jobqueue.lease import LeaseKeeper
 
 __all__ = [
     "STEP_TARGETS",
