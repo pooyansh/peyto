@@ -65,9 +65,9 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
         0 on success, ``EXIT_CHECKSUM`` if an applied file changed (nothing further is applied).
     """
     files = sorted(directory.glob("*.sql"))
-    conn.execute(TRACKING_DDL)
     conn.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY,))
     try:
+        conn.execute(TRACKING_DDL)  # under the lock: concurrent CREATE IF NOT EXISTS can collide
         applied = dict(
             conn.execute("SELECT name, sha256 FROM public.peyto_schema_migrations").fetchall()
         )
