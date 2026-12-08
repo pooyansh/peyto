@@ -139,6 +139,7 @@ peyto is in **early development**: the end-to-end pipeline runs (backtest, train
 | ✅ | Feast-backed feature store: point-in-time reads, incremental materialize | M7 |
 | ✅ | Online serving: low-latency forecasts from the champion and the online store, with the same numbers as batch | M8 |
 | 📋 | Monitoring, scheduler and lineage | M9–M10 |
+| 📋 | Cloud and Kubernetes deployment: AWS first, then Azure and GCP, with each compute unit deployed separately, a pluggable secrets manager, and `docker compose` kept for local runs | M12 |
 | 📋 | MCP server, so assistants and agents can query forecasts and request runs through the API's own keys and roles (FastMCP is one option) | M11 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
