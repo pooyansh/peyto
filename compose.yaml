@@ -90,8 +90,10 @@ services:
         mlflow server --host 0.0.0.0 --port 5000
         --backend-store-uri "$$MLFLOW_BACKEND_DSN"
         --artifacts-destination /mlartifacts --serve-artifacts
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000"
     environment:
-      MLFLOW_BACKEND_DSN: postgresql://postgres@postgres:5432/mlflow
+      # SQLAlchemy 2.1 defaults `postgresql://` to psycopg3; the image gets psycopg2-binary.
+      MLFLOW_BACKEND_DSN: postgresql+psycopg2://postgres@postgres:5432/mlflow
     volumes:
       - mlartifacts:/mlartifacts
     ports: ["5000:5000"]
