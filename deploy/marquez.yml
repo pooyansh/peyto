@@ -1,0 +1,30 @@
+# Marquez 0.51 server config for the compose stack. It is the image's marquez.dev.yml with the
+# database name, user and password read from the environment (the dev file hard-codes them) and
+# OpenSearch left out. Env names are the ones that release substitutes (${NAME:-default}).
+server:
+  applicationConnectors:
+  - type: http
+    port: ${MARQUEZ_PORT:-5000}
+    httpCompliance: RFC7230_LEGACY
+  adminConnectors:
+  - type: http
+    port: ${MARQUEZ_ADMIN_PORT:-5001}
+
+db:
+  driverClass: org.postgresql.Driver
+  url: jdbc:postgresql://${POSTGRES_HOST:-localhost}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-marquez}
+  user: ${POSTGRES_USER:-marquez}
+  password: ${POSTGRES_PASSWORD:-marquez}
+
+migrateOnStartup: true
+
+graphql:
+  enabled: false
+
+logging:
+  level: INFO
+  appenders:
+    - type: console
+
+search:
+  enabled: false

@@ -22,8 +22,10 @@ DSN_VARS = {
 }
 EXPECTED_SERVICES = {
     "postgres", "feast-db", "migrate", "feast-apply", "mlflow", "api", "worker-exp", "worker-inf",
-    "console", "serve", "monitor",
+    "console", "serve", "monitor", "marquez", "marquez-db", "marquez-web",
 }  # fmt: skip
+LINEAGE_EMITTERS = ("api", "worker-exp", "worker-inf", "monitor")
+OPT_IN_PROFILES = {"serve": ["serve"], "marquez-web": ["lineage-ui"]}
 
 
 @pytest.fixture(scope="module")
@@ -107,12 +109,48 @@ def test_monitor_runs_both_loops_with_its_own_login_and_read_only_online_access(
     assert any("monitoring.yaml" in str(v) for v in monitor["volumes"])
 
 
-def test_serve_is_opt_in_through_a_compose_profile(
+def test_only_serve_and_the_lineage_ui_are_opt_in_through_compose_profiles(
     services: dict[str, dict[str, Any]],
 ) -> None:
-    # It exits 2 without PEYTO_SERVE_SPECS, so a plain `docker compose up` must not start it.
-    assert services["serve"]["profiles"] == ["serve"]
-    assert all("profiles" not in svc for name, svc in services.items() if name != "serve")
+    # serve exits 2 without PEYTO_SERVE_SPECS, so a plain `docker compose up` must not start it.
+    # Marquez itself is always on; only its web UI is optional.
+    assert {n: s["profiles"] for n, s in services.items() if "profiles" in s} == OPT_IN_PROFILES
+
+
+def test_marquez_is_always_on_with_its_own_postgres_and_a_healthcheck(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    marquez, db = services["marquez"], services["marquez-db"]
+    assert "profiles" not in marquez and "profiles" not in db
+    assert marquez["image"].startswith("marquezproject/marquez:")
+    env = _env(marquez)
+    assert env["POSTGRES_HOST"] == "marquez-db"  # its own server, not the platform Postgres
+    assert env["POSTGRES_DB"] == "marquez"
+    assert marquez["ports"] == ["5002:5000"]  # MLflow keeps host port 5000
+    assert marquez["healthcheck"]["test"][-1].endswith("5001/healthcheck > /dev/null")
+    assert marquez["depends_on"]["marquez-db"]["condition"] == "service_healthy"
+    assert "healthcheck" in db
+    assert any("marquez.yml" in str(v) for v in marquez["volumes"])
+    web = services["marquez-web"]
+    assert _env(web)["MARQUEZ_HOST"] == "marquez"
+    assert web["depends_on"]["marquez"]["condition"] == "service_healthy"
+
+
+@pytest.mark.parametrize("name", LINEAGE_EMITTERS)
+def test_emitting_services_send_openlineage_to_marquez_and_wait_for_it(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    env = _env(services[name])
+    assert env["OPENLINEAGE_URL"] == "http://marquez:5000"
+    assert env["OPENLINEAGE_NAMESPACE"].startswith("${OPENLINEAGE_NAMESPACE")
+    assert services[name]["depends_on"]["marquez"]["condition"] == "service_healthy"
+
+
+def test_services_that_do_not_emit_get_no_openlineage_settings(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in ("serve", "console", "migrate", "feast-apply"):
+        assert not [k for k in _env(services[name]) if k.startswith("OPENLINEAGE_")]
 
 
 def test_workers_run_their_own_queue(services: dict[str, dict[str, Any]]) -> None:
@@ -160,12 +198,15 @@ def test_docker_compose_config_validates() -> None:
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
-def test_docker_compose_config_validates_with_the_serve_profile() -> None:
+def test_docker_compose_config_validates_with_the_serve_and_lineage_ui_profiles() -> None:
     probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
     if probe.returncode != 0:
         pytest.skip("docker compose unavailable")
     result = subprocess.run(
-        ["docker", "compose", "-f", str(COMPOSE), "--profile", "serve", "config", "-q"],
+        [
+            *("docker", "compose", "-f", str(COMPOSE)),
+            *("--profile", "serve", "--profile", "lineage-ui", "config", "-q"),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -180,3 +221,12 @@ def test_registry_env_is_shared_by_api_and_workers(
     env = _env(services[name])
     assert env["PEYTO_REGISTRY"] == "mlflow"
     assert env["MLFLOW_TRACKING_URI"] == "http://mlflow:5000"
+
+
+def test_marquez_config_reads_every_env_name_compose_sets() -> None:
+    config = (ROOT / "deploy" / "marquez.yml").read_text(encoding="utf-8")
+    services = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+    for name in _env(services["marquez"]):
+        if name != "MARQUEZ_CONFIG":  # read by the image's entrypoint, not the config
+            assert f"${{{name}:-" in config, name
+    assert yaml.safe_load(config)["search"] == {"enabled": False}

@@ -2,9 +2,11 @@
 
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
 `mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
-`api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002); `serve` (:8001) is optional and
-starts only with `--profile serve` (see Online serving). One image serves every peyto
-service; only the command differs.
+`api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002), and the lineage backend
+`marquez` (API on host :5002) with its own Postgres `marquez-db` (see Lineage). `serve` (:8001) is
+optional and starts only with `--profile serve` (see Online serving); the Marquez UI `marquez-web`
+(:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
+differs.
 
 ## Migrations
 
@@ -147,6 +149,47 @@ that is already champion is recorded `promoted` without promoting again. Run
 `GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
 Accuracy page read the scored forecasts.
 
+## Lineage (OpenLineage, Marquez)
+
+Every job attempt emits OpenLineage events (`START` when a worker claims it, `COMPLETE` or `FAIL`
+when it ends, after the publish for predict), so any forecast traces back to its feature views,
+model version and spec. The generic worker loop does this for every kind, `evaluate` runs of the
+monitor included; promotions and rollbacks (the API's, and the monitor's auto-promotion) emit one
+`{spec}.promote` `COMPLETE` with the new champion version as input and the alias as output. An
+attempt that ends without finishing (a deferral, a lost lease) emits `ABORT`. The run id is
+`core.runs.id`, the same UUID as the MLflow `platform_run_id` tag.
+
+Marquez is always on in the compose stack: `marquez` (`marquezproject/marquez:${MARQUEZ_VERSION}`,
+default 0.51.1) on its own Postgres `marquez-db`, never the platform one. `api`, `worker-exp`,
+`worker-inf` and `monitor` wait for its healthcheck (the admin port, 5001, inside the network) and
+send events to `http://marquez:5000`. Open `http://localhost:5002/api/v1/namespaces` for the API;
+`docker compose --profile lineage-ui up -d` adds the UI on `http://localhost:3000`. Marquez names a
+job that has a `parent` facet `<parent job>.<job>`, so a train job appears as
+`<spec>.backtest.<spec>.train`.
+
+Configuration is environment only:
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENLINEAGE_URL` | Marquez (or any OpenLineage HTTP backend); selects the HTTP emitter |
+| `OPENLINEAGE_FILE_DIR` | Directory for JSON lines (`events.jsonl`); used when `OPENLINEAGE_URL` is unset. The transport for tests and for a stack without Marquez |
+| `OPENLINEAGE_NAMESPACE` | Job namespace (default `forecast-platform`) |
+| `PEYTO_LINEAGE_POSTGRES_NAMESPACE`, `PEYTO_LINEAGE_MLFLOW_NAMESPACE` | Dataset namespaces (defaults `postgres://postgres:5432`, `mlflow://mlflow:5000`) |
+
+With neither `OPENLINEAGE_URL` nor `OPENLINEAGE_FILE_DIR` lineage is off. The HTTP emitter queues
+events and posts them from a background thread with a 2 s timeout and no retry, so emission never
+delays or fails a job. A failed delivery is logged (`lineage_emit_failed`) and counted: on the
+monitoring queue as a `lineage_emit_failed` row in `monitoring.data_checks`, and everywhere in
+the run manifest of the worker's next attempt (`lineage_emit_failed`: the worker's count so far).
+The client is the `lineage` extra (`openlineage-python`, pinned), installed in the image.
+
+The Marquez settings come from `deploy/marquez.yml`, the image's `marquez.dev.yml` with the
+database name, user and password read from `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`
+(the dev file hard-codes them) and OpenSearch switched off (`search.enabled: false`). Other
+variables of the 0.51 image: `POSTGRES_HOST`, `POSTGRES_PORT`, `MARQUEZ_PORT`,
+`MARQUEZ_ADMIN_PORT`. The UI reads `MARQUEZ_HOST` and `MARQUEZ_PORT`. Like the other databases,
+`marquez-db` trusts connections in dev; set a password there for production.
+
 ## Registry settings
 
 The API, serve, the monitor and both workers read the registry location from the same variables:
@@ -160,7 +203,8 @@ read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
 
 Brings up every service in its own container, pushes one forecast through them (spec, observations
 in the feature store, backtest, train, promote, materialize, predict) and checks that the API,
-serve and the console agree. It prints a PASS/FAIL line per service.
+serve and the console agree, then that Marquez holds a completed run for the spec's backtest,
+train, predict and promote jobs. It prints a PASS/FAIL line per service.
 
 ```sh
 PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
@@ -172,8 +216,9 @@ serve starts before the spec exists and loads the champion on its next refresh (
 `PEYTO_SERVE_REFRESH_SECONDS`, 60 s), so the test waits for `/readyz`. The first admin key comes
 from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
 observations are loaded by a script run in the `api` container as `feature_loader`, because
-neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL` to
-test another project or host ports.
+neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL`
+(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
+ports.
 
 ## Production
 
