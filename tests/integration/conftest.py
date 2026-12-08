@@ -180,9 +180,12 @@ def feast_store(feast_dsn: Any) -> Any:
 
     from peyto.feast_repo import apply_repo
     from peyto.feast_repo.config import repo_config
+    from peyto.feast_repo.grants import grant_worker_writes
 
     store = FeatureStore(config=repo_config(feast_dsn))
     apply_repo(store)
+    with psycopg.connect(**feast_dsn.connect_kwargs(), autocommit=True) as conn:
+        grant_worker_writes(conn)
     return store
 
 

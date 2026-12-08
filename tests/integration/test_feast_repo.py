@@ -99,3 +99,37 @@ def test_feast_apply_cli_is_idempotent_and_reports_missing_settings(
     assert main() == 0
     monkeypatch.delenv("FEAST_PG_HOST")
     assert main() == 2
+
+
+@pytest.mark.parametrize(
+    ("table", "privilege", "allowed"),
+    [
+        ("public.feature_views", "SELECT", True),
+        ("public.feature_views", "UPDATE", True),
+        ("public.feature_views", "DELETE", False),
+        ("public.feature_views", "INSERT", False),
+        ("public.feast_metadata", "UPDATE", True),
+        ("public.entities", "SELECT", True),
+        ("public.entities", "UPDATE", False),
+        ("public.feature_services", "DELETE", False),
+        ("online.peyto_target_values", "INSERT", True),
+        ("online.peyto_target_values", "UPDATE", True),
+        ("online.peyto_target_values", "DELETE", False),
+        ("features.target_values", "SELECT", True),
+        ("features.target_values", "INSERT", False),
+    ],
+)
+def test_feast_worker_has_only_the_privileges_materialize_needs(
+    store: FeatureStore,
+    features_conns: dict[str, psycopg.Connection[Any]],
+    table: str,
+    privilege: str,
+    allowed: bool,
+) -> None:
+    row = (
+        features_conns["super"]
+        .execute("SELECT has_table_privilege('feast_worker', %s, %s)", (table, privilege))
+        .fetchone()
+    )
+    assert row is not None
+    assert row[0] is allowed

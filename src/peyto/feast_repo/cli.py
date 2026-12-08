@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import sys
 
+import psycopg
+
 from peyto.feast_repo import apply_repo
 from peyto.feast_repo.config import DsnParts, repo_config
+from peyto.feast_repo.grants import grant_worker_writes
 
 __all__ = ["main"]
 
@@ -26,6 +29,8 @@ def main() -> int:
         print(f"peyto-feast-apply: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     apply_repo(FeatureStore(config=repo_config(parts)))
+    with psycopg.connect(**parts.connect_kwargs(), autocommit=True) as conn:
+        grant_worker_writes(conn)
     print("peyto-feast-apply: applied")
     return 0
 
