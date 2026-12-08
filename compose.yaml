@@ -67,10 +67,8 @@ services:
     restart: "no"
     command: ["peyto-feast-apply"]
     environment:
-      FEAST_PG_HOST: feast-db
-      FEAST_PG_PORT: "5432"
-      FEAST_PG_DB: peyto_features
-      FEAST_PG_USER: feast
+      <<: *feast-worker-env
+      FEAST_PG_USER: feast  # the registry owner, not the workers' login
     depends_on:
       migrate: {condition: service_completed_successfully}
 
