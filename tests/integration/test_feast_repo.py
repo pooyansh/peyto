@@ -81,8 +81,11 @@ def test_reapply_without_teardown_keeps_one_copy_of_each_object(store: FeatureSt
 
     apply_repo(store)
     apply_repo(store)
-    assert [v.name for v in store.list_feature_views()] == ["target_values"]
-    assert [s.name for s in store.list_feature_services()] == ["target_values_v1"]
+    assert sorted(v.name for v in store.list_feature_views()) == ["target_recent", "target_values"]
+    assert sorted(s.name for s in store.list_feature_services()) == [
+        "target_recent_online_v1",
+        "target_values_v1",
+    ]
     assert sorted(e.name for e in store.list_entities()) == ["entity_id", "target_ts"]
 
 
@@ -117,6 +120,8 @@ def test_feast_apply_cli_is_idempotent_and_reports_missing_settings(
         ("online.peyto_target_values", "DELETE", False),
         ("features.target_values", "SELECT", True),
         ("features.target_values", "INSERT", False),
+        ("online.peyto_target_recent", "INSERT", True),
+        ("online.peyto_target_recent", "DELETE", False),
     ],
 )
 def test_feast_worker_has_only_the_privileges_materialize_needs(

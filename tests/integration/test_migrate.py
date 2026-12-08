@@ -80,6 +80,7 @@ def test_features_dir_applies_to_a_second_database(fresh_dsn: str) -> None:
         "010_feast_tables.sql",
         "011_feast_worker.sql",
         "012_feast_worker_narrow.sql",
+        "013_target_recent.sql",
     ]
 
 

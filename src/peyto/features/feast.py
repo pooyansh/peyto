@@ -19,7 +19,7 @@ from feast import FeatureStore
 from feast.errors import FeatureViewNotFoundException
 from psycopg import sql
 
-from peyto.features.keys import target_key
+from peyto.features.keys import RECENT_VIEW, target_key
 from peyto.features.port import OBSERVATION_SCHEMA
 
 __all__ = ["DEFAULT_OVERLAP", "FeastFeatureSource"]
@@ -27,6 +27,7 @@ __all__ = ["DEFAULT_OVERLAP", "FeastFeatureSource"]
 _FEATURE = "y"
 DEFAULT_OVERLAP = timedelta(hours=1)
 _EARLIEST_SQL = "SELECT min(event_timestamp) FROM {table}"
+_REBUILD_SQL = "SELECT features.rebuild_target_recent(%s, %s, %s)"
 _SERIES_SQL = "SELECT DISTINCT entity_id FROM {table} WHERE event_timestamp <= %s ORDER BY 1"
 _KEYS_SQL = (
     "SELECT DISTINCT entity_id, target_ts FROM {table} WHERE event_timestamp <= %s"
@@ -218,8 +219,41 @@ class FeastFeatureSource:
             return last_end - self._overlap
         return self._earliest(view_name)
 
-    def materialize(self, end: datetime) -> Mapping[str, Any]:
+    def rebuild_recent(self, windows: Mapping[str, int], as_of: datetime) -> dict[str, int]:
+        """Append the ``target_recent`` rows for the datasets that have an online path.
+
+        A dataset is rebuilt when it is a Feast view with an offline table and the
+        ``target_recent`` view is registered; others (the plain-Postgres datasets) are skipped.
+        ``target_recent`` has no dataset column, so it serves exactly one dataset (I-17).
+
+        Args:
+            windows: Dataset name to history length ``L`` (the max over the specs using it).
+            as_of: Knowledge time; becomes the rows' ``event_timestamp``.
+
+        Returns:
+            Rows appended per rebuilt dataset.
+
+        Raises:
+            ValueError: If more than one dataset would share the ``target_recent`` view.
+        """
+        if self._table(RECENT_VIEW) is None:
+            return {}
+        datasets = sorted(d for d in windows if self._table(d) is not None)
+        if len(datasets) > 1:
+            raise ValueError(f"{RECENT_VIEW} serves one dataset, got {datasets}")
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            for dataset in datasets:
+                row = conn.execute(_REBUILD_SQL, (dataset, windows[dataset], as_of)).fetchone()
+                counts[dataset] = int(row[0]) if row else 0
+        return counts
+
+    def materialize(
+        self, end: datetime, *, windows: Mapping[str, int] | None = None
+    ) -> Mapping[str, Any]:
         """Load values known up to ``end`` into the online store.
+
+        First, with ``windows``, the ``target_recent`` windows are rebuilt as of ``end``.
 
         Per feature view the window starts ``overlap`` before the end of the last materialized
         interval (the earliest value on the first run) and re-upserts the latest value of every
@@ -228,10 +262,15 @@ class FeastFeatureSource:
         contract.
 
         Returns:
-            Manifest entries: ``materialized_to`` (``end`` as ISO-8601).
+            Manifest entries: ``materialized_to`` (``end`` as ISO-8601) and, when windows were
+            rebuilt, ``target_recent_rows`` (rows appended per dataset).
         """
+        rebuilt = self.rebuild_recent(windows, end) if windows else {}
         for view in self._store.list_feature_views():
             start = self._window_start(view.name, view.most_recent_end_time)
-            if start is not None and start < end:
+            if start is not None and start <= end:
                 self._store.materialize(start_date=start, end_date=end, feature_views=[view.name])
-        return {"materialized_to": end.isoformat()}
+        manifest: dict[str, Any] = {"materialized_to": end.isoformat()}
+        if rebuilt:
+            manifest["target_recent_rows"] = rebuilt
+        return manifest

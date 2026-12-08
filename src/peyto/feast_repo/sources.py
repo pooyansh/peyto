@@ -11,4 +11,11 @@ target_values_source = PostgreSQLSource(
     created_timestamp_column="created",
 )
 
-__all__ = ["target_values_source"]
+target_recent_source = PostgreSQLSource(
+    name="target_recent_source",
+    table="features.target_recent",
+    timestamp_field="event_timestamp",
+    created_timestamp_column="created",
+)
+
+__all__ = ["target_recent_source", "target_values_source"]

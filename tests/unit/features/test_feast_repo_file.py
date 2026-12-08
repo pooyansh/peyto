@@ -19,3 +19,5 @@ def test_repo_file_exposes_entities_views_and_service() -> None:
     assert namespace["target_values"].name == "target_values"
     assert namespace["target_values_v1"].name == "target_values_v1"
     assert namespace["target_values_source"].name == "target_values_source"
+    assert namespace["target_recent"].name == "target_recent"
+    assert namespace["target_recent_online_v1"].name == "target_recent_online_v1"
