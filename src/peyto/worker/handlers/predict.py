@@ -99,26 +99,44 @@ def _adhoc_rows(rows: Sequence[dict[str, Any]], purpose: str) -> list[tuple[Any,
     ]
 
 
+def _discard_quietly(conn: psycopg.Connection[Any], lease: Lease) -> None:
+    """Best-effort cleanup of this attempt's staging table; never masks the original error."""
+    try:
+        discard_staging(conn, lease)
+    except psycopg.Error:
+        log.exception("discard_staging failed: job=%s", lease.job.id)
+
+
 def _publish_official(
     conn: psycopg.Connection[Any],
     lease: Lease,
     keeper: LeaseKeeper,
     rows: list[dict[str, Any]],
 ) -> None:
+    """Stage, then publish. Staging is dropped on any failure before publish starts.
+
+    Once ``publish`` has been called its outcome is unknown until it returns, so a failure
+    there never discards: the table may already be spent or belong to a live publish.
+    """
     table = create_staging(conn, lease)
     if table is None:
         raise LeaseLost(f"staging refused: job={lease.job.id} attempt={lease.attempt}")
-    for i in range(0, len(rows), INSERT_BATCH):
+    publish_started = False
+    try:
+        for i in range(0, len(rows), INSERT_BATCH):
+            keeper.check()
+            insert_staged(conn, table, rows[i : i + INSERT_BATCH])
         keeper.check()
-        insert_staged(conn, table, rows[i : i + INSERT_BATCH])
-    keeper.check()
-    keeper.stop()  # heartbeats must have ceased before publish
-    result = publish(conn, lease, strict=True)
-    if result == "published":
-        return
-    # already_published / spec_not_registered: publish already finished the job FAILED.
-    log.warning("publish refused (%s): job=%s", result, lease.job.id)
-    discard_staging(conn, lease)
+        keeper.stop()  # heartbeats must have ceased before publish
+        publish_started = True
+        result = publish(conn, lease, strict=True)
+    finally:
+        if not publish_started:
+            _discard_quietly(conn, lease)
+    if result != "published":
+        # already_published / spec_not_registered: publish returned and finished the job FAILED.
+        log.warning("publish refused (%s): job=%s", result, lease.job.id)
+        _discard_quietly(conn, lease)
 
 
 def _store_adhoc(conn: psycopg.Connection[Any], lease: Lease, rows: list[dict[str, Any]]) -> None:

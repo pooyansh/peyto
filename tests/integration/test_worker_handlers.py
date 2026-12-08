@@ -409,6 +409,28 @@ def test_predict_official_twice_fails_already_published(env: Env) -> None:
     )
 
 
+def test_predict_official_drops_its_staging_when_staging_fails_before_publish(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trained(env)
+
+    def boom(*_: Any, **__: Any) -> int:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr("peyto.worker.handlers.predict.insert_staged", boom)
+    job_id = _predict(env)
+    row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert "disk full" in row["error"]
+    staged = env.scalar(
+        "SELECT count(*) FROM pg_tables WHERE schemaname = 'forecast_stage'"
+        " AND tablename = core.stage_name(%s, %s)",
+        job_id,
+        row["attempts"],
+    )
+    assert staged == 0
+
+
 def test_predict_adhoc_writes_adhoc_forecasts_only(env: Env) -> None:
     _trained(env)
     job_id = _predict(env, purpose="adhoc")
