@@ -63,10 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    if args.once:
-        run_once(ctx, args.queue)
-    else:
-        run(ctx, args.queue, stop=stop, poll=args.poll, exit_when_idle=args.exit_when_idle)
+    try:
+        if args.once:
+            run_once(ctx, args.queue)
+        else:
+            run(ctx, args.queue, stop=stop, poll=args.poll, exit_when_idle=args.exit_when_idle)
+    finally:
+        ctx.lineage.close()  # deliver queued events before the process exits
     return 0
 
 

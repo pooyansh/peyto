@@ -13,6 +13,8 @@ Bring the stack up first (see docs/deploy.md, "Smoke-test the stack")::
 Environment (defaults match compose.yaml):
     PEYTO_SMOKE_PROJECT  compose project name (peyto-smoke)
     PEYTO_SMOKE_API_URL, PEYTO_SMOKE_SERVE_URL, PEYTO_SMOKE_CONSOLE_URL, PEYTO_SMOKE_MLFLOW_URL
+    PEYTO_SMOKE_MARQUEZ_URL  Marquez API on the host (http://localhost:5002)
+    PEYTO_SMOKE_LINEAGE_NAMESPACE  OpenLineage job namespace (forecast-platform)
     PEYTO_SMOKE_TIMEOUT  seconds to wait for each job or readiness probe (240)
 
 Database access stays inside the containers (neither Postgres publishes a host port): the
@@ -44,12 +46,15 @@ SERIES = ("s0", "s1", "s2")
 HORIZON = 6
 QUANTILES = ("q10", "q50", "q90")
 POLL_SECONDS = 2.0
+LINEAGE_KINDS = ("backtest", "train", "predict", "promote")  # job kinds that must reach Marquez
 FLOAT32_RTOL = 1e-6  # published columns are float4
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 LONG_RUNNING = (
     "postgres",
     "feast-db",
+    "marquez-db",
+    "marquez",
     "mlflow",
     "api",
     "worker-exp",
@@ -467,6 +472,44 @@ def check_console(report: Report, base: str) -> None:
         check_http(report, client, "console", f"{base}{path}", expect=SPEC_NAME)
 
 
+def marquez_jobs(client: httpx.Client, base: str, namespace: str) -> list[dict[str, Any]]:
+    """Every job Marquez holds in ``namespace`` (empty while the namespace does not exist)."""
+    resp = client.get(f"{base}/api/v1/namespaces/{namespace}/jobs", params={"limit": 1000})
+    if resp.status_code == 404:
+        return []
+    resp.raise_for_status()
+    jobs: list[dict[str, Any]] = resp.json()["jobs"]
+    return jobs
+
+
+def check_lineage(report: Report, base: str, namespace: str, timeout: float) -> None:
+    """Marquez has a COMPLETED run for each of the smoke spec's lineage jobs.
+
+    Marquez names a job that has a ``parent`` run facet ``<parent job>.<job>``, so the train
+    job is matched by suffix.
+    """
+    client = httpx.Client(timeout=10)
+    found: dict[str, str] = {}
+
+    def probe() -> str | None:
+        jobs = marquez_jobs(client, base, namespace)
+        for kind in LINEAGE_KINDS:
+            wanted = f"{SPEC_NAME}.{kind}"
+            for job in jobs:
+                latest = job.get("latestRun") or {}
+                if job["name"].endswith(wanted) and latest.get("state") == "COMPLETED":
+                    found[kind] = job["name"]
+        missing = [k for k in LINEAGE_KINDS if k not in found]
+        return None if not missing else f"no COMPLETED run yet for {missing}"
+
+    try:
+        wait_for(probe, "lineage events in Marquez", timeout)
+    except (SmokeError, httpx.HTTPError) as exc:
+        report.record("marquez", False, f"lineage: {exc}")
+        return
+    report.record("marquez", True, f"jobs with a COMPLETED run: {sorted(found.values())}")
+
+
 def main() -> int:
     """Run every check against the running stack; returns the process exit code."""
     env = os.environ.get
@@ -476,7 +519,9 @@ def main() -> int:
         "serve": env("PEYTO_SMOKE_SERVE_URL", "http://localhost:8001"),
         "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://localhost:8002"),
         "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://localhost:5000"),
+        "marquez": env("PEYTO_SMOKE_MARQUEZ_URL", "http://localhost:5002"),
     }
+    namespace = env("PEYTO_SMOKE_LINEAGE_NAMESPACE", "forecast-platform")
     timeout = float(env("PEYTO_SMOKE_TIMEOUT", "240"))
     report = Report()
     probe = httpx.Client(timeout=10)
@@ -489,6 +534,7 @@ def main() -> int:
             timeout,
         )
         check_http(report, probe, "mlflow", f"{urls['mlflow']}/health", expect="OK")
+        check_http(report, probe, "marquez", f"{urls['marquez']}/api/v1/namespaces")
         for path in ("healthz", "readyz"):
             wait_for(
                 lambda p=path: None if http_status(probe, f"{urls['api']}/{p}")[0] == 200 else p,
@@ -497,6 +543,7 @@ def main() -> int:
             )
             report.record("api", True, f"GET /{path} -> 200")
         run_flow(project, report, urls, timeout)
+        check_lineage(report, urls["marquez"], namespace, timeout)
     except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
         print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
         report.record("api", False, f"aborted: {exc}"[:300])
