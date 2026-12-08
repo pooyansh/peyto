@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from api_job_support import AT, register_model, spec_content
+from api_job_support import AT, job_row, register_model, scalar, spec_content, worker_ctx
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
@@ -31,7 +31,6 @@ from peyto.worker.loop import run_once
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
-APP_DB = "forecast_app"
 DATASET = "target_daily"
 GRID = FixedGrid(timedelta(minutes=10), "UTC")
 DATA_LAG = timedelta(hours=1)
@@ -54,24 +53,8 @@ class Env:
     insert_job: Callable[..., UUID]
 
     def ctx(self, user: str, worker_id: str = "w1") -> WorkerContext:
-        container = self.container
-
-        def connect() -> psycopg.Connection[Any]:
-            return psycopg.connect(
-                host=container.get_container_host_ip(),
-                port=int(container.get_exposed_port(5432)),
-                user=user,
-                dbname=APP_DB,
-                autocommit=True,
-            )
-
-        return WorkerContext(
-            connect=connect,
-            features=self.features,
-            registry=FilesystemRegistry(self.registry_root),
-            image_tag="img:test",
-            workdir=self.tmp_path / "work",
-            worker_id=worker_id,
+        return worker_ctx(
+            self.container, user, self.tmp_path, features=self.features, worker_id=worker_id
         )
 
     def job(self, db_key: str = "api", **overrides: Any) -> UUID:
@@ -83,16 +66,10 @@ class Env:
         return run_once(self.ctx(user), queue)
 
     def row(self, job_id: UUID) -> dict[str, Any]:
-        with self.db["super"].cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT * FROM core.jobs WHERE id = %s", (job_id,))
-            found = cur.fetchone()
-        assert found is not None
-        return found
+        return job_row(self.db["super"], job_id)
 
     def scalar(self, query: str, *params: Any) -> Any:
-        found = self.db["super"].execute(query, params).fetchone()
-        assert found is not None
-        return found[0]
+        return scalar(self.db["super"], query, *params)
 
     def backtest(self) -> UUID:
         job_id = self.job(kind="backtest", queue="experiment")

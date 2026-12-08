@@ -6,21 +6,36 @@ import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 from contract import make_manifest, save_model
+from psycopg.rows import dict_row
+from testcontainers.community.postgres import PostgresContainer
 
+from peyto.features import FeatureSource
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
 from peyto.promotion.gate import Check, GateResult
-from peyto.registry import FilesystemRegistry
+from peyto.registry import FilesystemRegistry, ModelRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
+from peyto.worker.context import WorkerContext
 
-__all__ = ["AT", "new_spec", "register_model", "spec_content"]
+__all__ = [
+    "APP_DB",
+    "AT",
+    "job_row",
+    "new_spec",
+    "register_model",
+    "run_manifest",
+    "scalar",
+    "spec_content",
+    "worker_ctx",
+]
 
 Db = dict[str, psycopg.Connection[Any]]
+APP_DB = "forecast_app"
 AT = datetime(2026, 12, 8, 12, tzinfo=UTC)
 
 
@@ -99,3 +114,61 @@ def register_model(
         gate = GateResult(checks=(Check("a", "passed", ""),), candidate_version=version)
         service.promote(db["api"], registry, name, version, actor="alice", reason="t", gate=gate)
     return version
+
+
+def worker_ctx(
+    container: PostgresContainer,
+    user: str,
+    tmp_path: Path,
+    *,
+    features: FeatureSource,
+    registry: ModelRegistry | None = None,
+    worker_id: str = "w1",
+    image_tag: str = "img:test",
+) -> WorkerContext:
+    """A worker context whose app connections log in as ``user`` on the test container.
+
+    The registry defaults to a filesystem registry under ``tmp_path / "reg"``; scratch space
+    is ``tmp_path / "work"``.
+    """
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            user=user,
+            dbname=APP_DB,
+            autocommit=True,
+        )
+
+    return WorkerContext(
+        connect=connect,
+        features=features,
+        registry=registry if registry is not None else FilesystemRegistry(tmp_path / "reg"),
+        image_tag=image_tag,
+        workdir=tmp_path / "work",
+        worker_id=worker_id,
+    )
+
+
+def job_row(conn: psycopg.Connection[Any], job_id: UUID) -> dict[str, Any]:
+    """The ``core.jobs`` row of ``job_id`` as a dict (needs SELECT: use the super connection)."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM core.jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row is not None
+    return row
+
+
+def run_manifest(conn: psycopg.Connection[Any], job_id: UUID) -> dict[str, Any]:
+    """The manifest recorded on the (single) run row of ``job_id``."""
+    row = conn.execute("SELECT manifest FROM core.runs WHERE job_id = %s", (job_id,)).fetchone()
+    assert row is not None
+    return dict(row[0])
+
+
+def scalar(conn: psycopg.Connection[Any], query: str, *params: Any) -> Any:
+    """The first column of the first row of ``query``."""
+    row = conn.execute(query, params).fetchone()
+    assert row is not None
+    return row[0]

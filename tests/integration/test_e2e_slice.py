@@ -15,7 +15,7 @@ from uuid import uuid4
 import psycopg
 import pyarrow as pa
 import pytest
-from api_job_support import AT
+from api_job_support import AT, scalar, spec_content, worker_ctx
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
@@ -39,7 +39,6 @@ from peyto.worker.loop import run_once
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
-APP_DB = "forecast_app"
 DATASET = "target_daily"
 LOADED = datetime(2020, 1, 1, tzinfo=UTC)  # before any real claim, so as_of always sees it
 N_SERIES = 3
@@ -90,60 +89,25 @@ CASES = [
 
 
 def _spec_content(case: Case, name: str, calendar: str | None) -> dict[str, Any]:
-    grid = dict(case.grid_cfg)
-    if calendar is not None:
-        grid["calendar"] = calendar
-    return {
-        "metadata": {"name": name, "owner": "ds-team"},
-        "data": {
-            "series_keys": ["entity_id"],
-            "target": {"feature_view": DATASET, "column": "y"},
-            "features": {
-                "feast_project": "forecasting",
-                "feature_service": "forecast_daily_v1",
-                "history": {"feature_view": "target_recent", "column": "y_window"},
-                "static": [],
-                "lags": {"source": "plugin"},
-                "history_window": 400,
-            },
-        },
-        "time": {
-            "timezone": case.tz,
-            "grid": grid,
-            "data_lag": case.data_lag,
-            # A long deadline keeps the late-data defer window open whatever the real clock is.
-            "runs": [{"name": "tick", "on": "period", "steps": ["predict"], "deadline": "3650d"}],
-        },
-        "model": {
-            "plugin": case.plugin,
-            "plugin_version": ">=0.1,<1",
-            "params": case.params,
-            "quantiles": [0.1, 0.5, 0.9],
-            "seed": 42,
-        },
-        "horizon": {"steps": case.horizon, "gap": 0},
-        "backtest": {
-            "strategy": "expanding",
-            "n_origins": 6,
-            "step": 5,
-            "metrics": ["wape"],
-            "breakdowns": ["h"],
-        },
-        # The synthetic series are near-deterministic and the benchmark is a seasonal-naive
-        # model, so the candidate cannot be expected to beat it by a margin, and the noise is
-        # too small for the 80% interval to land in the default coverage band. Minimum skill
-        # -1.0 and no coverage band only require the evidence to exist; the other checks
-        # (backtest exists, loadable, approved by someone else) still run for real.
-        "promotion": {
-            "gate": {
-                "metric": "skill_vs_snaive",
-                "min": -1.0,
-                "coverage_band": None,
-                "approval": "required",
-            }
-        },
-        "monitoring": {"actuals": {"feature_service": "labels_daily_v1"}},
+    grid = {**case.grid_cfg, **({"calendar": calendar} if calendar is not None else {})}
+    content = spec_content(name)
+    content["time"].update(timezone=case.tz, grid=grid, data_lag=case.data_lag)
+    # A long deadline keeps the late-data defer window open whatever the real clock is.
+    content["time"]["runs"][0]["deadline"] = "3650d"
+    content["model"].update(plugin=case.plugin, params=case.params)
+    content["horizon"]["steps"] = case.horizon
+    # The synthetic series are near-deterministic and the benchmark is a seasonal-naive model,
+    # so the candidate cannot be expected to beat it by a margin, and the noise is too small for
+    # the 80% interval to land in the default coverage band. Minimum skill -1.0 and no coverage
+    # band only require the evidence to exist; the other checks (backtest exists, loadable,
+    # approved by someone else) still run for real.
+    content["promotion"]["gate"] = {
+        "metric": "skill_vs_snaive",
+        "min": -1.0,
+        "coverage_band": None,
+        "approval": "required",
     }
+    return content
 
 
 @dataclass
@@ -162,26 +126,16 @@ class Slice:
     conns: list[psycopg.Connection[Any]] = field(default_factory=list)
 
     def ctx(self, user: str, *, readonly: bool) -> WorkerContext:
-        container = self.container
-
-        def connect() -> psycopg.Connection[Any]:
-            return psycopg.connect(
-                host=container.get_container_host_ip(),
-                port=int(container.get_exposed_port(5432)),
-                user=user,
-                dbname=APP_DB,
-                autocommit=True,
-            )
-
         registry: Any = FilesystemRegistry(self.tmp_path / "reg")
         if readonly:
             registry = ReadOnlyRegistry(registry)
-        return WorkerContext(
-            connect=connect,
+        return worker_ctx(
+            self.container,
+            user,
+            self.tmp_path,
             features=PostgresFeatureSource(self.feature_conns["reader"]),
             registry=registry,
             image_tag="img:e2e",
-            workdir=self.tmp_path / "work",
             worker_id=f"w-{user}",
         )
 
@@ -195,9 +149,7 @@ class Slice:
         return done
 
     def scalar(self, query: str, *params: Any) -> Any:
-        found = self.db["super"].execute(query, params).fetchone()
-        assert found is not None
-        return found[0]
+        return scalar(self.db["super"], query, *params)
 
     def states(self, job_ids: tuple[Any, ...]) -> list[tuple[str, str | None]]:
         with self.db["super"].cursor(row_factory=dict_row) as cur:

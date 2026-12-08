@@ -11,14 +11,13 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from psycopg.rows import dict_row
+from api_job_support import job_row, run_manifest, worker_ctx
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.features import InMemoryFeatureSource
 from peyto.jobqueue import QueueClient
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper, LeaseLost
-from peyto.registry import FilesystemRegistry
 from peyto.worker import handlers
 from peyto.worker.context import WorkerContext
 from peyto.worker.loop import run, run_once
@@ -26,42 +25,10 @@ from peyto.worker.loop import run, run_once
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
-APP_DB = "forecast_app"
 
 
-def _ctx(container: PostgresContainer, tmp_path: Path, user: str, worker_id: str = "w1") -> Any:
-    def connect() -> psycopg.Connection[Any]:
-        return psycopg.connect(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            user=user,
-            dbname=APP_DB,
-            autocommit=True,
-        )
-
-    return WorkerContext(
-        connect=connect,
-        features=InMemoryFeatureSource(),
-        registry=FilesystemRegistry(tmp_path / "reg"),
-        image_tag="img:test",
-        workdir=tmp_path / "work",
-        worker_id=worker_id,
-    )
-
-
-def _job(db: Db, job_id: UUID) -> dict[str, Any]:
-    with db["super"].cursor(row_factory=dict_row) as cur:
-        cur.execute("SELECT * FROM core.jobs WHERE id = %s", (job_id,))
-        row = cur.fetchone()
-    assert row is not None
-    return row
-
-
-def _manifest(db: Db, job_id: UUID) -> dict[str, Any]:
-    row = db["super"].execute("SELECT manifest FROM core.runs WHERE job_id = %s", (job_id,))
-    found = row.fetchone()
-    assert found is not None
-    return dict(found[0])
+def _ctx(container: PostgresContainer, tmp_path: Path, user: str) -> WorkerContext:
+    return worker_ctx(container, user, tmp_path, features=InMemoryFeatureSource())
 
 
 def test_empty_queue_returns_false(
@@ -78,8 +45,8 @@ def test_materialize_job_succeeds(
 ) -> None:
     job_id = insert_job(db["api"], kind="materialize", queue="experiment", spec_name=None)
     assert run_once(_ctx(postgres_container, tmp_path, "exp_role"), "experiment") is True
-    assert _job(db, job_id)["state"] == "SUCCEEDED"
-    manifest = _manifest(db, job_id)
+    assert job_row(db["super"], job_id)["state"] == "SUCCEEDED"
+    manifest = run_manifest(db["super"], job_id)
     assert manifest["materialize"] == "noop: plain feature source"
     assert manifest["worker"] == "w1"
     assert manifest["image_tag"] == "img:test"
@@ -94,7 +61,7 @@ def test_unknown_kind_fails_with_message(
 ) -> None:
     job_id = insert_job(db["api"], kind="evaluate", queue="inference")
     assert run_once(_ctx(postgres_container, tmp_path, "inf_role"), "inference") is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["state"] == "FAILED"
     assert row["error"] == "no handler for kind evaluate"
 
@@ -112,10 +79,10 @@ def test_raising_handler_fails_job_and_keeps_manifest(
     monkeypatch.setitem(handlers.HANDLERS, "evaluate", boom)
     job_id = insert_job(db["api"], kind="evaluate", queue="inference")
     run_once(_ctx(postgres_container, tmp_path, "inf_role"), "inference")
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["state"] == "FAILED"
     assert row["error"] == "ValueError: bad input"
-    assert _manifest(db, job_id)["kind"] == "evaluate"
+    assert run_manifest(db["super"], job_id)["kind"] == "evaluate"
 
 
 def test_lease_lost_never_finishes(
@@ -137,7 +104,7 @@ def test_lease_lost_never_finishes(
 
     monkeypatch.setitem(handlers.HANDLERS, "evaluate", steal)
     assert run_once(_ctx(postgres_container, tmp_path, "inf_role"), "inference") is True
-    row = _job(db, job_id)
+    row = job_row(db["super"], job_id)
     assert row["state"] == "RUNNING"
     assert row["worker_id"] == "w2"
 
@@ -154,7 +121,7 @@ def test_run_exits_when_idle_after_draining(
     ]
     ctx = _ctx(postgres_container, tmp_path, "exp_role")
     run(ctx, "experiment", stop=threading.Event(), poll=0.01, exit_when_idle=True)
-    assert [_job(db, i)["state"] for i in ids] == ["SUCCEEDED", "SUCCEEDED"]
+    assert [job_row(db["super"], i)["state"] for i in ids] == ["SUCCEEDED", "SUCCEEDED"]
 
 
 def test_run_once_leaves_a_passed_connection_open(
@@ -169,7 +136,7 @@ def test_run_once_leaves_a_passed_connection_open(
         assert run_once(ctx, "experiment", conn) is True
         assert not conn.closed
         assert run_once(ctx, "experiment", conn) is False
-    assert _job(db, job_id)["state"] == "SUCCEEDED"
+    assert job_row(db["super"], job_id)["state"] == "SUCCEEDED"
 
 
 def test_run_reconnects_after_a_database_connection_error(
@@ -190,4 +157,4 @@ def test_run_reconnects_after_a_database_connection_error(
 
     ctx = dataclasses.replace(real, connect=flaky)
     run(ctx, "experiment", stop=threading.Event(), poll=0.01, exit_when_idle=True)
-    assert _job(db, job_id)["state"] == "SUCCEEDED"
+    assert job_row(db["super"], job_id)["state"] == "SUCCEEDED"
