@@ -1,8 +1,8 @@
 """``monitoring.yaml`` and the ``RuleEngine``: one alert and one webhook post per breach (MON-4).
 
-State lives in ``monitoring.alerts`` (via an ``AlertStore``), so a restarted monitor neither
-re-posts an open alert nor forgets one. The only in-memory state is the consecutive-breach
-streak of rules with ``for > 1``: a restart merely restarts that count.
+State lives in ``monitoring.alerts`` and ``monitoring.streaks`` (via an ``AlertStore``), so a
+restarted monitor neither re-posts an open alert nor forgets one, and the consecutive-breach
+count of a rule with ``for > 1`` carries on across restarts. The engine itself keeps no state.
 """
 
 from __future__ import annotations
@@ -150,6 +150,46 @@ def load_monitoring_file(path: Path, env: Mapping[str, str] | None = None) -> Mo
     return load_monitoring_config(path.read_text(encoding="utf-8"), env)
 
 
+class _Streaks:
+    """Consecutive-breach counts of one cycle, loaded from the store and written back as a diff.
+
+    Only rules with ``for > 1`` are counted (a ``for: 1`` rule breaches at once); a count stops
+    at ``for``, which is all that is needed to know the alert is due.
+    """
+
+    def __init__(self, stored: dict[tuple[str, str], int]) -> None:
+        self._counts = dict(stored)
+        self.changed: dict[tuple[str, str], int] = {}
+        self.cleared: set[tuple[str, str]] = set()
+
+    def advance(self, rule: AlertRule, key: str) -> int:
+        """Count one more breaching cycle of ``(rule, key)``; the new count."""
+        if rule.for_ == 1:
+            return 1
+        item = (rule.name, key)
+        count = min(self._counts.get(item, 0) + 1, rule.for_)
+        self._counts[item] = count
+        self.changed[item] = count
+        self.cleared.discard(item)
+        return count
+
+    def clear(self, rule: str, key: str) -> None:
+        item = (rule, key)
+        if self._counts.pop(item, None) is not None:
+            self.changed.pop(item, None)
+            self.cleared.add(item)
+
+    def drop_keys_not_in(self, rule: str, seen: set[str]) -> None:
+        """Forget the keys of ``rule`` that its check no longer reports."""
+        for r, key in [i for i in self._counts if i[0] == rule and i[1] not in seen]:
+            self.clear(r, key)
+
+    def drop_rules_not_in(self, configured: set[str]) -> None:
+        """Forget the counts of rules that are no longer configured."""
+        for r, key in [i for i in self._counts if i[0] not in configured]:
+            self.clear(r, key)
+
+
 class RuleEngine:
     """Evaluates rules over observations and keeps alert state in an ``AlertStore``.
 
@@ -179,7 +219,6 @@ class RuleEngine:
         self._notifier = notifier
         self._sink = sink
         self._clock = clock
-        self._streak: dict[tuple[str, str], int] = {}
 
     def run_cycle(self, conn: psycopg.Connection[Any], checks: Iterable[Check]) -> None:
         """Run ``checks`` and evaluate their observations; a failing check is logged and skipped
@@ -229,14 +268,17 @@ class RuleEngine:
         for rec in self._store.open_alerts():
             open_by_rule.setdefault(rec.rule, {})[rec.key] = rec
         configured = {r.name for r in self._config.rules}
+        streaks = _Streaks(self._store.streaks())
         for rule in self._config.rules:
             if rule.check in ran:
                 matching = [o for o in observations if o.check == rule.check]
-                self._apply(rule, matching, open_by_rule.get(rule.name, {}), now)
+                self._apply(rule, matching, open_by_rule.get(rule.name, {}), streaks, now)
             elif registered is not None and rule.check not in registered:
                 self._resolve_all(rule.name, open_by_rule, "check not running", now)
         for name in [n for n in open_by_rule if n not in configured]:
             self._resolve_all(name, open_by_rule, "rule removed", now)
+        streaks.drop_rules_not_in(configured)
+        self._store.save_streaks(streaks.changed, streaks.cleared, now)
 
     def _resolve_all(
         self, rule: str, open_by_rule: dict[str, dict[str, AlertRecord]], reason: str, now: datetime
@@ -250,19 +292,17 @@ class RuleEngine:
         rule: AlertRule,
         observations: list[Observation],
         open_alerts: dict[str, AlertRecord],
+        streaks: _Streaks,
         now: datetime,
     ) -> None:
         seen = {o.key for o in observations}
-        for stale in [k for (r, k) in self._streak if r == rule.name and k not in seen]:
-            del self._streak[(rule.name, stale)]
+        streaks.drop_keys_not_in(rule.name, seen)
         for obs in observations:
-            streak_key = (rule.name, obs.key)
             if rule.breached(obs):
-                self._streak[streak_key] = self._streak.get(streak_key, 0) + 1
-                if self._streak[streak_key] >= rule.for_:
+                if streaks.advance(rule, obs.key) >= rule.for_:
                     self._breach(rule, obs, obs.key in open_alerts, now)
             else:
-                self._streak.pop(streak_key, None)
+                streaks.clear(rule.name, obs.key)
                 if obs.key in open_alerts:
                     self._recover(rule.name, open_alerts[obs.key], obs.value, now)
         for key, rec in open_alerts.items():

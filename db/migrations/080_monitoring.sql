@@ -2,7 +2,8 @@
 -- component heartbeats.
 -- monitor_role appends accuracy, origin skill and data checks (INSERT/SELECT only: no
 -- UPDATE/DELETE, so a re-score at a later as_of is a new row, never an update), opens/resolves
--- alerts, keeps the retrain ledger and upserts heartbeats (UPDATE on those tables only).
+-- alerts, keeps the retrain ledger and upserts heartbeats (UPDATE on those tables only) and
+-- the breach streaks of alert rules (also DELETE).
 -- api_role and console_role read.
 CREATE SCHEMA IF NOT EXISTS monitoring;
 
@@ -90,6 +91,16 @@ CREATE TABLE monitoring.retrains (
   UNIQUE (spec, rule, last_origin)
 );
 
+-- Consecutive breaching cycles of a rule's key, for rules with ``for`` > 1 (so a restart does
+-- not reset the count). A row is deleted once the key stops breaching or its rule is removed.
+CREATE TABLE monitoring.streaks (
+  rule       text        NOT NULL,
+  key        text        NOT NULL,
+  breaches   int         NOT NULL CHECK (breaches > 0),
+  updated_at timestamptz NOT NULL,
+  PRIMARY KEY (rule, key)
+);
+
 CREATE TABLE monitoring.heartbeats (
   component text PRIMARY KEY,
   at        timestamptz NOT NULL,
@@ -127,6 +138,7 @@ GRANT SELECT, INSERT ON monitoring.accuracy, monitoring.origin_skill, monitoring
   TO monitor_role;
 GRANT SELECT, INSERT, UPDATE ON monitoring.alerts, monitoring.heartbeats, monitoring.retrains
   TO monitor_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON monitoring.streaks TO monitor_role;
 GRANT USAGE ON SEQUENCE monitoring.data_checks_id_seq TO monitor_role;
 GRANT SELECT ON monitoring.accuracy_summary TO monitor_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA monitoring TO api_role, console_role;

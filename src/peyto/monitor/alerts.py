@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -129,12 +130,34 @@ class AlertStore(Protocol):
         """Record that the ``what`` webhook post was delivered."""
         ...
 
+    def streaks(self) -> dict[tuple[str, str], int]:
+        """Consecutive breaching cycles per ``(rule, key)`` of rules waiting for ``for``."""
+        ...
+
+    def save_streaks(
+        self,
+        changed: Mapping[tuple[str, str], int],
+        cleared: Collection[tuple[str, str]],
+        now: datetime,
+    ) -> None:
+        """Upsert the ``changed`` counts and delete the ``cleared`` ones."""
+        ...
+
 
 _COLS = "rule, key, state, first_seen, last_seen, resolved_at, details"
 _UNDELIVERED = (
     "(coalesce((details->>'open_posted')::boolean, false) = false"
     " OR (state = 'resolved' AND coalesce((details->>'resolve_posted')::boolean, false) = false))"
 )
+
+
+_STREAKS_SQL = "SELECT rule, key, breaches FROM monitoring.streaks"
+_STREAK_UPSERT = (
+    "INSERT INTO monitoring.streaks (rule, key, breaches, updated_at) VALUES (%s, %s, %s, %s)"
+    " ON CONFLICT (rule, key) DO UPDATE SET breaches = EXCLUDED.breaches,"
+    " updated_at = EXCLUDED.updated_at"
+)
+_STREAK_DELETE = "DELETE FROM monitoring.streaks WHERE rule = %s AND key = %s"
 
 
 class PostgresAlertStore:
@@ -188,12 +211,29 @@ class PostgresAlertStore:
             (Jsonb({f"{what}_posted": True}), record.rule, record.key, record.first_seen),
         )
 
+    def streaks(self) -> dict[tuple[str, str], int]:
+        rows = self._conn.execute(_STREAKS_SQL).fetchall()
+        return {(rule, key): breaches for rule, key, breaches in rows}
+
+    def save_streaks(
+        self,
+        changed: Mapping[tuple[str, str], int],
+        cleared: Collection[tuple[str, str]],
+        now: datetime,
+    ) -> None:
+        with self._conn.cursor() as cur:
+            if changed:
+                cur.executemany(_STREAK_UPSERT, [(r, k, n, now) for (r, k), n in changed.items()])
+            if cleared:
+                cur.executemany(_STREAK_DELETE, list(cleared))
+
 
 class InMemoryAlertStore:
     """Test double with the same semantics as ``PostgresAlertStore``."""
 
     def __init__(self) -> None:
         self.rows: list[AlertRecord] = []
+        self._streaks: dict[tuple[str, str], int] = {}
 
     def _find(self, rule: str, key: str) -> int | None:
         for i, r in enumerate(self.rows):
@@ -231,3 +271,16 @@ class InMemoryAlertStore:
         for i, r in enumerate(self.rows):
             if (r.rule, r.key, r.first_seen) == (record.rule, record.key, record.first_seen):
                 self.rows[i] = replace(r, details={**r.details, f"{what}_posted": True})
+
+    def streaks(self) -> dict[tuple[str, str], int]:
+        return dict(self._streaks)
+
+    def save_streaks(
+        self,
+        changed: Mapping[tuple[str, str], int],
+        cleared: Collection[tuple[str, str]],
+        now: datetime,
+    ) -> None:
+        self._streaks.update(changed)
+        for item in cleared:
+            self._streaks.pop(item, None)

@@ -32,7 +32,7 @@ InsertJob = Callable[..., UUID]
 def clean(db: Db) -> Iterator[Db]:
     db["super"].execute(
         "TRUNCATE core.spec_versions, core.specs, core.calendars, forecast.published,"
-        " monitoring.data_checks, monitoring.alerts CASCADE"
+        " monitoring.data_checks, monitoring.alerts, monitoring.streaks CASCADE"
     )
     yield db
 
@@ -326,6 +326,14 @@ def test_alerts_unique_open_index_rejects_second_open_row(clean: Db) -> None:
     rec = AlertRecord("r", "k", "open", NOW, NOW)
     assert store.open(rec)
     assert not store.open(rec)
+
+
+def test_streaks_round_trip_through_postgres(clean: Db) -> None:
+    store = PostgresAlertStore(clean["monitor"])
+    store.save_streaks({("r", "k"): 1, ("r", "j"): 2}, [], NOW)
+    assert store.streaks() == {("r", "k"): 1, ("r", "j"): 2}
+    store.save_streaks({("r", "k"): 2}, [("r", "j")], NOW)
+    assert PostgresAlertStore(clean["monitor"]).streaks() == {("r", "k"): 2}
 
 
 def _fresh(db: Db) -> psycopg.Connection[Any]:

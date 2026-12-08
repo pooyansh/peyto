@@ -280,3 +280,21 @@ def test_alerts_of_a_check_that_is_not_registered_at_all_resolve(parts: Parts) -
     assert notifier.states == ["open", "resolved"]
     assert notifier.sent[1][1].details["reason"] == "check not running"
     assert store.rows[0].state == "resolved"
+
+
+def test_for_streak_survives_a_restart(parts: Parts) -> None:
+    engine, clock, notifier, store, _ = parts
+    hot = _obs("heartbeat_age_s", "running", 300)
+    engine.evaluate([hot])  # 1 of 2 breaching cycles
+    config = load_monitoring_config(YAML, {"HOOK": "https://hook.test/a"})
+    restarted = RuleEngine(config, store, notifier, None, clock)
+    restarted.evaluate([hot])
+    assert notifier.states == ["open"]
+
+    # A recovery clears the persisted count, so the next breach starts again from one.
+    restarted.evaluate([_obs("heartbeat_age_s", "running", 10)])
+    again = RuleEngine(config, store, notifier, None, clock)
+    again.evaluate([hot])
+    assert notifier.states == ["open", "resolved"]
+    again.evaluate([hot])
+    assert notifier.states == ["open", "resolved", "open"]
