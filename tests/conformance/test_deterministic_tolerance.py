@@ -196,3 +196,98 @@ class TestNonFloatColumnsMustMatchExactly:
         except ConformanceError:
             return
         raise AssertionError("expected ConformanceError for swapped h")
+
+
+class TestTwoToleranceClasses:
+    """Test that deterministic and non-deterministic plugins use different tolerances."""
+
+    def setup_method(self) -> None:
+        _reset_counters()
+
+    def test_non_deterministic_plugin_with_1e_minus_7_drift_passes_roundtrip(self) -> None:
+        """A non-deterministic plugin with ~1e-7 relative drift should pass roundtrip."""
+        # Use the _LargeDrift class but with 1e-7 drift instead of 1e-3
+        class _NonDeterministicWithSmallDrift(SeasonalNaive):
+            name: ClassVar[str] = "test_non_det_small_drift"
+            _predict_count: ClassVar[int] = 0
+            capabilities = SeasonalNaive.capabilities.__class__(
+                requires_fit=SeasonalNaive.capabilities.requires_fit,
+                global_model=SeasonalNaive.capabilities.global_model,
+                past_covariates=SeasonalNaive.capabilities.past_covariates,
+                future_covariates=SeasonalNaive.capabilities.future_covariates,
+                static_covariates=SeasonalNaive.capabilities.static_covariates,
+                output=SeasonalNaive.capabilities.output,
+                strategy=SeasonalNaive.capabilities.strategy,
+                max_lag=SeasonalNaive.capabilities.max_lag,
+                max_horizon=SeasonalNaive.capabilities.max_horizon,
+                min_history=SeasonalNaive.capabilities.min_history,
+                hardware=SeasonalNaive.capabilities.hardware,
+                deterministic=False,  # Non-deterministic
+            )
+            params_schema = SeasonalNaive.params_schema
+
+            def predict(
+                self, inputs: ForecastInputs, *, quantiles: tuple[float, ...] = (0.5,)
+            ) -> ForecastOutput:
+                out = super().predict(inputs, quantiles=quantiles)
+                type(self)._predict_count += 1
+                if type(self)._predict_count > 1:
+                    # Add 1e-7 drift - within loose tolerance but outside tight tolerance
+                    drift = np.full(out.table.num_rows, 1e-7)
+                    table = _shift_float_columns(out.table, drift)
+                    return ForecastOutput(table, out.quantiles)
+                return out
+
+            def save(self, directory: str) -> dict[str, str]:
+                return SeasonalNaive.save(self, directory)
+
+            @classmethod
+            def load(cls, directory: str, manifest: dict[str, str]) -> "Self":
+                return SeasonalNaive.load(directory, manifest)
+
+        fixture = _Fixture(_NonDeterministicWithSmallDrift)
+        # Roundtrip should pass with loose tolerance (rtol=1e-6)
+        from peyto.conformance import check_roundtrip
+        check_roundtrip(_NonDeterministicWithSmallDrift, fixture)  # must not raise
+
+    def test_deterministic_plugin_with_1e_minus_7_drift_fails_deterministic(self) -> None:
+        """A deterministic plugin with 1e-7 drift should fail deterministic check."""
+        # Use the _LargeDrift class but with 1e-7 drift instead of 1e-3
+        class _DeterministicWithSmallDrift(SeasonalNaive):
+            name: ClassVar[str] = "test_det_small_drift"
+            _predict_count: ClassVar[int] = 0
+            capabilities = SeasonalNaive.capabilities.__class__(
+                requires_fit=SeasonalNaive.capabilities.requires_fit,
+                global_model=SeasonalNaive.capabilities.global_model,
+                past_covariates=SeasonalNaive.capabilities.past_covariates,
+                future_covariates=SeasonalNaive.capabilities.future_covariates,
+                static_covariates=SeasonalNaive.capabilities.static_covariates,
+                output=SeasonalNaive.capabilities.output,
+                strategy=SeasonalNaive.capabilities.strategy,
+                max_lag=SeasonalNaive.capabilities.max_lag,
+                max_horizon=SeasonalNaive.capabilities.max_horizon,
+                min_history=SeasonalNaive.capabilities.min_history,
+                hardware=SeasonalNaive.capabilities.hardware,
+                deterministic=True,  # Deterministic
+            )
+            params_schema = SeasonalNaive.params_schema
+
+            def predict(
+                self, inputs: ForecastInputs, *, quantiles: tuple[float, ...] = (0.5,)
+            ) -> ForecastOutput:
+                out = super().predict(inputs, quantiles=quantiles)
+                type(self)._predict_count += 1
+                if type(self)._predict_count > 1:
+                    # Add 1e-7 drift - outside tight tolerance (rtol=1e-9)
+                    drift = np.full(out.table.num_rows, 1e-7)
+                    table = _shift_float_columns(out.table, drift)
+                    return ForecastOutput(table, out.quantiles)
+                return out
+
+        _DeterministicWithSmallDrift._predict_count = 0
+        fixture = _Fixture(_DeterministicWithSmallDrift)
+        try:
+            check_deterministic(_DeterministicWithSmallDrift, fixture)
+        except ConformanceError:
+            return
+        raise AssertionError("expected ConformanceError from check_deterministic with 1e-7 drift")
