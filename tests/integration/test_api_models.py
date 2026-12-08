@@ -6,12 +6,13 @@ import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
 from contract import make_manifest, save_model
+from psycopg.types.json import Jsonb
 
 from peyto.api._gate_evidence import assemble_evidence
 from peyto.api.settings import ApiSettings
@@ -61,25 +62,80 @@ def _spec_dict(name: str, gate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+CONFIG_HASH = "cfg-hash"
+
+
 class Env:
     """A registered spec plus helpers to register versions into the shared registry."""
 
-    def __init__(self, name: str, registry: FilesystemRegistry, tmp: Path) -> None:
+    def __init__(
+        self,
+        name: str,
+        registry: FilesystemRegistry,
+        tmp: Path,
+        db: Db,
+        insert_job: Callable[..., UUID],
+    ) -> None:
         self.name = name
         self.registry = registry
         self._tmp = tmp
+        self._db = db
+        self._insert_job = insert_job
 
-    def version(self, metrics: dict[str, float], author: str = "alice", **tags: str) -> int:
+    def backtest(
+        self,
+        metrics: dict[str, float],
+        *,
+        state: str = "SUCCEEDED",
+        spec_version: int = 1,
+        config_hash: str = CONFIG_HASH,
+        champion: tuple[int, dict[str, float]] | None = None,
+    ) -> UUID:
+        """Record a backtest job and its forecast.backtests row; return the job id."""
+        job_id = self._insert_job(
+            self._db["super"], kind="backtest", queue="experiment", spec_name=self.name, state=state
+        )
+        self._db["super"].execute(
+            "INSERT INTO forecast.backtests (job_id, attempt, spec, spec_version, config_hash,"
+            " plugin, plugin_version, origins, metrics, champion_version, champion_metrics)"
+            " VALUES (%s, 1, %s, %s, %s, 'seasonal_naive', '0.1.0', %s, %s, %s, %s)",
+            (
+                job_id,
+                self.name,
+                spec_version,
+                config_hash,
+                [],
+                Jsonb(metrics),
+                champion[0] if champion else None,
+                Jsonb(champion[1]) if champion else None,
+            ),
+        )
+        return job_id
+
+    def version(
+        self,
+        metrics: dict[str, float],
+        author: str = "alice",
+        *,
+        backtest_run_id: UUID | str | None = None,
+        **tags: str,
+    ) -> int:
+        """Register a version; unless ``backtest_run_id`` is given, link a fresh good backtest."""
+        run_id = self.backtest(metrics) if backtest_run_id is None else backtest_run_id
         model_dir = self._tmp / f"m{uuid4().hex[:6]}"
         model_dir.mkdir()
         _, artifact = save_model(model_dir)
-        manifest = dataclasses.replace(make_manifest(f"run-{uuid4().hex[:6]}"), spec_name=self.name)
+        manifest = dataclasses.replace(
+            make_manifest(f"run-{uuid4().hex[:6]}"),
+            spec_name=self.name,
+            backtest_run_id=str(run_id),
+        )
         number = self.registry.register(self.name, str(model_dir), artifact, manifest, metrics)
         recorded = {
-            "backtest_state": "SUCCEEDED",
             "conformance": "passed",
             "submitted_by": author,
             "spec_version": "1",
+            "config_hash": CONFIG_HASH,
             **tags,
         }
         for key, value in recorded.items():
@@ -88,7 +144,9 @@ class Env:
 
 
 @pytest.fixture
-def make_env(db: Db, api_settings: ApiSettings, tmp_path: Path) -> Callable[..., Env]:
+def make_env(
+    db: Db, api_settings: ApiSettings, tmp_path: Path, insert_job: Callable[..., UUID]
+) -> Callable[..., Env]:
     db["super"].execute("TRUNCATE core.promotions")
 
     def factory(gate: dict[str, Any] | None = None) -> Env:
@@ -99,7 +157,8 @@ def make_env(db: Db, api_settings: ApiSettings, tmp_path: Path) -> Callable[...,
             db["api"], spec, submitted_by="alice", plugins=discover_plugins()
         )
         assert stored.version.version == 1
-        return Env(name, FilesystemRegistry(api_settings.registry_root or ""), tmp_path)
+        registry = FilesystemRegistry(api_settings.registry_root or "")
+        return Env(name, registry, tmp_path, db, insert_job)
 
     return factory
 
@@ -184,16 +243,80 @@ def test_gate_evidence_sees_metrics_through_a_read_only_registry(
     assert evidence.backtest.wape == GOOD["wape"]
 
 
-def test_non_numeric_backtest_spec_version_fails_backtest_exists_without_500(
+def _backtest_exists_reason(client: Any, env: Env, version: int) -> tuple[str, str]:
+    r = client.get(f"/v1/models/{env.name}/versions/{version}/gate")
+    assert r.status_code == 200
+    check = {c["name"]: c for c in r.json()["checks"]}["backtest_exists"]
+    assert r.json()["ready_for_approval"] is (check["status"] == "passed")
+    return check["status"], check["reason"]
+
+
+def test_version_without_backtest_run_id_has_no_backtest_evidence(
+    make_env: Callable[..., Env], api_client: ApiClientFactory, db: Db
+) -> None:
+    env = make_env()
+    v = env.version(GOOD, backtest_run_id="")
+    status, reason = _backtest_exists_reason(api_client(), env, v)
+    assert (status, reason) == ("failed", "no backtest linked to this version")
+    _, evidence = assemble_evidence(db["api"], env.registry, env.name, v)
+    assert evidence.backtest is None
+
+
+def test_malformed_or_unknown_backtest_run_id_is_no_evidence_without_500(
     make_env: Callable[..., Env], api_client: ApiClientFactory
 ) -> None:
     env = make_env()
-    v = env.version(GOOD, backtest_spec_version="latest")
-    r = api_client().get(f"/v1/models/{env.name}/versions/{v}/gate")
-    assert r.status_code == 200
-    checks = {c["name"]: c for c in r.json()["checks"]}
-    assert checks["backtest_exists"]["status"] == "failed"
-    assert r.json()["ready_for_approval"] is False
+    client = api_client()
+    for run_id in ("latest", str(uuid4())):
+        v = env.version(GOOD, backtest_run_id=run_id)
+        assert _backtest_exists_reason(client, env, v)[0] == "failed"
+
+
+def test_backtest_job_state_comes_from_the_job_not_a_tag(
+    make_env: Callable[..., Env], api_client: ApiClientFactory
+) -> None:
+    env = make_env()
+    v = env.version(GOOD, backtest_run_id=env.backtest(GOOD, state="RUNNING"))
+    status, reason = _backtest_exists_reason(api_client(), env, v)
+    assert status == "failed"
+    assert "RUNNING" in reason
+
+
+@pytest.mark.parametrize("override", [{"spec_version": 2}, {"config_hash": "other"}])
+def test_backtest_of_another_spec_version_or_config_fails_backtest_exists(
+    make_env: Callable[..., Env], api_client: ApiClientFactory, override: dict[str, Any]
+) -> None:
+    env = make_env()
+    v = env.version(GOOD, backtest_run_id=env.backtest(GOOD, **override))
+    status, reason = _backtest_exists_reason(api_client(), env, v)
+    assert (status, reason) == ("failed", "backtest spec version or config does not match")
+
+
+def test_champion_scored_on_the_same_origins_beats_its_registry_metrics(
+    make_env: Callable[..., Env], db: Db
+) -> None:
+    env = make_env()
+    champion = env.version({**GOOD, "wape": 0.01}, author="bob")  # flattering own metrics
+    env.registry.set_alias(env.name, "champion", champion)
+    run = env.backtest(GOOD, champion=(champion, {"wape": 0.30}))
+    candidate = env.version(GOOD, backtest_run_id=run)
+    _, evidence = assemble_evidence(db["api"], env.registry, env.name, candidate)
+    assert evidence.champion is not None
+    assert evidence.champion.wape == 0.30
+
+
+def test_champion_falls_back_to_registry_metrics_when_backtest_scored_another_champion(
+    make_env: Callable[..., Env], db: Db
+) -> None:
+    env = make_env()
+    old = env.version(GOOD)
+    champion = env.version({**GOOD, "wape": 0.07})
+    env.registry.set_alias(env.name, "champion", champion)
+    run = env.backtest(GOOD, champion=(old, {"wape": 0.30}))
+    candidate = env.version(GOOD, backtest_run_id=run)
+    _, evidence = assemble_evidence(db["api"], env.registry, env.name, candidate)
+    assert evidence.champion is not None
+    assert evidence.champion.wape == 0.07
 
 
 def test_promote_happy_path_moves_aliases_and_audits(

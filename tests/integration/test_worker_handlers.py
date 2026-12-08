@@ -240,9 +240,7 @@ def test_train_registers_v1_with_gate_tags_and_metrics(env: Env) -> None:
     registry = FilesystemRegistry(env.registry_root)
     assert [v.number for v in registry.list_versions(env.spec)] == [1]
     tags = _tags(env, 1)
-    assert tags["backtest_state"] == "SUCCEEDED"
-    assert tags["backtest_spec_version"] == "1"
-    assert tags["backtest_config_hash"] == tags["config_hash"]
+    assert not {"backtest_state", "backtest_spec_version", "backtest_config_hash"} & set(tags)
     assert tags["spec_hash"] != tags["config_hash"]  # spec_hash stays the spec content hash
     assert tags["conformance"] == "passed"
     assert tags["submitted_by"] == "alice"
@@ -271,12 +269,26 @@ def test_train_without_backtest_registers_but_fails_backtest_exists(env: Env) ->
     train_id = env.train()
     assert env.row(train_id)["state"] == "SUCCEEDED"
     tags = _tags(env, 1)
-    assert "backtest_state" not in tags
+    assert not tags.get("backtest_run_id")
     registry = FilesystemRegistry(env.registry_root)
     assert dict(registry.metrics(env.spec, 1)) == {}
     config, evidence = assemble_evidence(env.db["api"], registry, env.spec, 1)
     result = gate_evaluate(config, evidence, approver=None)
     assert {c.name: c.status for c in result.checks}["backtest_exists"] == "failed"
+
+
+def test_gate_scores_the_champion_from_the_backtest_row(env: Env, tmp_path: Path) -> None:
+    champion = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    env.backtest()
+    env.train()
+    registry = FilesystemRegistry(env.registry_root)
+    _, evidence = assemble_evidence(env.db["api"], registry, env.spec, champion + 1)
+    row_metrics = env.scalar(
+        "SELECT champion_metrics FROM forecast.backtests WHERE spec = %s", env.spec
+    )
+    assert evidence.champion is not None
+    assert evidence.champion.version == champion
+    assert evidence.champion.wape == row_metrics["wape"]  # the registry has no metrics for it
 
 
 def test_train_incremental_on_full_only_plugin_falls_back_to_full(env: Env, tmp_path: Path) -> None:
@@ -287,7 +299,7 @@ def test_train_incremental_on_full_only_plugin_falls_back_to_full(env: Env, tmp_
     assert tags["retrain_strategy"] == "full"
     assert tags["fallback_reason"] == "plugin does not support incremental"
     assert "parent_version" not in tags
-    assert tags["champion_wape"]
+    assert "champion_wape" not in tags
 
 
 def test_train_unknown_strategy_fails_the_job(env: Env) -> None:

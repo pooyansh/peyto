@@ -38,7 +38,7 @@ STRATEGIES = ("full", "incremental")
 _conformance_cache: dict[tuple[str, str], bool] = {}
 
 _EVIDENCE_SQL = (
-    "SELECT b.job_id, b.metrics, b.champion_metrics FROM forecast.backtests b"
+    "SELECT b.job_id, b.metrics FROM forecast.backtests b"
     " JOIN core.jobs j ON j.id = b.job_id AND j.state = 'SUCCEEDED'"
     " WHERE b.spec = %s AND b.spec_version = %s AND b.config_hash = %s"
     " {extra} ORDER BY b.created_at DESC LIMIT 1"
@@ -49,7 +49,6 @@ _EVIDENCE_SQL = (
 class _Evidence:
     job_id: Any
     metrics: dict[str, float]
-    champion_metrics: dict[str, float] | None
 
 
 def _conformance_passed(cls: type[Forecaster]) -> bool:
@@ -83,7 +82,7 @@ def _find_evidence(
             cur.execute(_EVIDENCE_SQL.format(extra=extra), (*base, *params))
             row = cur.fetchone()
             if row is not None:
-                return _Evidence(row["job_id"], row["metrics"], row["champion_metrics"])
+                return _Evidence(row["job_id"], row["metrics"])
     return None
 
 
@@ -157,12 +156,7 @@ def _run_id(conn: psycopg.Connection[Any], lease: Lease) -> str:
 
 
 def _tags(
-    cls: type[Forecaster],
-    lease: Lease,
-    spec_version: int,
-    cfg_hash: str,
-    evidence: _Evidence | None,
-    choice: StrategyChoice,
+    cls: type[Forecaster], lease: Lease, cfg_hash: str, choice: StrategyChoice
 ) -> dict[str, str]:
     tags = {
         "conformance": "passed" if _conformance_passed(cls) else "failed",
@@ -171,13 +165,6 @@ def _tags(
         # The gate requires the backtest to have run on this exact backtest+model config.
         "config_hash": cfg_hash,
     }
-    if evidence is not None:
-        tags["backtest_state"] = "SUCCEEDED"
-        tags["backtest_spec_version"] = str(spec_version)
-        tags["backtest_config_hash"] = cfg_hash
-        champion_wape = (evidence.champion_metrics or {}).get("wape")
-        if champion_wape is not None:
-            tags["champion_wape"] = str(champion_wape)
     if lease.job.submitted_by:
         tags["submitted_by"] = lease.job.submitted_by
     if choice.parent_version is not None:
@@ -197,10 +184,13 @@ def _requested_strategy(payload: dict[str, Any]) -> Literal["full", "incremental
 def handle_train(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
-    """Fit the spec's model, register it as a new version and tag it with its evidence.
+    """Fit the spec's model, register it as a new version and link its backtest.
 
-    Without a matching successful backtest the version is still registered, but carries no
-    ``backtest_*`` tags and no metrics, so the promotion gate fails ``backtest_exists``.
+    The version records ``backtest_run_id`` (the backtest job) and the ``config_hash`` tag; the
+    gate reads the evidence from ``forecast.backtests``. The backtest metrics are also
+    registered as version metrics, for visibility. Without a matching successful backtest the
+    version is still registered, with no ``backtest_run_id`` and no metrics, so the promotion
+    gate fails ``backtest_exists``.
     """
     spec, grid, spec_version = load_job_spec(conn, lease.job)
     cls = plugin_class(spec)
@@ -232,7 +222,7 @@ def handle_train(
     keeper.check()
     metrics = evidence.metrics if evidence else {}
     version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
-    tags = _tags(cls, lease, spec_version, cfg_hash, evidence, choice)
+    tags = _tags(cls, lease, cfg_hash, choice)
     for key, value in tags.items():
         ctx.registry.set_tag(name, version, key, value)
     record_manifest(
