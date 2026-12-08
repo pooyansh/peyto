@@ -1,8 +1,9 @@
-"""materialize job against Feast: online store gets the latest value; reruns are no-ops."""
+"""materialize job against Feast: online store gets the latest value; reruns are idempotent."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -66,7 +67,7 @@ def _materialize(
     return job_id
 
 
-def test_materialize_serves_latest_value_and_a_rerun_is_a_noop(
+def test_materialize_serves_latest_value_and_a_rerun_is_idempotent(
     db: Db,
     features_conns: Db,
     insert_job: Callable[..., UUID],
@@ -81,10 +82,11 @@ def test_materialize_serves_latest_value_and_a_rerun_is_a_noop(
     assert _online(feast_store) == [2.0]
     assert run_manifest(db["super"], first)["materialized_to"].endswith("+00:00")
 
-    # Wipe the online table: a second run with no new data must not write anything back.
+    # Wipe the online table: a second run re-reads the overlap window and upserts the same latest
+    # value, so the online store is whole again (idempotent, not a no-op).
     features_conns["super"].execute("TRUNCATE online.peyto_target_values")
     _materialize(db, insert_job, postgres_container, tmp_path, feast_source)
-    assert _online(feast_store) == [None]
+    assert _online(feast_store) == [2.0]
 
 
 def test_materialize_picks_up_data_that_arrived_since_the_last_run(
@@ -113,3 +115,33 @@ def test_factory_builds_a_feast_source_from_env(feast_dsn: Any, feast_store: Fea
         "FEAST_PG_USER": feast_dsn.user,
     }
     assert isinstance(build_feature_source(env), FeastFeatureSource)
+
+
+def _online_for(store: FeatureStore, entity: str) -> list[Any]:
+    got = store.get_online_features(
+        features=store.get_feature_service("target_values_v1"),
+        entity_rows=[{"entity_id": entity, "target_ts": PERIOD}],
+    ).to_dict()
+    return list(got["y"])
+
+
+def _put_at(conn: psycopg.Connection[Any], entity: str, y: float, known: datetime) -> None:
+    conn.execute(
+        "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
+        " VALUES (%s, %s, %s, %s)",
+        (entity, PERIOD, y, known),
+    )
+
+
+def test_a_row_committed_late_below_the_last_end_is_still_materialized(
+    features_conns: Db, feast_source: FeastFeatureSource, feast_store: FeatureStore
+) -> None:
+    # Every end stays in the past: the session's registry keeps the largest one it has seen.
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    _put_at(features_conns["loader"], "first", 1.0, now - timedelta(minutes=30))
+    feast_source.materialize(now - timedelta(minutes=20))
+    assert _online_for(feast_store, "first") == [1.0]
+
+    _put_at(features_conns["loader"], "late", 2.0, now - timedelta(minutes=25))
+    feast_source.materialize(now - timedelta(minutes=10))
+    assert _online_for(feast_store, "late") == [2.0]

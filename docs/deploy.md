@@ -43,7 +43,12 @@ the `features` schema, but cannot change the schema. `feast-apply` uses the `fea
 owns the registry and online tables. Without `PEYTO_FEATURE_SOURCE` (or with `postgres`) the
 workers read `features.observations` through `PEYTO_FEATURES_DSN`. Feast reads need
 `target_values` rows (`entity_id`, ISO-8601 UTC `target_ts`, `y`, `event_timestamp` = when the
-value became known).
+value became known). The `target_values` view has no TTL, so old values stay readable.
+
+Each materialize run starts `PEYTO_MATERIALIZE_OVERLAP` (a duration such as `30m`, default `1h`)
+before the end of the last run and re-upserts the latest value per key. A loader must therefore
+set `event_timestamp` no older than its commit time minus that overlap, or the row never reaches
+the online store.
 
 ## Registry settings
 

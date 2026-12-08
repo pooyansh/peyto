@@ -158,6 +158,12 @@ def load_feast_observations(
     ``event_timestamp`` is the knowledge time (``loaded_at``) and ``target_ts`` the period start
     as the ISO-8601 UTC join key (see :func:`peyto.features.keys.target_key`).
 
+    Contract with materialization: ``FeastFeatureSource.materialize`` re-reads a window that
+    starts ``PEYTO_MATERIALIZE_OVERLAP`` (default 1 h) before the last materialized end, so
+    ``loaded_at`` must not be older than the commit time minus that overlap. A row committed
+    later than that with an older ``event_timestamp`` is never put online (offline reads still
+    see it).
+
     Args:
         conn: Connection with INSERT on features.target_values.
         table: Observations with columns series_id, ds, y.

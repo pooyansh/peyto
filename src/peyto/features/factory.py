@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 
 import psycopg
 
 from peyto.features.port import FeatureSource
 from peyto.features.postgres import PostgresFeatureSource
+from peyto.timegrid import parse_duration
 
-__all__ = ["FEATURE_SOURCE_ENV", "build_feature_source"]
+__all__ = ["FEATURE_SOURCE_ENV", "MATERIALIZE_OVERLAP_ENV", "build_feature_source"]
 
 FEATURE_SOURCE_ENV = "PEYTO_FEATURE_SOURCE"
+MATERIALIZE_OVERLAP_ENV = "PEYTO_MATERIALIZE_OVERLAP"
 _KINDS = ("postgres", "feast")
 
 
@@ -27,7 +30,8 @@ def build_feature_source(env: Mapping[str, str] | None = None) -> FeatureSource:
 
     Returns:
         ``PostgresFeatureSource`` (reads ``PEYTO_FEATURES_DSN``) or ``FeastFeatureSource``
-        (reads ``FEAST_PG_HOST/PORT/DB/USER/PW/SSLMODE``).
+        (reads ``FEAST_PG_HOST/PORT/DB/USER/PW/SSLMODE`` and the optional
+        ``PEYTO_MATERIALIZE_OVERLAP`` duration such as ``30m``, default ``1h``).
 
     Raises:
         ValueError: On an unknown kind or missing settings.
@@ -59,12 +63,23 @@ def _feast(env: Mapping[str, str]) -> FeatureSource:
     from feast import FeatureStore
 
     from peyto.feast_repo.config import DsnParts, repo_config
-    from peyto.features.feast import FeastFeatureSource
+    from peyto.features.feast import DEFAULT_OVERLAP, FeastFeatureSource
 
     parts = DsnParts.from_env(env)
+    overlap = _overlap(env, DEFAULT_OVERLAP)
 
     def connect() -> psycopg.Connection[Any]:
         return psycopg.connect(**parts.connect_kwargs(), autocommit=True)
 
     connect().close()
-    return FeastFeatureSource(FeatureStore(config=repo_config(parts)), connect)
+    return FeastFeatureSource(FeatureStore(config=repo_config(parts)), connect, overlap=overlap)
+
+
+def _overlap(env: Mapping[str, str], default: timedelta) -> timedelta:
+    raw = env.get(MATERIALIZE_OVERLAP_ENV)
+    if not raw:
+        return default
+    try:
+        return parse_duration(raw)
+    except ValueError as exc:
+        raise ValueError(f"{MATERIALIZE_OVERLAP_ENV}: {exc}") from exc

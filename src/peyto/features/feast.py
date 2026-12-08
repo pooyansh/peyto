@@ -9,7 +9,7 @@ that is the time the value became known.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -22,9 +22,11 @@ from psycopg import sql
 from peyto.features.keys import target_key
 from peyto.features.port import OBSERVATION_SCHEMA
 
-__all__ = ["FeastFeatureSource"]
+__all__ = ["DEFAULT_OVERLAP", "FeastFeatureSource"]
 
 _FEATURE = "y"
+DEFAULT_OVERLAP = timedelta(hours=1)
+_EARLIEST_SQL = "SELECT min(event_timestamp) FROM {table}"
 _SERIES_SQL = "SELECT DISTINCT entity_id FROM {table} WHERE event_timestamp <= %s ORDER BY 1"
 _KEYS_SQL = (
     "SELECT DISTINCT entity_id, target_ts FROM {table} WHERE event_timestamp <= %s"
@@ -40,12 +42,22 @@ class FeastFeatureSource:
     Args:
         store: Feast store whose registry contains the dataset's feature view.
         connect: Opens a read-only-capable connection to the offline store database. Used for
-            the two things Feast cannot answer: which entities exist and which periods exist.
+            the two things Feast cannot answer: which entities and periods exist.
+        overlap: How far before the last materialized end each materialize run starts again,
+            so rows the loader committed late (``event_timestamp`` below that end) still reach
+            the online store.
     """
 
-    def __init__(self, store: FeatureStore, connect: Callable[[], psycopg.Connection[Any]]) -> None:
+    def __init__(
+        self,
+        store: FeatureStore,
+        connect: Callable[[], psycopg.Connection[Any]],
+        *,
+        overlap: timedelta = DEFAULT_OVERLAP,
+    ) -> None:
         self._store = store
         self._connect = connect
+        self._overlap = overlap
         self._tables: dict[str, sql.SQL] = {}
 
     def _table(self, dataset: str) -> sql.SQL | None:
@@ -191,14 +203,34 @@ class FeastFeatureSource:
         out = pa.Table.from_pandas(observed, schema=OBSERVATION_SCHEMA, preserve_index=False)
         return out.sort_by([("series_id", "ascending"), ("ds", "ascending")])
 
-    def materialize(self, end: datetime) -> Mapping[str, Any]:
-        """Load values known up to ``end`` into the online store, from the last materialized end.
+    def _earliest(self, view_name: str) -> datetime | None:
+        """Earliest ``event_timestamp`` in the view's offline table (None when it is empty)."""
+        table = self._table(view_name)
+        if table is None:
+            return None
+        with self._read_only() as conn:
+            rows = self._query(conn, sql.SQL(_EARLIEST_SQL).format(table=table), [])
+        return rows[0][0] if rows else None
 
-        Feast tracks the materialized interval per feature view, so a repeat call with nothing
-        new written since is a no-op.
+    def _window_start(self, view_name: str, last_end: datetime | None) -> datetime | None:
+        if last_end is not None:
+            return last_end - self._overlap
+        return self._earliest(view_name)
+
+    def materialize(self, end: datetime) -> Mapping[str, Any]:
+        """Load values known up to ``end`` into the online store.
+
+        Per feature view the window starts ``overlap`` before the end of the last materialized
+        interval (the earliest value on the first run) and re-upserts the latest value of every
+        key in it, which is idempotent. The overlap catches rows committed late; see
+        :func:`peyto.features.postgres.load_feast_observations` for the loader's side of that
+        contract.
 
         Returns:
             Manifest entries: ``materialized_to`` (``end`` as ISO-8601).
         """
-        self._store.materialize_incremental(end_date=end)
+        for view in self._store.list_feature_views():
+            start = self._window_start(view.name, view.most_recent_end_time)
+            if start is not None and start < end:
+                self._store.materialize(start_date=start, end_date=end, feature_views=[view.name])
         return {"materialized_to": end.isoformat()}
