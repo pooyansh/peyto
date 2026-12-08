@@ -8,7 +8,9 @@ from feast.types import Float64
 from peyto.feast_repo.entities import entity_id, target_ts
 from peyto.feast_repo.sources import target_values_source
 
-TTL = timedelta(days=3650)
+# Feast 0.68: a zero TTL means the values never expire, for historical retrieval (no lower bound
+# on event_timestamp) and for materialization. The SQL helpers apply no age bound either.
+TTL = timedelta(0)
 
 target_values = FeatureView(
     name="target_values",

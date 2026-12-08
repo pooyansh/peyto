@@ -19,7 +19,7 @@ from feast import FeatureStore
 from feast.errors import FeatureViewNotFoundException
 from psycopg import sql
 
-from peyto.features.keys import parse_target_key, target_key
+from peyto.features.keys import target_key
 from peyto.features.port import OBSERVATION_SCHEMA
 
 __all__ = ["FeastFeatureSource"]

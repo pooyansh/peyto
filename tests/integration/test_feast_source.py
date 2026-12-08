@@ -109,3 +109,15 @@ def test_sparse_series_send_only_existing_keys_to_feast(
     assert got.column("series_id").to_pylist() == sids
     assert got.column("ds").to_pylist() == stamps
     assert got.column("y").to_pylist() == [float(i) for i in range(6)]
+
+
+def test_values_older_than_ten_years_are_still_read(
+    feast_source_for: Callable[..., FeastFeatureSource],
+    features_conns: dict[str, psycopg.Connection[Any]],
+) -> None:
+    features_conns["super"].execute("TRUNCATE features.target_values")
+    old = KNOWN - timedelta(days=365 * 11)
+    rows = observation_table(["a"], [T0], [7.0])
+    load_feast_observations(features_conns["loader"], rows, old)
+    got = feast_source_for("feature_reader").history(DATASET, start=None, end=T0 + DAY, as_of=KNOWN)
+    assert got.column("y").to_pylist() == [7.0]
