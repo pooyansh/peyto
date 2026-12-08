@@ -332,7 +332,16 @@ class ArtifactManifest:
 
 @runtime_checkable
 class Forecaster(Protocol):
-    """Model plugin contract."""
+    """Model plugin contract.
+
+    Optional classmethod hook: ``conformance_instance(cls) -> Self``.
+
+    When present, the conformance gate uses this hook to build plugin instances instead of
+    calling ``cls()`` directly. This allows plugins that need config or pretrained weights
+    at init to pass the gate without making it depend on the network.
+
+    When absent, the gate falls back to ``cls()``. Existing plugins are unaffected.
+    """
 
     name: ClassVar[str]
     version: ClassVar[str]

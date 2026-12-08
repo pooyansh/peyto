@@ -49,6 +49,21 @@ _DETERMINISTIC_RTOL = 1e-9
 _DETERMINISTIC_ATOL = 1e-12
 
 
+def _instantiate_plugin(plugin_cls: type[Forecaster]) -> Forecaster:
+    """Build a plugin instance for conformance checks.
+
+    Uses the optional ``conformance_instance`` classmethod hook if present; otherwise
+    falls back to ``plugin_cls()``. This allows plugins that need config or pretrained
+    weights at init to pass the gate without making it depend on the network.
+    """
+    from typing import cast
+
+    hook = getattr(plugin_cls, "conformance_instance", None)
+    if hook is not None:
+        return cast(Forecaster, hook())
+    return plugin_cls()
+
+
 class ConformanceError(Exception):
     """A conformance check failed; the message says how."""
 
@@ -163,7 +178,8 @@ def _variants(
 
 
 def _fit_predict(plugin_cls: type[Forecaster], inputs: ForecastInputs) -> pa.Table:
-    return plugin_cls().fit(inputs, seed=0).predict(inputs, quantiles=_QUANTILES).table
+    model = _instantiate_plugin(plugin_cls).fit(inputs, seed=0)
+    return model.predict(inputs, quantiles=_QUANTILES).table
 
 
 @dataclass
@@ -181,7 +197,7 @@ class _Fixture:
         """Seeded fit on variant ``index`` and its quantile forecast (computed once)."""
         if index not in self._baselines:
             inputs = self.variants[index][1]
-            model = self.plugin_cls().fit(inputs, seed=0)
+            model = _instantiate_plugin(self.plugin_cls).fit(inputs, seed=0)
             self._baselines[index] = (model, model.predict(inputs, quantiles=_QUANTILES).table)
         return self._baselines[index]
 
@@ -290,7 +306,7 @@ def check_roundtrip(plugin_cls: type[Forecaster], fixture: _Fixture | None = Non
     fixture = fixture or _Fixture(plugin_cls)
     for label, inputs in fixture.variants:
         # A fresh model: save() may have side effects the shared baseline must not see.
-        model = plugin_cls().fit(inputs, seed=0)
+        model = _instantiate_plugin(plugin_cls).fit(inputs, seed=0)
         before = model.predict(inputs, quantiles=_QUANTILES).table
         with tempfile.TemporaryDirectory() as tmp:
             restored = plugin_cls.load(tmp, model.save(tmp))

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -37,8 +37,9 @@ class InMemoryFeatureSource:
         end: datetime,
         as_of: datetime,
         series: Sequence[str] | None = None,
+        periods: Sequence[datetime] | None = None,
     ) -> pa.Table:
-        """See FeatureSource.history."""
+        """See FeatureSource.history (``periods`` is ignored: this adapter scans)."""
         wanted = None if series is None else set(series)
         latest: dict[tuple[str, datetime], tuple[datetime, float]] = {}
         for ds_name, sid, ds, y, loaded in self._rows:
@@ -67,3 +68,7 @@ class InMemoryFeatureSource:
                 }
             )
         )
+
+    def materialize(self, end: datetime) -> Mapping[str, Any]:
+        """See FeatureSource.materialize: nothing to do for a plain source."""
+        return {"materialize": "noop: plain feature source"}

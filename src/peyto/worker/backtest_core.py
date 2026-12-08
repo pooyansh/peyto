@@ -1,0 +1,265 @@
+"""Pure walk-forward backtest: no database, no queue, no registry."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
+from peyto.features import FeatureSource
+from peyto.metrics import score_forecasts, summarize
+from peyto.plugins.discovery import discover_plugins
+from peyto.specs.model import ForecastSpec
+from peyto.timegrid import TimeGrid, to_utc
+from peyto.worker.inputs import backtest_origins, build_inputs, training_window
+from peyto.worker.numeric import finite_metrics
+from peyto.worker.specs import build_plugin, fit_model
+
+__all__ = [
+    "BENCHMARK_PLUGIN",
+    "BacktestResult",
+    "Champion",
+    "benchmark_season",
+    "run_backtest",
+]
+
+log = logging.getLogger(__name__)
+
+BENCHMARK_PLUGIN = "seasonal_naive"
+WEEK = timedelta(days=7)
+
+
+@dataclass(frozen=True)
+class Champion:
+    """The champion's registered version, plugin class and the params it was saved with."""
+
+    version: int
+    cls: type[Forecaster]
+    params: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class BacktestResult:
+    """Scored backtest cells and summaries.
+
+    Attributes:
+        cells: Scored cells of the candidate model.
+        bench_cells: Scored cells of the seasonal-naive benchmark.
+        champion_cells: Scored cells of the champion, or ``None`` when none was scored.
+        metrics: Finite candidate summary metrics (relative to the benchmark).
+        origins: Backtest origins, ascending.
+        champion_metrics: Finite champion summary metrics, or ``None`` with no champion cells.
+        champion_skipped: Why the champion was dropped mid-walk, if it was.
+        champion_version: Version of the champion that was scored, ``None`` when there was none
+            or it was dropped.
+    """
+
+    cells: pa.Table
+    bench_cells: pa.Table
+    champion_cells: pa.Table | None
+    metrics: dict[str, float]
+    origins: tuple[datetime, ...]
+    champion_metrics: dict[str, float] | None = None
+    champion_skipped: str | None = None
+    champion_version: int | None = None
+
+
+@dataclass
+class _Walk:
+    forecasts: dict[str, list[pa.Table]]
+    first: datetime
+    last: datetime
+    champion_skipped: str | None = None
+
+
+def benchmark_season(params: Mapping[str, Any], grid: TimeGrid, first_origin: datetime) -> Any:
+    """Season of the seasonal-naive benchmark.
+
+    The model's ``season_length`` param when it has one; otherwise weekly seasonality, i.e. the
+    number of grid periods that start in the 7 days before ``first_origin`` (5 for a daily
+    weekday calendar, 1008 for a 10-minute grid), at least 1.
+    """
+    if "season_length" in params:
+        return params["season_length"]
+    return max(1, len(grid.periods(to_utc(first_origin) - WEEK, to_utc(first_origin))))
+
+
+def _shortest_series(history: pa.Table, origin: datetime) -> int:
+    """Rows of the shortest series up to ``origin`` (a season cannot exceed it)."""
+    known = history.filter(pc.less_equal(history["ds"], pa.scalar(origin, TS_UTC)))
+    counts = known.group_by("series_id").aggregate([("ds", "count")])["ds_count"]
+    return int(pc.min(counts).as_py() or 1)
+
+
+def _predict_candidate(
+    cls: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs
+) -> pa.Table:
+    return fit_model(cls, spec, inputs).predict(inputs, quantiles=spec.model.quantiles).table
+
+
+def _predict_benchmark(
+    benchmark: type[Forecaster], spec: ForecastSpec, inputs: ForecastInputs, season: Any
+) -> pa.Table:
+    model = build_plugin(benchmark, {"season_length": season})
+    return model.predict(inputs, quantiles=spec.model.quantiles).table
+
+
+def _predict_champion(champion: Champion, spec: ForecastSpec, inputs: ForecastInputs) -> pa.Table:
+    """Refit the champion's plugin with its saved params on this origin's inputs, then predict."""
+    model = fit_model(champion.cls, spec, inputs, params=champion.params)
+    return model.predict(inputs, quantiles=spec.model.quantiles).table
+
+
+def _read_history(
+    spec: ForecastSpec, source: FeatureSource, as_of: datetime, end: datetime
+) -> pa.Table:
+    """The one feature read: all history known at ``as_of`` up to ``end``.
+
+    Not given the grid's ``periods``: the read starts at the first observation, which only the
+    source knows, so the adapter derives its own candidates.
+    """
+    history = source.history(spec.data.target.feature_view, start=None, end=end, as_of=as_of)
+    if history.num_rows == 0:
+        raise ValueError("no observations known at the job's as_of")
+    return history
+
+
+def _between(table: pa.Table, first: datetime, last: datetime) -> pa.Table:
+    """Rows with ``first <= ds <= last``."""
+    ds = table["ds"]
+    keep = pc.and_(
+        pc.greater_equal(ds, pa.scalar(first, TS_UTC)), pc.less_equal(ds, pa.scalar(last, TS_UTC))
+    )
+    return table.filter(keep)
+
+
+def _walk_origins(
+    spec: ForecastSpec,
+    grid: TimeGrid,
+    source: FeatureSource,
+    as_of: datetime,
+    check: Callable[[], None] | None,
+    *,
+    history: pa.Table,
+    origins: tuple[datetime, ...],
+    cls: type[Forecaster],
+    benchmark: type[Forecaster],
+    season: Any,
+    champion: Champion | None,
+) -> _Walk:
+    forecasts: dict[str, list[pa.Table]] = {"candidate": [], "benchmark": [], "champion": []}
+    first = last = None
+    skipped: str | None = None
+    for origin in origins:
+        if check is not None:
+            check()
+        inputs = build_inputs(
+            spec,
+            grid,
+            source,
+            origin=origin,
+            as_of=as_of,
+            window=training_window(spec),
+            require_fresh=False,
+            history=history,
+        )
+        forecasts["candidate"].append(_predict_candidate(cls, spec, inputs))
+        forecasts["benchmark"].append(_predict_benchmark(benchmark, spec, inputs, season))
+        if champion is not None:
+            try:
+                forecasts["champion"].append(_predict_champion(champion, spec, inputs))
+            except Exception as exc:
+                # An incompatible champion must not block the candidate's backtest.
+                skipped = f"{type(exc).__name__}: {exc}"
+                log.warning("champion v%s skipped: %s", champion.version, skipped, exc_info=True)
+                champion = None
+                forecasts["champion"] = []
+        first = inputs.targets[0] if first is None else min(first, inputs.targets[0])
+        last = inputs.targets[-1] if last is None else max(last, inputs.targets[-1])
+    assert first is not None and last is not None
+    return _Walk(forecasts, first, last, skipped)
+
+
+def run_backtest(
+    spec: ForecastSpec,
+    grid: TimeGrid,
+    source: FeatureSource,
+    plugin_cls: type[Forecaster],
+    as_of: datetime,
+    champion: Champion | None = None,
+    *,
+    check: Callable[[], None] | None = None,
+    history_end: datetime | None = None,
+    benchmark_cls: type[Forecaster] | None = None,
+) -> BacktestResult:
+    """Walk-forward score ``plugin_cls`` (and the champion) against a seasonal-naive benchmark.
+
+    Features are read once (history known at ``as_of`` up to ``history_end``, default
+    ``as_of``); each origin's window and the actuals are slices of that table. The champion is
+    refitted with its saved params at every origin; if it fails it is dropped and the reason
+    is reported in ``champion_skipped``.
+
+    Args:
+        spec: The forecast spec.
+        grid: Its time grid.
+        source: Feature source to read history from.
+        plugin_cls: The candidate plugin.
+        as_of: Knowledge time of the read.
+        champion: Current champion to score alongside, if any.
+        check: Called before each origin; an exception it raises aborts the backtest.
+        history_end: Newest ``ds`` to read; defaults to ``as_of``.
+        benchmark_cls: Benchmark plugin; defaults to the installed seasonal naive.
+
+    Raises:
+        ValueError: If there is no history or nothing matured to score against.
+    """
+    benchmark = benchmark_cls or discover_plugins()[BENCHMARK_PLUGIN]
+    history = _read_history(spec, source, as_of, history_end or as_of)
+    last_observed: datetime = pc.max(history["ds"]).as_py()
+    origins = backtest_origins(spec, grid, last_observed)
+
+    season = benchmark_season(spec.model.params, grid, origins[0])
+    if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
+        season = min(season, _shortest_series(history, origins[0]))
+    walk = _walk_origins(
+        spec,
+        grid,
+        source,
+        as_of,
+        check,
+        history=history,
+        origins=origins,
+        cls=plugin_cls,
+        benchmark=benchmark,
+        season=season,
+        champion=champion,
+    )
+    actuals = _between(history, walk.first, walk.last)
+    scored = {
+        label: score_forecasts(pa.concat_tables(tables), actuals)
+        for label, tables in walk.forecasts.items()
+        if tables
+    }
+    if scored["candidate"].num_rows == 0:
+        raise ValueError("no matured actuals to score the backtest against")
+    champion_cells = scored.get("champion")
+    return BacktestResult(
+        cells=scored["candidate"],
+        bench_cells=scored["benchmark"],
+        champion_cells=champion_cells,
+        metrics=finite_metrics(summarize(scored["candidate"], scored["benchmark"])),
+        origins=origins,
+        champion_metrics=(
+            None if champion_cells is None else finite_metrics(summarize(champion_cells, None))
+        ),
+        champion_skipped=walk.champion_skipped,
+        champion_version=(
+            champion.version if champion is not None and walk.champion_skipped is None else None
+        ),
+    )

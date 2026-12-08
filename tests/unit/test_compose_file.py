@@ -19,7 +19,8 @@ DSN_VARS = {
     "console": "PEYTO_CONSOLE_DSN",
 }
 EXPECTED_SERVICES = {
-    "postgres", "feast-db", "migrate", "mlflow", "api", "worker-exp", "worker-inf", "console",
+    "postgres", "feast-db", "migrate", "feast-apply", "mlflow", "api", "worker-exp", "worker-inf",
+    "console",
 }  # fmt: skip
 
 
@@ -63,7 +64,8 @@ def test_workers_never_get_the_api_role_and_read_features_separately(
     env = _env(services[name])
     assert "api_role" not in " ".join(env.values())
     assert "PEYTO_API_DSN" not in env
-    assert "@feast-db:" in env["PEYTO_FEATURES_DSN"]
+    assert env["PEYTO_FEATURE_SOURCE"] == "feast"
+    assert (env["FEAST_PG_HOST"], env["FEAST_PG_USER"]) == ("feast-db", "feast_worker")
     assert "@postgres:" in env["PEYTO_APP_DSN"]
 
 
@@ -72,8 +74,25 @@ def test_workers_run_their_own_queue(services: dict[str, dict[str, Any]]) -> Non
     assert services["worker-inf"]["command"][-1] == "inference"
 
 
+def test_api_gets_no_feature_store_credentials(services: dict[str, dict[str, Any]]) -> None:
+    env = _env(services["api"])
+    assert not [k for k in env if k.startswith(("FEAST_", "PEYTO_FEATURE"))]
+    assert "feast-db" not in " ".join(env.values())
+
+
+def test_feast_apply_runs_after_migrate_with_its_own_role(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    apply = services["feast-apply"]
+    assert apply["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    assert _env(apply)["FEAST_PG_USER"] == "feast"
+    for name in ("worker-exp", "worker-inf"):
+        deps = services[name]["depends_on"]
+        assert deps["feast-apply"]["condition"] == "service_completed_successfully"
+
+
 def test_services_wait_for_migrations(services: dict[str, dict[str, Any]]) -> None:
-    for name in ("api", "worker-exp", "worker-inf", "console"):
+    for name in ("api", "console"):
         assert (
             services[name]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
         )

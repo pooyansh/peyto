@@ -9,7 +9,7 @@ import pytest
 
 from peyto.testing.synthetic import default_grid
 from peyto.timegrid import FixedGrid
-from peyto.worker.handlers.backtest import benchmark_season
+from peyto.worker.backtest_core import benchmark_season
 
 TORONTO = ZoneInfo("America/Toronto")
 

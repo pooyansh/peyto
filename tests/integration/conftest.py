@@ -154,3 +154,58 @@ def features_conns(
     finally:
         for conn in conns.values():
             conn.close()
+
+
+@pytest.fixture(scope="session")
+def feast_dsn(postgres_container: PostgresContainer, features_db: str) -> Any:
+    """DsnParts for the `feast` role (trust auth, so no password)."""
+    from peyto.feast_repo.config import DsnParts
+
+    return DsnParts(
+        host=postgres_container.get_container_host_ip(),
+        port=int(postgres_container.get_exposed_port(5432)),
+        database=features_db,
+        user="feast",
+    )
+
+
+@pytest.fixture(scope="session")
+def feast_store(feast_dsn: Any) -> Any:
+    """A FeatureStore with the peyto repo applied.
+
+    Session scoped: FeatureStore.teardown() leaves feature_view_version_history behind, so a
+    later re-apply of the same view would hit a unique-key violation.
+    """
+    from feast import FeatureStore
+
+    from peyto.feast_repo import apply_repo
+    from peyto.feast_repo.config import repo_config
+    from peyto.feast_repo.grants import grant_worker_writes
+
+    store = FeatureStore(config=repo_config(feast_dsn))
+    apply_repo(store)
+    with psycopg.connect(**feast_dsn.connect_kwargs(), autocommit=True) as conn:
+        grant_worker_writes(conn)
+    return store
+
+
+@pytest.fixture
+def feast_source_for(feast_store: Any, feast_dsn: Any, features_db: str) -> Callable[..., Any]:
+    """Factory: ``feast_source_for(role, store=None)`` is a FeastFeatureSource reading as ``role``.
+
+    The offline-store connection logs in as ``role`` (trust auth); ``store`` defaults to the
+    session's applied ``feast_store``.
+    """
+    from dataclasses import replace
+
+    from peyto.features.feast import FeastFeatureSource
+
+    def build(role: str, store: Any = None) -> Any:
+        kwargs = replace(feast_dsn, user=role).connect_kwargs()
+
+        def connect() -> psycopg.Connection[Any]:
+            return psycopg.connect(**kwargs, autocommit=True)
+
+        return FeastFeatureSource(store if store is not None else feast_store, connect)
+
+    return build
