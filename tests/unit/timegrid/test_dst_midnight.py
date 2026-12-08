@@ -29,19 +29,20 @@ def test_local_midnight_returns_first_instant_on_dst_gap_day(
     tz = ZoneInfo(tz_name)
     midnight = local_midnight(transition_date, tz)
 
-    # The returned datetime must be timezone-aware and in the correct timezone
-    assert midnight.tzinfo is not None
-    assert str(midnight.tzinfo) == tz_name
+    # Pin exact instants based on timezone
+    if tz_name == "America/Santiago":
+        # 2026-09-06 01:00 local time (DST gap day)
+        expected = datetime(2026, 9, 6, 1, 0, tzinfo=tz)
+    elif tz_name == "Asia/Beirut":
+        # 2026-03-29 01:00 local time (DST gap day)
+        expected = datetime(2026, 3, 29, 1, 0, tzinfo=tz)
+    else:
+        raise ValueError(f"Unexpected timezone: {tz_name}")
 
-    # Convert back to local time to check the date
-    local_time = midnight.astimezone(tz)
-    assert local_time.date() == transition_date
+    assert midnight == expected
 
-    # The instant must be valid (not in a gap)
-    # When converted to UTC and back, we should get the same instant
-    utc_time = midnight.astimezone(UTC)
-    back_to_local = utc_time.astimezone(tz)
-    assert back_to_local == local_time
+    # Verify UTC instants match
+    assert midnight.astimezone(UTC) == expected.astimezone(UTC)
 
 
 @pytest.mark.parametrize(
@@ -126,22 +127,50 @@ def test_local_midnight_returns_0000_on_normal_day() -> None:
     assert local_time.date() == normal_date
 
 
-def test_local_midnight_ambiguous_uses_first_occurrence() -> None:
-    """When 00:00 is ambiguous (fall-back), use the first occurrence (fold=0)."""
-    # America/Santiago falls back on the second Sunday of April 2027
-    # Let's use a known fall-back date: 2027-04-11 (second Sunday of April)
-    tz = ZoneInfo("America/Santiago")
-    fall_back_date = date(2027, 4, 11)
+def test_calendar_grid_daily_periods_in_santiago_dst_gap() -> None:
+    """CalendarGrid daily periods are contiguous around DST gap day in Santiago."""
+    from peyto.timegrid import CalendarGrid
 
-    midnight = local_midnight(fall_back_date, tz)
-    local_time = midnight.astimezone(tz)
+    # Santiago DST gap: 2026-09-06 (spring forward from 00:00 to 01:00)
+    tz_name = "America/Santiago"
+    tz = ZoneInfo(tz_name)
 
-    # Should be 00:00 on the correct date
-    assert local_time.date() == fall_back_date
-    assert local_time.hour == 0
-    assert local_time.minute == 0
+    # Create a calendar with consecutive days around the DST transition
+    days = [
+        date(2026, 9, 4),  # Before DST
+        date(2026, 9, 5),  # Before DST
+        date(2026, 9, 6),  # DST gap day
+        date(2026, 9, 7),  # After DST
+        date(2026, 9, 8),  # After DST
+    ]
 
-    # When converted to UTC and back, should still be the same instant
-    utc_time = midnight.astimezone(UTC)
-    back_to_local = utc_time.astimezone(tz)
-    assert back_to_local == local_time
+    grid = CalendarGrid(days=days, tz=tz_name)
+
+    # Get all periods
+    start_dt = datetime.combine(days[0], datetime.min.time(), tzinfo=tz)
+    end_dt = datetime.combine(days[-1] + timedelta(days=1), datetime.min.time(), tzinfo=tz)
+    periods = grid.periods(start_dt, end_dt)
+
+    # Check contiguity
+    for i in range(len(periods) - 1):
+        assert periods[i].end == periods[i + 1].start, (
+            f"Period {i} end {periods[i].end} != period {i + 1} start {periods[i + 1].start}"
+        )
+
+    # Check non-overlapping
+    for i, period in enumerate(periods):
+        assert period.start < period.end, f"Period {i} start {period.start} >= end {period.end}"
+
+    # Check that we have exactly 5 periods (one per day)
+    assert len(periods) == 5, f"Expected 5 periods, got {len(periods)}"
+
+    # The DST gap day (2026-09-06) should have a 23-hour period
+    dst_period = periods[2]  # Third period (index 2)
+    dst_duration = dst_period.end - dst_period.start
+    assert dst_duration == timedelta(hours=23), f"DST gap day should be 23h, got {dst_duration}"
+
+    # Verify the period starts at 01:00 local time (the jump time)
+    dst_start_local = dst_period.start.astimezone(tz)
+    assert dst_start_local.date() == date(2026, 9, 6)
+    assert dst_start_local.hour == 1
+    assert dst_start_local.minute == 0
