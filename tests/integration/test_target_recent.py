@@ -96,6 +96,48 @@ def test_a_rebuild_at_the_same_as_of_is_idempotent(
     assert len(_rows(features_conns["super"])) == 1
 
 
+def test_history_older_than_the_bound_is_not_read_and_does_not_change_the_window(
+    features_conns: Db, source: FeastFeatureSource
+) -> None:
+    ys = [float(i) for i in range(10)]
+    _load(features_conns["loader"], "a", ys, LOADED)
+    source.rebuild_recent({DATASET: 3}, AS_OF, since={DATASET: T0 + 5 * DAY})
+    bounded = _rows(features_conns["super"])[("a", AS_OF)]
+    features_conns["super"].execute("TRUNCATE features.target_recent")
+    source.rebuild_recent({DATASET: 3}, AS_OF)
+
+    assert bounded == _rows(features_conns["super"])[("a", AS_OF)]
+    assert bounded[0] == [7.0, 8.0, 9.0]
+
+    # Periods before the bound are never read: a window longer than the bound allows is short.
+    features_conns["super"].execute("TRUNCATE features.target_recent")
+    source.rebuild_recent({DATASET: 8}, AS_OF, since={DATASET: T0 + 7 * DAY})
+    assert _rows(features_conns["super"])[("a", AS_OF)][0] == [7.0, 8.0, 9.0]
+
+
+def test_a_retried_rebuild_repairs_a_row_without_ds_window_and_nothing_else(
+    features_conns: Db, source: FeastFeatureSource
+) -> None:
+    conn = features_conns["super"]
+    _load(features_conns["loader"], "a", [1.0, 2.0, 3.0], LOADED)
+    conn.execute(
+        "INSERT INTO features.target_recent (entity_id, y_window, window_end, event_timestamp)"
+        " VALUES ('a', '{9}', 'old', %s)",
+        (AS_OF,),
+    )
+
+    assert source.rebuild_recent({DATASET: 3}, AS_OF) == {DATASET: 1}
+    row = conn.execute(
+        "SELECT y_window, ds_window, window_end FROM features.target_recent"
+    ).fetchone()
+    assert row == (
+        [1.0, 2.0, 3.0],
+        [target_key(T0 + i * DAY) for i in range(3)],
+        target_key(T0 + 2 * DAY),
+    )
+    assert source.rebuild_recent({DATASET: 3}, AS_OF) == {DATASET: 0}
+
+
 def test_nan_inside_a_window_survives_the_rebuild(
     features_conns: Db, source: FeastFeatureSource
 ) -> None:
@@ -131,6 +173,23 @@ def test_the_workers_role_may_append_but_not_change_target_recent(features_conns
     assert can("feast_worker", "SELECT") and can("feast_worker", "INSERT")
     assert not can("feast_worker", "UPDATE") and not can("feast_worker", "DELETE")
     assert can("feature_reader", "SELECT") and not can("feature_reader", "INSERT")
+
+    def can_column(column: str) -> bool:
+        row = (
+            features_conns["super"]
+            .execute(
+                "SELECT has_column_privilege('feast_worker', 'features.target_recent', %s,"
+                " 'UPDATE')",
+                (column,),
+            )
+            .fetchone()
+        )
+        assert row is not None
+        return bool(row[0])
+
+    # Only the content columns, for the rebuild's repair of rows without ds_window.
+    assert can_column("ds_window") and not can_column("entity_id")
+    assert not can_column("event_timestamp")
 
 
 def _online(store: FeatureStore, entity: str) -> dict[str, list[Any]]:

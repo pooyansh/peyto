@@ -197,8 +197,11 @@ def test_materialize_job_rebuilds_target_recent_with_the_largest_window_of_the_s
         )
         names.append(content["metadata"]["name"])
     now = datetime.now(UTC)
+    # The rebuild only reads the recent periods of the spec's grid (10 minutes), so the ten
+    # values sit on the ten-minute periods just before now.
+    newest = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
     for day in range(10):
-        stamp = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=day)
+        stamp = newest - timedelta(minutes=10 * (9 - day))
         features_conns["loader"].execute(
             "INSERT INTO features.target_values (entity_id, target_ts, y, event_timestamp)"
             " VALUES ('w', %s, %s, %s)",

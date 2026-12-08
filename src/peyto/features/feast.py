@@ -8,6 +8,7 @@ that is the time the value became known.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
@@ -24,10 +25,12 @@ from peyto.features.port import OBSERVATION_SCHEMA
 
 __all__ = ["DEFAULT_OVERLAP", "FeastFeatureSource"]
 
+logger = logging.getLogger(__name__)
+
 _FEATURE = "y"
 DEFAULT_OVERLAP = timedelta(hours=1)
 _EARLIEST_SQL = "SELECT min(event_timestamp) FROM {table}"
-_REBUILD_SQL = "SELECT features.rebuild_target_recent(%s, %s, %s)"
+_REBUILD_SQL = "SELECT features.rebuild_target_recent(%s, %s, %s, %s)"
 _SERIES_SQL = "SELECT DISTINCT entity_id FROM {table} WHERE event_timestamp <= %s ORDER BY 1"
 _KEYS_SQL = (
     "SELECT DISTINCT entity_id, target_ts FROM {table} WHERE event_timestamp <= %s"
@@ -219,41 +222,78 @@ class FeastFeatureSource:
             return last_end - self._overlap
         return self._earliest(view_name)
 
-    def rebuild_recent(self, windows: Mapping[str, int], as_of: datetime) -> dict[str, int]:
+    def _recent_datasets(self, windows: Mapping[str, int]) -> tuple[list[str], list[str]]:
+        """The dataset ``target_recent`` serves, and the ones skipped (a warning is logged).
+
+        ``target_recent`` has no dataset column, so it serves exactly one dataset (I-17): the
+        first (by name) of the datasets that are Feast views with an offline table. Returns two
+        empty lists when the ``target_recent`` view is not registered.
+        """
+        if self._table(RECENT_VIEW) is None:
+            return [], []
+        datasets = sorted(d for d in windows if self._table(d) is not None)
+        served, skipped = datasets[:1], datasets[1:]
+        if skipped:
+            logger.warning(
+                "%s serves one dataset (I-17): rebuilding %s, skipping %s",
+                RECENT_VIEW,
+                served,
+                skipped,
+            )
+        return served, skipped
+
+    def _rebuild(
+        self,
+        datasets: Sequence[str],
+        windows: Mapping[str, int],
+        as_of: datetime,
+        since: Mapping[str, datetime] | None,
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            for dataset in datasets:
+                args = (dataset, windows[dataset], as_of, (since or {}).get(dataset))
+                row = conn.execute(_REBUILD_SQL, args).fetchone()
+                counts[dataset] = int(row[0]) if row else 0
+        return counts
+
+    def rebuild_recent(
+        self,
+        windows: Mapping[str, int],
+        as_of: datetime,
+        *,
+        since: Mapping[str, datetime] | None = None,
+    ) -> dict[str, int]:
         """Append the ``target_recent`` rows for the datasets that have an online path.
 
         A dataset is rebuilt when it is a Feast view with an offline table and the
         ``target_recent`` view is registered; others (the plain-Postgres datasets) are skipped.
-        ``target_recent`` has no dataset column, so it serves exactly one dataset (I-17).
+        ``target_recent`` serves one dataset (I-17); when several are asked for, the first by
+        name is rebuilt and the others are skipped with a warning.
 
         Args:
             windows: Dataset name to history length ``L`` (the max over the specs using it).
             as_of: Knowledge time; becomes the rows' ``event_timestamp``.
+            since: Dataset name to the oldest target period worth reading; older observations
+                are not scanned (see ``features.rebuild_target_recent``).
 
         Returns:
             Rows appended per rebuilt dataset.
-
-        Raises:
-            ValueError: If more than one dataset would share the ``target_recent`` view.
         """
-        if self._table(RECENT_VIEW) is None:
-            return {}
-        datasets = sorted(d for d in windows if self._table(d) is not None)
-        if len(datasets) > 1:
-            raise ValueError(f"{RECENT_VIEW} serves one dataset, got {datasets}")
-        counts: dict[str, int] = {}
-        with self._connect() as conn:
-            for dataset in datasets:
-                row = conn.execute(_REBUILD_SQL, (dataset, windows[dataset], as_of)).fetchone()
-                counts[dataset] = int(row[0]) if row else 0
-        return counts
+        served, _ = self._recent_datasets(windows)
+        return self._rebuild(served, windows, as_of, since)
 
     def materialize(
-        self, end: datetime, *, windows: Mapping[str, int] | None = None
+        self,
+        end: datetime,
+        *,
+        windows: Mapping[str, int] | None = None,
+        since: Mapping[str, datetime] | None = None,
     ) -> Mapping[str, Any]:
         """Load values known up to ``end`` into the online store.
 
-        First, with ``windows``, the ``target_recent`` windows are rebuilt as of ``end``.
+        First, with ``windows``, the ``target_recent`` windows are rebuilt as of ``end`` (see
+        :meth:`rebuild_recent` for ``since``).
 
         Per feature view the window starts ``overlap`` before the end of the last materialized
         interval (the earliest value on the first run) and re-upserts the latest value of every
@@ -263,9 +303,11 @@ class FeastFeatureSource:
 
         Returns:
             Manifest entries: ``materialized_to`` (``end`` as ISO-8601) and, when windows were
-            rebuilt, ``target_recent_rows`` (rows appended per dataset).
+            rebuilt, ``target_recent_rows`` (rows appended per dataset) and, when datasets
+            were left out, ``target_recent_skipped``.
         """
-        rebuilt = self.rebuild_recent(windows, end) if windows else {}
+        served, skipped = self._recent_datasets(windows) if windows else ([], [])
+        rebuilt = self._rebuild(served, windows or {}, end, since)
         for view in self._store.list_feature_views():
             start = self._window_start(view.name, view.most_recent_end_time)
             if start is not None and start <= end:
@@ -273,4 +315,6 @@ class FeastFeatureSource:
         manifest: dict[str, Any] = {"materialized_to": end.isoformat()}
         if rebuilt:
             manifest["target_recent_rows"] = rebuilt
+        if skipped:
+            manifest["target_recent_skipped"] = skipped
         return manifest

@@ -66,12 +66,17 @@ class FeatureSource(Protocol):
         ...
 
     def materialize(
-        self, end: datetime, *, windows: Mapping[str, int] | None = None
+        self,
+        end: datetime,
+        *,
+        windows: Mapping[str, int] | None = None,
+        since: Mapping[str, datetime] | None = None,
     ) -> Mapping[str, Any]:
         """Make values known up to ``end`` available for online serving.
 
         ``windows`` maps a dataset to the history length ``L`` its online path needs; a source
         with an online history view rebuilds it (as of ``end``) before loading the online store.
+        ``since`` maps a dataset to the oldest target period that rebuild needs to read.
 
         Returns:
             Entries for the job's run manifest. Plain sources have nothing to do and say so.

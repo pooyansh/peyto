@@ -18,8 +18,13 @@ CREATE TABLE IF NOT EXISTS features.target_recent (
 -- (entity_id, target_ts) the row with the latest event_timestamp <= as_of; the window is cut
 -- at the entity's newest target_ts. Values are ordered by target_ts as a timestamp. A repeat
 -- call with the same as_of keeps the rows already there. Returns the rows inserted.
+--
+-- `since` (optional) bounds the scan: observations of periods before it are not read, so a
+-- rebuild costs the recent periods, not the whole history. The caller derives it from the grid
+-- (the start of the period L + a few periods before as_of). An entity whose newest period is
+-- older than `since` gets no row, which a reader treats as unknown (stale) anyway.
 CREATE OR REPLACE FUNCTION features.rebuild_target_recent(
-  dataset text, window_len int, as_of timestamptz
+  dataset text, window_len int, as_of timestamptz, since timestamptz DEFAULT NULL
 ) RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE inserted bigint;
@@ -32,6 +37,7 @@ BEGIN
       SELECT DISTINCT ON (entity_id, target_ts) entity_id, target_ts, y
       FROM features.%I
       WHERE event_timestamp <= $1
+        AND ($3::timestamptz IS NULL OR target_ts::timestamptz >= $3)
       ORDER BY entity_id, target_ts, event_timestamp DESC
     ), ranked AS (
       SELECT entity_id, target_ts, y,
@@ -48,7 +54,7 @@ BEGIN
     WHERE rn <= $2
     GROUP BY entity_id
     ON CONFLICT (entity_id, event_timestamp) DO NOTHING
-  $q$, dataset) USING as_of, window_len;
+  $q$, dataset) USING as_of, window_len, since;
   GET DIAGNOSTICS inserted = ROW_COUNT;
   RETURN inserted;
 END $$;
