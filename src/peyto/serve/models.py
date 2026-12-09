@@ -174,6 +174,7 @@ class ModelCache:
         self._preload = dict(preload or {})
         self._snapshot: _Snapshot = MappingProxyType({})
         self._refreshed = False
+        self._listed = False
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -224,10 +225,10 @@ class ModelCache:
         """True when every served spec has a champion loaded.
 
         With a spec lister, a stored spec without a champion yet does not block readiness (its
-        requests answer 503); the cache is ready once it has refreshed and listed the specs.
+        requests answer 503); the cache is ready once a refresh has listed the specs successfully at least once.
         """
         if self._spec_lister is not None:
-            return self._refreshed
+            return self._refreshed and self._listed
         snapshot = self._snapshot
         return all(
             (state := snapshot.get(spec)) is not None
@@ -258,6 +259,7 @@ class ModelCache:
             return
         try:
             self._specs = tuple(self._spec_lister())
+            self._listed = True
         except Exception:
             logger.exception("cannot list the stored specs; keeping the previous list")
 

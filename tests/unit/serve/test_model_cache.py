@@ -362,3 +362,25 @@ def test_a_failing_lister_keeps_the_previous_list(
     cache.refresh()
     assert cache.serves("a") and cache.get("a").version == 1
     assert "cannot list the stored specs" in caplog.text
+
+
+def test_not_ready_until_a_listing_has_succeeded(env: Env) -> None:
+    env.register("a", champion=True)
+    state = {"down": True}
+
+    def lister() -> list[str]:
+        if state["down"]:
+            raise OSError("db down")
+        return ["a"]
+
+    cache = ModelCache(
+        env.registry,
+        (),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        spec_lister=lister,
+    )
+    cache.refresh()
+    assert not cache.ready()
+    state["down"] = False
+    cache.refresh()
+    assert cache.ready() and cache.serves("a")
