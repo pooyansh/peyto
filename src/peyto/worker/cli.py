@@ -11,6 +11,7 @@ import threading
 
 import psycopg
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.features.factory import build_feature_source
 from peyto.monitor import PostgresSink
 from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
@@ -53,6 +54,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point; returns the process exit code (0 ok, 2 bad config)."""
+    resolve_or_exit()
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:

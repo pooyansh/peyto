@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.scheduler.client import ApiClient, ApiError
 from peyto.scheduler.plan import GridCache
 from peyto.scheduler.state import FireState
@@ -195,6 +196,7 @@ def _one_tick(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point of ``peyto-scheduler``; returns the process exit code."""
+    resolve_or_exit()
     parser = _parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

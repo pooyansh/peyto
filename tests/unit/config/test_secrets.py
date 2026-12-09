@@ -103,3 +103,9 @@ def test_importing_secrets_does_not_import_cloud_sdks() -> None:
         "sys.exit(1 if bad else 0)"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+@pytest.mark.parametrize("key", ["PEYTO_SECRET", "PEYTO_FILE", "FEAST_SECRET"])
+def test_a_bare_prefix_is_not_a_reference(key: str) -> None:
+    env = {key: "x"}
+    assert apply_secrets(dict(env)) == env

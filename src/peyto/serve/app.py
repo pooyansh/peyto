@@ -20,6 +20,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from peyto.api._specs_access import require_any
 from peyto.api.deps import MODELER, VIEWER, Principal, connect_kwargs, require_role
+from peyto.config.secrets import resolve_or_exit
 from peyto.features.errors import OnlineDataError, OnlineStoreUnavailable
 from peyto.features.factory import build_feast_store
 from peyto.features.online import FeastOnlineSource, OnlineFeatureSource
@@ -339,6 +340,7 @@ def create_app(
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``peyto-serve``: serve the online endpoints with uvicorn."""
+    resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-serve", description="peyto online serving")
     parser.add_argument("--host", default=os.environ.get("PEYTO_SERVE_HOST", DEFAULT_HOST))
     parser.add_argument(

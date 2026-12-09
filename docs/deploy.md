@@ -339,6 +339,9 @@ For the cloud backends `ref#key` reads a JSON secret and returns the value of `k
 cached in the process for `PEYTO_SECRETS_TTL` seconds (default 300), so a rotated secret is picked
 up after that time or on the next start.
 
+Every `peyto-*` command resolves its secrets first. If one cannot be resolved it prints the
+variable name (never the value) to stderr and exits with code 2.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.

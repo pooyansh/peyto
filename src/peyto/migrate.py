@@ -14,6 +14,8 @@ from typing import Any
 
 import psycopg
 
+from peyto.config.secrets import resolve_or_exit
+
 __all__ = ["EXIT_BAD_CONFIG", "EXIT_CHECKSUM", "EXIT_FAILED", "main", "resolve_dir"]
 
 EXIT_FAILED = 1
@@ -93,6 +95,7 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point; returns 0 ok, 1 failed file, 2 bad config, 3 checksum mismatch."""
+    resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-migrate", description=__doc__)
     parser.add_argument("--dsn", required=True)
     parser.add_argument("--dir", required=True, dest="directory")

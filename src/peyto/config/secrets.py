@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import sys
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Protocol, cast
@@ -30,6 +31,7 @@ __all__ = [
     "SecretProvider",
     "apply_secrets",
     "build_provider",
+    "resolve_or_exit",
 ]
 
 DEFAULT_PREFIXES = ("PEYTO_", "FEAST_")
@@ -94,10 +96,7 @@ def build_provider(env: MutableMapping[str, str]) -> SecretProvider:
     if name == "file":
         return FileProvider(env.get("PEYTO_SECRETS_DIR", DEFAULT_SECRETS_ROOT))
     if name in CLOUD_BACKENDS:
-        try:
-            cloud = importlib.import_module("peyto.config.cloud_secrets")
-        except ImportError:
-            raise SecretError(f"install peyto[secrets-{name}]") from None
+        cloud = importlib.import_module("peyto.config.cloud_secrets")
         return cast(SecretProvider, cloud.build_cloud_provider(name, env))
     raise SecretError(f"PEYTO_SECRETS={name!r} is not one of env, file, aws, azure, gcp")
 
@@ -110,7 +109,7 @@ def _prefixes(env: MutableMapping[str, str]) -> tuple[str, ...]:
 def _target(key: str, prefixes: tuple[str, ...]) -> tuple[str, str] | None:
     for suffix in (FILE_SUFFIX, SECRET_SUFFIX):
         name = key[: -len(suffix)]
-        if key.endswith(suffix) and name and key.startswith(prefixes):
+        if key.endswith(suffix) and any(key.startswith(p) and len(name) > len(p) for p in prefixes):
             return name, suffix
     return None
 
@@ -149,3 +148,18 @@ def apply_secrets(env: MutableMapping[str, str] | None = None) -> MutableMapping
         del target[key]
         target[name] = value
     return target
+
+
+EXIT_BAD_CONFIG = 2
+
+
+def resolve_or_exit() -> None:
+    """Resolve secrets in ``os.environ``; on failure print the message and exit with code 2.
+
+    Call this first in every ``main()``, before anything reads the environment or connects.
+    """
+    try:
+        apply_secrets()
+    except SecretError as exc:
+        print(f"peyto: {exc}", file=sys.stderr)
+        raise SystemExit(EXIT_BAD_CONFIG) from None

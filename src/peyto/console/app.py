@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment, PackageLoader, select_autoescape
 from psycopg.conninfo import conninfo_to_dict
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.console import queries
 from peyto.console.timepreview import preview
 from peyto.timegrid import GridError, parse_duration, validate_tz
@@ -429,6 +430,7 @@ def _time_context(params: Mapping[str, str]) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``peyto-console``: serve the console with uvicorn."""
+    resolve_or_exit()
     import uvicorn
 
     parser = argparse.ArgumentParser(prog="peyto-console", description="Read-only peyto console")

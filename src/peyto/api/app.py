@@ -26,6 +26,7 @@ from peyto.api.routes import (
     specs,
 )
 from peyto.api.settings import ApiSettings
+from peyto.config.secrets import resolve_or_exit
 from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
@@ -111,6 +112,7 @@ def _create_key(args: argparse.Namespace) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``peyto-api``: serve with uvicorn, or ``create-key`` to bootstrap a key."""
+    resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-api", description="peyto control-plane API")
     parser.add_argument("--host", default=os.environ.get("PEYTO_API_HOST", DEFAULT_HOST))
     parser.add_argument(

@@ -37,6 +37,7 @@ except ImportError as exc:  # pragma: no cover - exercised through a subprocess 
         "peyto.scheduler.prefect_flows needs Prefect: install it with 'pip install peyto[prefect]'"
     ) from exc
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.scheduler.cli import DEFAULT_API, DEFAULT_KEY_ENV, MODE_ENV, PREFECT_MODE, read_key
 from peyto.scheduler.client import ApiClient, ApiUnavailable
 from peyto.scheduler.plan import Schedule
@@ -126,6 +127,7 @@ def fetch_deployments(client: ApiClient, api_url: str, poll: timedelta) -> list[
 
 def main() -> int:
     """Entry point of ``peyto-scheduler-prefect``: serve one deployment per rule."""
+    resolve_or_exit()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     api_url = os.environ.get("PEYTO_SCHEDULER_API", DEFAULT_API)
     poll = timedelta(
