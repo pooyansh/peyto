@@ -32,8 +32,10 @@ x-lineage-env: &lineage-env
   OPENLINEAGE_URL: http://marquez:5000
   OPENLINEAGE_NAMESPACE: ${OPENLINEAGE_NAMESPACE:-forecast-platform}
 
+# Lineage never blocks anything: emitters start with Marquez, not after it is healthy, and
+# deliveries that fail are counted and dropped.
 x-marquez-ready: &marquez-ready
-  condition: service_healthy
+  condition: service_started
 
 services:
   postgres:
@@ -261,6 +263,9 @@ services:
 
   scheduler:
     <<: *peyto
+    # Exits (code 0, not restarted) when PEYTO_SCHEDULER_MODE=prefect: with the prefect profile
+    # only the Prefect scheduler may fire chains (see the profile below).
+    restart: on-failure
     # Fires the chains of every spec's run rules and cron retrain rules through the API only
     # (no database, no feature store). It needs its own API key with the `service` role:
     # create it once (docs/deploy.md, "Scheduler") and either put it in PEYTO_SCHEDULER_KEY or
@@ -275,6 +280,7 @@ services:
       - --state
       - /var/lib/peyto/scheduler/state.json
     environment:
+      PEYTO_SCHEDULER_MODE: ${PEYTO_SCHEDULER_MODE:-builtin}
       PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
       PEYTO_SCHEDULER_TICK: ${PEYTO_SCHEDULER_TICK:-60s}
       PEYTO_SCHEDULER_CATCH_UP: ${PEYTO_SCHEDULER_CATCH_UP:-1h}
@@ -284,9 +290,11 @@ services:
       api: {condition: service_started}
 
   # --- Optional Prefect profile (`docker compose --profile prefect up`) -------------------------
-  # An alternative to the `scheduler` service, not an addition: run only one of them, or every
-  # chain is created twice (harmless, the API collapses repeats, but pointless). Prefect only
-  # owns the timing; the flow runs call the same planner and POST /v1/chains.
+  # An alternative to the `scheduler` service, not an addition: two schedulers would fire every
+  # chain twice. Put PEYTO_SCHEDULER_MODE=prefect in .env (or the shell) before starting the
+  # profile: the built-in `scheduler` then refuses to run and `prefect-scheduler` refuses to run
+  # without it. Prefect only owns the timing; the flow runs call the same planner and
+  # POST /v1/chains.
   prefect-server:
     image: prefecthq/prefect:3.9.6-python3.12
     profiles: ["prefect"]
@@ -318,6 +326,7 @@ services:
     command: ["peyto-scheduler-prefect"]
     environment:
       PEYTO_SCHEDULER_API: http://api:8000
+      PEYTO_SCHEDULER_MODE: ${PEYTO_SCHEDULER_MODE:-}
       PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
       PEYTO_SCHEDULER_KEY_FILE: /var/lib/peyto/scheduler/key
       PEYTO_PREFECT_POLL_SECONDS: ${PEYTO_PREFECT_POLL_SECONDS:-60}

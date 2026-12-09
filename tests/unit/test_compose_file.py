@@ -158,13 +158,25 @@ def test_marquez_is_always_on_with_its_own_postgres_and_a_healthcheck(
 
 
 @pytest.mark.parametrize("name", LINEAGE_EMITTERS)
-def test_emitting_services_send_openlineage_to_marquez_and_wait_for_it(
+def test_emitting_services_send_openlineage_to_marquez_without_waiting_for_its_health(
     services: dict[str, dict[str, Any]], name: str
 ) -> None:
     env = _env(services[name])
     assert env["OPENLINEAGE_URL"] == "http://marquez:5000"
     assert env["OPENLINEAGE_NAMESPACE"].startswith("${OPENLINEAGE_NAMESPACE")
-    assert services[name]["depends_on"]["marquez"]["condition"] == "service_healthy"
+    # lineage never blocks startup: the dependency, if any, is only "started"
+    marquez = services[name]["depends_on"].get("marquez")
+    assert marquez is None or marquez["condition"] == "service_started"
+
+
+def test_the_builtin_and_the_prefect_scheduler_cannot_both_run(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    assert _env(services["scheduler"])["PEYTO_SCHEDULER_MODE"].startswith("${PEYTO_SCHEDULER_MODE")
+    assert _env(services["prefect-scheduler"])["PEYTO_SCHEDULER_MODE"] == (
+        "${PEYTO_SCHEDULER_MODE:-}"
+    )
+    assert services["scheduler"]["restart"] == "on-failure"  # a refusal (exit 0) stays down
 
 
 def test_services_that_do_not_emit_get_no_openlineage_settings(
