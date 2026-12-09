@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -49,7 +50,8 @@ API_KEY_HEADER = "X-API-Key"
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 10_000
 PRINCIPAL_SQL = (
-    "SELECT principal, roles FROM core.api_keys WHERE key_sha256 = %s AND revoked_at IS NULL"
+    "SELECT principal, roles, expires_at FROM core.api_keys"
+    " WHERE key_sha256 = %s AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
 )
 
 
@@ -59,6 +61,7 @@ class Principal:
 
     name: str
     roles: frozenset[str]
+    expires_at: datetime | None = None
 
     def has_any(self, roles: tuple[str, ...]) -> bool:
         """True if the principal is admin or holds one of ``roles`` (or a role implying it)."""
@@ -103,7 +106,9 @@ def connect(dsn: str) -> psycopg.Connection[Any]:
 
 def principal_from_row(row: tuple[Any, ...]) -> Principal:
     """The principal of a ``core.api_keys`` row (``PRINCIPAL_SQL``)."""
-    return Principal(name=row[0], roles=frozenset(row[1]))
+    return Principal(
+        name=row[0], roles=frozenset(row[1]), expires_at=row[2] if len(row) > 2 else None
+    )
 
 
 def get_conn(settings: ApiSettings = Depends(get_settings)) -> Iterator[psycopg.Connection[Any]]:

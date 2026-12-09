@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
-from peyto.api.keys_admin import bootstrap_key
+from peyto.api.keys_admin import bootstrap_key, rotate_key
 from peyto.api.routes import (
     chains,
     forecasts,
@@ -132,7 +132,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=os.environ.get("PEYTO_BOOTSTRAP_DSN") or os.environ.get("PEYTO_MIGRATE_APP_DSN"),
         help="a superuser DSN ($PEYTO_BOOTSTRAP_DSN or $PEYTO_MIGRATE_APP_DSN)",
     )
+    rk = sub.add_parser("rotate-key", help="issue a new key; the old ones expire after a grace")
+    rk.add_argument("--principal", required=True)
+    rk.add_argument("--grace", required=True, help="how long the old keys keep working, e.g. 24h")
+    rk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
+    if args.command == "rotate-key":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        print(rotate_key(args.dsn, args.principal, args.grace))
+        return
     if args.command == "bootstrap-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_BOOTSTRAP_DSN is required")

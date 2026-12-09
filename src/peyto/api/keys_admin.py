@@ -14,6 +14,7 @@ from typing import Any
 import psycopg
 
 from peyto.api.deps import connect, hash_key
+from peyto.timegrid import parse_duration
 
 __all__ = ["EXIT_BAD_CONFIG", "KEY_FORMAT", "bootstrap_key", "valid_key"]
 
@@ -64,3 +65,30 @@ def _register(conn: psycopg.Connection[Any], digest: str, principal: str, roles:
     conn.commit()
     assert row is not None
     return bool(row[0])
+
+
+def rotate_key(dsn: str, principal: str, grace: str) -> str:
+    """Issue a new key for ``principal`` and let its other active keys expire after ``grace``.
+
+    Returns:
+        The new plaintext key (shown once by the caller).
+
+    Raises:
+        SystemExit: Code 2 for a bad grace, a principal without an active key, or a database
+            that cannot be reached.
+    """
+    try:
+        delta = parse_duration(grace)
+    except ValueError as exc:
+        raise _fail(f"--grace: {exc}") from exc
+    try:
+        with connect(dsn) as conn:
+            row = conn.execute("SELECT core.rotate_api_key(%s, %s)", (principal, delta)).fetchone()
+            conn.commit()
+    except psycopg.errors.NoDataFound as exc:
+        raise _fail(f"principal {principal!r} has no active key to rotate") from exc
+    except psycopg.Error as exc:
+        raise _fail(f"cannot rotate the key: {type(exc).__name__}") from exc
+    assert row is not None
+    key: str = row[0]
+    return key

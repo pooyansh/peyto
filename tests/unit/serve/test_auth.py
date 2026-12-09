@@ -72,3 +72,18 @@ def test_missing_or_unknown_keys_are_401_and_not_cached(key: str | None) -> None
             get_principal(request)
         assert caught.value.status_code == 401
     assert pool.lookups == (0 if not key else 2)
+
+
+def test_a_cached_principal_is_dropped_when_its_key_expires() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from peyto.api.deps import Principal
+
+    now = datetime(2026, 12, 8, tzinfo=UTC)
+    wall = [now]
+    cache = PrincipalCache(1000.0, Clock(), lambda: wall[0])
+    principal = Principal("ann", frozenset({"viewer"}), now + timedelta(minutes=5))
+    cache.put(b"k", principal)
+    assert cache.get(b"k") == principal
+    wall[0] = now + timedelta(minutes=5)
+    assert cache.get(b"k") is None

@@ -376,6 +376,19 @@ role cannot register a key of its choosing. Running it again with the same key i
 that is already stored with other roles or a different principal, or that was revoked, exits 2, as
 does a missing or malformed value. The key is never printed.
 
+## Key expiry and rotation
+
+A key can have an `expires_at`; from then on the API and serve answer 401 for it, as for an
+unknown key (serve checks the expiry on every request, even for a principal it has cached).
+`POST /v1/keys` takes an optional `expires_in` such as `"24h"` or `"30d"` (positive, same format as
+the other durations) and returns the `expires_at`; without it the key does not expire.
+
+`peyto-api rotate-key --principal P --grace 24h [--dsn DSN]` (DSN default `PEYTO_API_DSN`) creates
+a new key for `P` with the roles of its newest active key, prints it once on stdout, and sets every
+other active key of `P` to expire after the grace period. An expiry that is already earlier is kept,
+so rotating twice never lengthens the old key's life. Both keys work during the grace period. A
+principal with no active key exits 2.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.
