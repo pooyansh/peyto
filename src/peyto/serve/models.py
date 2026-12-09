@@ -225,7 +225,8 @@ class ModelCache:
         """True when every served spec has a champion loaded.
 
         With a spec lister, a stored spec without a champion yet does not block readiness (its
-        requests answer 503); the cache is ready once a refresh has listed the specs successfully at least once.
+        requests answer 503); the cache is ready once a refresh has listed the specs successfully
+        at least once.
         """
         if self._spec_lister is not None:
             return self._refreshed and self._listed

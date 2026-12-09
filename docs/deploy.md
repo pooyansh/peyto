@@ -375,9 +375,9 @@ together with `X_FILE` or `X_SECRET`, or both suffixes, stops the service with a
 - `gcp`: GCP Secret Manager, latest version. Install `peyto[secrets-gcp]` and set
   `PEYTO_SECRETS_GCP_PROJECT`.
 
-For the cloud backends `ref#key` reads a JSON secret and returns the value of `key`. Values are
-cached in the process for `PEYTO_SECRETS_TTL` seconds (default 300), so a rotated secret is picked
-up after that time or on the next start.
+For the cloud backends `ref#key` reads a JSON secret and returns the value of `key`. Secrets are
+resolved once, when the process starts, and are not refreshed afterwards (there is no cache and no
+TTL): a rotated secret takes effect when the service is restarted.
 
 Every `peyto-*` command resolves its secrets first. If one cannot be resolved it prints the
 variable name (never the value) to stderr and exits with code 2.

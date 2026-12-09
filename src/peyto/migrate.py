@@ -141,7 +141,7 @@ SCRAM_SALT_BYTES = 16
 def scram_verifier(
     password: str, *, salt: bytes | None = None, iterations: int = SCRAM_ITERATIONS
 ) -> str:
-    """The ``SCRAM-SHA-256$...`` verifier of ``password``, so the plaintext never reaches the server.
+    """The ``SCRAM-SHA-256$...`` verifier of ``password``; the plaintext never reaches the server.
 
     SASLprep normalisation is skipped: it only differs from plain UTF-8 for non-ASCII input, and
     the passwords peyto generates are ASCII.
@@ -167,7 +167,8 @@ def set_passwords(conn: psycopg.Connection[Any], passwords: dict[str, str]) -> i
     """``ALTER ROLE ... PASSWORD`` for every role in one transaction; returns an exit code.
 
     Sends a SCRAM-SHA-256 verifier, not the plaintext, so it cannot appear in server logs or
-    ``pg_stat_activity``. Never prints a password. A role that does not exist exits 2 before anything changes.
+    ``pg_stat_activity``. Never prints a password. A role that does not exist exits 2 before
+    anything changes.
     """
     found = conn.execute(
         "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (list(passwords),)

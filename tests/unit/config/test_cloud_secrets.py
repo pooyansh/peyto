@@ -57,14 +57,6 @@ class FakeGcp:
         return SimpleNamespace(payload=SimpleNamespace(data=self.values[name].encode()))
 
 
-class Clock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 def test_aws_returns_the_secret_string() -> None:
     assert AwsSecretsProvider(FakeAws({"db": "pw"})).get("db") == "pw"
 
@@ -136,15 +128,11 @@ def test_other_failures_do_not_leak_the_message() -> None:
     assert "hunter2" not in str(err.value) and "db" in str(err.value)
 
 
-def test_values_are_cached_until_the_ttl_expires() -> None:
-    clock = Clock()
+def test_every_get_asks_the_backend_again() -> None:
     client = FakeAws({"db": "v1"})
-    provider = AwsSecretsProvider(client, ttl=300, clock=clock)
+    provider = AwsSecretsProvider(client)
     assert provider.get("db") == "v1"
     client.values["db"] = "v2"
-    clock.now = 299
-    assert provider.get("db") == "v1" and client.calls == 1
-    clock.now = 301
     assert provider.get("db") == "v2" and client.calls == 2
 
 
@@ -156,11 +144,6 @@ def test_azure_backend_requires_the_vault_url() -> None:
 def test_gcp_backend_requires_the_project() -> None:
     with pytest.raises(SecretError, match="PEYTO_SECRETS_GCP_PROJECT"):
         build_cloud_provider("gcp", {})
-
-
-def test_bad_ttl_is_an_error() -> None:
-    with pytest.raises(SecretError, match="PEYTO_SECRETS_TTL"):
-        build_cloud_provider("aws", {"PEYTO_SECRETS_TTL": "soon"})
 
 
 def test_missing_sdk_asks_for_the_extra(monkeypatch: pytest.MonkeyPatch) -> None:
