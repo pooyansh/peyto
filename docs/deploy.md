@@ -175,6 +175,14 @@ observations are loaded by a script run in the `api` container as `feature_loade
 neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL` to
 test another project or host ports.
 
+## Retrying a failed official predict
+
+Submitting the same official run again (`POST /v1/runs` with `kind: predict` and the same spec and
+origin, as `service` or `admin`) resets the job when it is `FAILED` or `CANCELLED`: same job id,
+state back to `PENDING`, a fresh retry budget, and `"reset": true` in the response. A job that is
+`PENDING`, `RUNNING` or `SUCCEEDED` is returned unchanged with `"reset": false`. Resending the chain
+through `POST /v1/chains` does the same for every failed step of the chain.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.

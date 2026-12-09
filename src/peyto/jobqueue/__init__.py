@@ -6,6 +6,7 @@ from peyto.jobqueue.chains import (
     InvalidOriginError,
     create_chain,
     derive_chain_status,
+    reset_dead_jobs,
 )
 from peyto.jobqueue.client import Job, Lease, LeaseLost, QueueClient
 from peyto.jobqueue.keys import job_key
@@ -23,4 +24,5 @@ __all__ = [
     "create_chain",
     "derive_chain_status",
     "job_key",
+    "reset_dead_jobs",
 ]

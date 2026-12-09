@@ -32,6 +32,7 @@ __all__ = [
     "InvalidOriginError",
     "create_chain",
     "derive_chain_status",
+    "reset_dead_jobs",
 ]
 
 # step -> (job kind, queue)
@@ -205,19 +206,30 @@ def create_chain(
 
         # Resend: fresh budget for failed steps (also covers jobs reused from another
         # chain). Attempt numbers are never reset, so no fencing token is ever reused.
-        cur.execute(
-            "UPDATE core.jobs"
-            " SET state = 'PENDING', attempt_base = attempts, deferrals = 0,"
-            "     error = NULL, worker_id = NULL, heartbeat_at = NULL, not_before = NULL,"
-            "     started_at = NULL, finished_at = NULL"
-            " WHERE id = ANY(%s) AND state IN ('FAILED', 'CANCELLED', 'UPSTREAM_FAILED')",
-            (job_ids,),
-        )
+        reset_dead_jobs(cur, job_ids)
         cur.execute(
             "UPDATE core.chains SET steps = %s, job_ids = %s WHERE id = %s",
             (list(steps), job_ids, chain_id),
         )
     return ChainResult(chain_id=chain_id, job_ids=tuple(job_ids), created=created)
+
+
+def reset_dead_jobs(cur: psycopg.Cursor[Any], job_ids: Sequence[UUID]) -> list[UUID]:
+    """Reset FAILED/CANCELLED/UPSTREAM_FAILED jobs among ``job_ids`` to PENDING.
+
+    The budget is fresh (``attempt_base = attempts``, ``deferrals = 0``) while attempt
+    numbers keep increasing, so no fencing token is reused. Returns the ids reset.
+    """
+    cur.execute(
+        "UPDATE core.jobs"
+        " SET state = 'PENDING', attempt_base = attempts, deferrals = 0,"
+        "     error = NULL, worker_id = NULL, heartbeat_at = NULL, not_before = NULL,"
+        "     started_at = NULL, finished_at = NULL"
+        " WHERE id = ANY(%s) AND state IN ('FAILED', 'CANCELLED', 'UPSTREAM_FAILED')"
+        " RETURNING id",
+        (list(job_ids),),
+    )
+    return [row["id"] for row in cur.fetchall()]
 
 
 def _default_job_key(
