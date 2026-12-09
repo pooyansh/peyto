@@ -141,6 +141,7 @@ peyto is in **early development**: the end-to-end pipeline runs (backtest, train
 | ✅ | Monitoring: accuracy scoring, data and job checks, alerts, decay-triggered retrain | M9 |
 | ✅ | Scheduler and lineage | M10 |
 | 📋 | Cloud and Kubernetes deployment: AWS first, then Azure and GCP, with each compute unit deployed separately, a pluggable secrets manager, and `docker compose` kept for local runs | M12 |
+| 📋 | Deployment config. One file describes a deployment, local Docker or cloud services (managed Postgres, object storage, secrets manager, SSO), and `peyto-deploy` renders it for compose, AWS, Kubernetes, Azure and GCP. Local secrets live in the OS keychain, never in plain files | M12 |
 | 📋 | MCP server, so assistants and agents can query forecasts and request runs through the API's own keys and roles (FastMCP is one option) | M11 |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
