@@ -61,7 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--key-env", default=DEFAULT_KEY_ENV, help="variable holding the API key")
     parser.add_argument(
         "--key-file",
-        default=env("PEYTO_SCHEDULER_KEY_FILE"),
+        default=env("PEYTO_SCHEDULER_KEY_PATH"),
         help="file holding the API key when the variable is unset",
     )
     parser.add_argument(

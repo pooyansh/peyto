@@ -109,3 +109,13 @@ def test_importing_secrets_does_not_import_cloud_sdks() -> None:
 def test_a_bare_prefix_is_not_a_reference(key: str) -> None:
     env = {key: "x"}
     assert apply_secrets(dict(env)) == env
+
+
+def test_an_empty_plain_value_counts_as_unset(tmp_path: Path) -> None:
+    (tmp_path / "k").write_text("pk_x\n")
+    env = {"PEYTO_API_KEY": "", "PEYTO_API_KEY_FILE": str(tmp_path / "k")}
+    assert apply_secrets(env) == {"PEYTO_API_KEY": "pk_x"}
+
+
+def test_an_empty_plain_value_without_a_reference_is_left_alone() -> None:
+    assert apply_secrets({"PEYTO_API_KEY": ""}) == {"PEYTO_API_KEY": ""}

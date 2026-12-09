@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -310,3 +311,18 @@ def test_serve_gives_up_after_a_bounded_number_of_restarts(
     services: dict[str, dict[str, Any]],
 ) -> None:
     assert services["serve"]["restart"] == "on-failure:5"
+
+
+def _interpolate(value: str) -> str:
+    """Resolve ``${NAME:-default}`` as compose does with nothing set in the shell or .env."""
+    return re.sub(r"\$\{[A-Za-z_0-9]+:?-([^}]*)\}", r"\1", value)
+
+
+@pytest.mark.parametrize("name", ["scheduler", "prefect-scheduler"])
+def test_scheduler_environment_passes_apply_secrets(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    from peyto.config.secrets import apply_secrets
+
+    env = {k: _interpolate(v) for k, v in _env(services[name]).items()}
+    apply_secrets(env)  # must not raise: no name is set both plainly and through _FILE/_SECRET

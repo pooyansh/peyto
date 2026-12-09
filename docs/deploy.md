@@ -210,13 +210,14 @@ docker compose exec api peyto-api create-key --principal scheduler --roles servi
 
 The file is re-read on every tick, so no restart is needed; until a key exists the scheduler
 stays up and idle. Alternatively set `PEYTO_SCHEDULER_KEY` (for example in `.env`), which takes
-precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_FILE` at a secret mounted by your
-platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
+precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_PATH` at a secret mounted by your
+platform. The variable is `_PATH`, not `_FILE`, on purpose: `NAME_FILE` variables are resolved once
+at start (see Secrets) and the scheduler needs to re-read this one. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
 
 | Variable or option | Meaning |
 |---|---|
 | `--api`, `PEYTO_SCHEDULER_API` | API URL (compose: `http://api:8000`) |
-| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_FILE` | where the key comes from |
+| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_PATH` | where the key comes from |
 | `--tick`, `PEYTO_SCHEDULER_TICK` | seconds between ticks (default `60s`) |
 | `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`); must be at least `--tick` |
 | `--state`, `PEYTO_SCHEDULER_STATE` | the last-fired JSON file (optional) |

@@ -4,13 +4,16 @@ Naming rule: only variables whose name starts with ``PEYTO_`` or ``FEAST_`` are 
 third-party variables that merely end in ``_FILE`` (``AWS_SHARED_CREDENTIALS_FILE``,
 ``AWS_WEB_IDENTITY_TOKEN_FILE``) keep their meaning. ``PEYTO_SECRETS_PREFIXES`` (comma
 separated) adds more prefixes, for example ``MLFLOW_``. The repo had no existing
-``PEYTO_*``/``FEAST_*`` variable ending in ``_FILE`` or ``_SECRET`` when this was written.
+``PEYTO_*``/``FEAST_*`` variable ending in ``_FILE`` or ``_SECRET`` when this was written, except
+the scheduler's key location, which was renamed ``PEYTO_SCHEDULER_KEY_PATH``: it is a path the
+scheduler re-reads every tick (the key may appear later), not a secret to resolve at start.
 
 * ``NAME_FILE=/path`` sets ``NAME`` to the file content minus one trailing newline.
 * ``NAME_SECRET=ref`` sets ``NAME`` to ``provider.get(ref)``; the provider comes from
   ``PEYTO_SECRETS`` (``env`` default, ``file``, ``aws``, ``azure``, ``gcp``) and is only built when
   some ``_SECRET`` variable is present.
 * Setting ``NAME`` together with ``NAME_FILE``/``NAME_SECRET``, or both suffixes, is an error.
+  An EMPTY ``NAME`` counts as unset (compose interpolation such as ``${NAME:-}`` yields one).
 
 Errors name the variable or reference, never a value. Values are never logged.
 """
@@ -134,7 +137,7 @@ def apply_secrets(env: MutableMapping[str, str] | None = None) -> MutableMapping
         if found is not None:
             refs.setdefault(found[0], {})[found[1]] = key
     for name, sources in refs.items():
-        if name in target or len(sources) > 1:
+        if target.get(name) or len(sources) > 1:
             raise SecretError(f"{name} is set more than once (plain value, _FILE or _SECRET)")
     provider: SecretProvider | None = None
     for name, sources in refs.items():

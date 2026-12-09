@@ -355,7 +355,7 @@ services:
       PEYTO_SCHEDULER_API: http://api:8000
       PEYTO_SCHEDULER_MODE: ${PEYTO_SCHEDULER_MODE:-}
       PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
-      PEYTO_SCHEDULER_KEY_FILE: /var/lib/peyto/scheduler/key
+      PEYTO_SCHEDULER_KEY_PATH: /var/lib/peyto/scheduler/key
       PEYTO_PREFECT_POLL_SECONDS: ${PEYTO_PREFECT_POLL_SECONDS:-60}
       PREFECT_API_URL: http://prefect-server:4200/api
     volumes:

@@ -64,9 +64,9 @@ def fire_rule(
         ApiUnavailable: If the API cannot be reached (Prefect then retries the run).
         RuntimeError: If no API key is available.
     """
-    key = read_key(key_env, os.environ.get("PEYTO_SCHEDULER_KEY_FILE"))
+    key = read_key(key_env, os.environ.get("PEYTO_SCHEDULER_KEY_PATH"))
     if key is None:
-        raise RuntimeError(f"no API key in ${key_env} or $PEYTO_SCHEDULER_KEY_FILE")
+        raise RuntimeError(f"no API key in ${key_env} or $PEYTO_SCHEDULER_KEY_PATH")
     scheduled = flow_run.scheduled_start_time
     now = scheduled.astimezone(UTC) if scheduled is not None else datetime.now(UTC)
     client = ApiClient(api_url, key)
@@ -140,7 +140,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    key = read_key(DEFAULT_KEY_ENV, os.environ.get("PEYTO_SCHEDULER_KEY_FILE"))
+    key = read_key(DEFAULT_KEY_ENV, os.environ.get("PEYTO_SCHEDULER_KEY_PATH"))
     if key is None:
         print(f"peyto-scheduler-prefect: no API key in ${DEFAULT_KEY_ENV}", file=sys.stderr)
         return 2
