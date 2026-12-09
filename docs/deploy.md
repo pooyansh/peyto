@@ -317,6 +317,28 @@ state back to `PENDING`, a fresh retry budget, and `"reset": true` in the respon
 `PENDING`, `RUNNING` or `SUCCEEDED` is returned unchanged with `"reset": false`. Resending the chain
 through `POST /v1/chains` does the same for every failed step of the chain.
 
+## Secrets
+
+Any `PEYTO_*` or `FEAST_*` variable `X` can be given as `X_FILE=/path` or `X_SECRET=ref` instead
+of a plain value. With `X_FILE` the service reads the file at start and strips one trailing
+newline. With `X_SECRET` it asks the backend chosen by `PEYTO_SECRETS` for `ref`. Setting `X`
+together with `X_FILE` or `X_SECRET`, or both suffixes, stops the service with an error that names
+`X`. Other variables ending in `_FILE`, such as `AWS_SHARED_CREDENTIALS_FILE`, are left alone;
+`PEYTO_SECRETS_PREFIXES` adds more prefixes.
+
+`PEYTO_SECRETS` is one of:
+
+- `env` (default): `ref` is the name of another environment variable.
+- `file`: `ref` is a file name under `PEYTO_SECRETS_DIR` (default `/run/secrets`).
+- `aws`: AWS Secrets Manager. Install `peyto[secrets-aws]`; the region comes from `AWS_REGION`.
+- `azure`: Azure Key Vault. Install `peyto[secrets-azure]` and set `PEYTO_SECRETS_AZURE_VAULT_URL`.
+- `gcp`: GCP Secret Manager, latest version. Install `peyto[secrets-gcp]` and set
+  `PEYTO_SECRETS_GCP_PROJECT`.
+
+For the cloud backends `ref#key` reads a JSON secret and returns the value of `key`. Values are
+cached in the process for `PEYTO_SECRETS_TTL` seconds (default 300), so a rotated secret is picked
+up after that time or on the next start.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.

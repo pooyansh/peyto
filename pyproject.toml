@@ -69,6 +69,16 @@ prefect = [
     "prefect==3.9.6",
     "httpx>=0.27",
 ]
+secrets-aws = [
+    "boto3>=1.34",
+]
+secrets-azure = [
+    "azure-identity>=1.17",
+    "azure-keyvault-secrets>=4.8",
+]
+secrets-gcp = [
+    "google-cloud-secret-manager>=2.20",
+]
 
 [dependency-groups]
 dev = [
@@ -134,4 +144,8 @@ mypy_path = "src"
 
 [[tool.mypy.overrides]]
 module = ["pandas", "pandas.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["boto3", "azure.*", "google.cloud", "google.cloud.*"]
 ignore_missing_imports = true
