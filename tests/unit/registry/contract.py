@@ -28,6 +28,7 @@ from peyto.registry import (
     RegistrationManifest,
     VersionNotFound,
 )
+from peyto.registry.deps import compute_deps_hash
 from peyto.testing import make_inputs
 
 __all__ = ["RegistryContract", "make_manifest", "save_model"]
@@ -148,7 +149,12 @@ class RegistryContract:
     ) -> None:
         reg("run-xyz")
         version = registry.get_version(NAME, 1)
-        assert dict(version.tags) == make_manifest("run-xyz").to_tags()
+        recorded = registry.requirements(NAME, 1)
+        assert recorded
+        expected = make_manifest("run-xyz").to_tags()
+        assert "deps_hash" not in expected  # manifest had no requirements of its own
+        expected["deps_hash"] = compute_deps_hash(recorded)
+        assert dict(version.tags) == expected
         assert version.tags["gate"] == "pending"
         assert version.run_id == "run-xyz"
         assert version.tags["platform_run_id"] == "run-xyz"
@@ -239,3 +245,33 @@ class RegistryContract:
             numbers = list(pool.map(worker, range(N_THREADS)))
         assert sorted(numbers) == list(range(1, N_THREADS + 1))
         assert [v.number for v in registry.list_versions(NAME)] == sorted(numbers)
+
+    def test_requirements_records_without_explicit_requirements(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        """Registration without explicit requirements still records them."""
+        reg()
+        requirements = registry.requirements(NAME, 1)
+        assert isinstance(requirements, tuple)
+        assert len(requirements) > 0
+        # Should include peyto itself
+        assert any(r.startswith("peyto==") for r in requirements)
+
+    def test_requirements_of_unknown_version_raises(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        """requirements() raises VersionNotFound for unknown versions."""
+        reg()
+        with pytest.raises(VersionNotFound):
+            registry.requirements("ghost", 1)
+        with pytest.raises(VersionNotFound):
+            registry.requirements(NAME, 99)
+
+    def test_auto_captured_requirements_are_tagged_with_their_hash(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        """A registration without explicit requirements still gets a matching deps_hash tag."""
+        reg()
+        recorded = registry.requirements(NAME, 1)
+        tags = registry.get_version(NAME, 1).tags
+        assert tags["deps_hash"] == compute_deps_hash(recorded)

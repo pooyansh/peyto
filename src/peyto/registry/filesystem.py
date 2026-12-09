@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from peyto.contracts import ArtifactManifest
+from peyto.registry.deps import write_requirements_file
 from peyto.registry.loader import LoadedModel, load_forecaster
 from peyto.registry.port import (
     ALIAS_CHALLENGER,
@@ -106,6 +107,7 @@ class FilesystemRegistry:
         metrics: Mapping[str, float],
     ) -> int:
         """Copy ``model_dir`` into a new version and point ``@challenger`` at it."""
+        manifest = manifest.with_requirements()
         with self._locked(name) as model:
             numbers = self._numbers(name)
             number = (numbers[-1] if numbers else 0) + 1
@@ -123,6 +125,7 @@ class FilesystemRegistry:
                         "params": dict(manifest.params),
                     },
                 )
+                write_requirements_file(staging / "requirements.txt", manifest.requirements)
                 final = model / "versions" / str(number)
                 if final.exists():  # leftover from a crash before version.json existed
                     shutil.rmtree(final)
@@ -193,6 +196,21 @@ class FilesystemRegistry:
         """
         data = _read_json(self._require(name, version) / _VERSION)
         return {str(k): float(v) for k, v in data.get("metrics", {}).items()}
+
+    def requirements(self, name: str, version: int) -> tuple[str, ...]:
+        """Dependencies recorded at registration (empty for old versions).
+
+        Raises:
+            VersionNotFound: If unknown.
+        """
+        requirements_path = self._require(name, version) / "requirements.txt"
+        if not requirements_path.exists():
+            return ()
+        return tuple(
+            line.strip()
+            for line in requirements_path.read_text("utf-8").splitlines()
+            if line.strip()
+        )
 
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """All versions ascending.

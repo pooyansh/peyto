@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from peyto.contracts import ArtifactManifest
+from peyto.registry.deps import capture_requirements, compute_deps_hash
 
 if TYPE_CHECKING:
     from peyto.registry.loader import LoadedModel
@@ -99,10 +100,17 @@ class RegistrationManifest:
     image_tag: str
     params: Mapping[str, Any] = field(default_factory=dict)
     backtest_run_id: str = ""
+    requirements: tuple[str, ...] = ()
+
+    def with_requirements(self) -> RegistrationManifest:
+        """This manifest, with the registering process's environment if none was given."""
+        if self.requirements:
+            return self
+        return replace(self, requirements=capture_requirements())
 
     def to_tags(self) -> dict[str, str]:
         """Version tags; the promotion gate starts as ``pending``."""
-        return {
+        tags = {
             "spec_name": self.spec_name,
             "spec_hash": self.spec_hash,
             "plugin": self.plugin,
@@ -114,6 +122,9 @@ class RegistrationManifest:
             "image_tag": self.image_tag,
             "platform_run_id": self.run_id,
         }
+        if self.requirements:
+            tags["deps_hash"] = compute_deps_hash(self.requirements)
+        return tags
 
 
 @runtime_checkable
@@ -153,6 +164,14 @@ class ModelRegistry(Protocol):
 
     def metrics(self, name: str, version: int) -> Mapping[str, float]:
         """Metrics recorded when the version was registered (read-only).
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        ...
+
+    def requirements(self, name: str, version: int) -> tuple[str, ...]:
+        """Dependencies recorded at registration (empty for old versions).
 
         Raises:
             VersionNotFound: If the name or version is unknown.
@@ -205,6 +224,10 @@ class ReadOnlyRegistry:
     def metrics(self, name: str, version: int) -> Mapping[str, float]:
         """See :meth:`ModelRegistry.metrics`."""
         return self._inner.metrics(name, version)
+
+    def requirements(self, name: str, version: int) -> tuple[str, ...]:
+        """See :meth:`ModelRegistry.requirements`."""
+        return self._inner.requirements(name, version)
 
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """See :meth:`ModelRegistry.list_versions`."""
