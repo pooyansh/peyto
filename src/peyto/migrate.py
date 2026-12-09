@@ -7,9 +7,12 @@ transaction; a file that was already applied but whose content changed aborts wi
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import hmac
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +22,14 @@ from psycopg import sql
 
 from peyto.config.secrets import resolve_or_exit
 
-__all__ = ["EXIT_BAD_CONFIG", "EXIT_CHECKSUM", "EXIT_FAILED", "main", "resolve_dir"]
+__all__ = [
+    "EXIT_BAD_CONFIG",
+    "EXIT_CHECKSUM",
+    "EXIT_FAILED",
+    "main",
+    "resolve_dir",
+    "scram_verifier",
+]
 
 EXIT_FAILED = 1
 EXIT_BAD_CONFIG = 2
@@ -124,10 +134,40 @@ def read_passwords(roles: list[str]) -> dict[str, str]:
     return passwords
 
 
+SCRAM_ITERATIONS = 4096  # PostgreSQL's default scram_iterations
+SCRAM_SALT_BYTES = 16
+
+
+def scram_verifier(
+    password: str, *, salt: bytes | None = None, iterations: int = SCRAM_ITERATIONS
+) -> str:
+    """The ``SCRAM-SHA-256$...`` verifier of ``password``, so the plaintext never reaches the server.
+
+    SASLprep normalisation is skipped: it only differs from plain UTF-8 for non-ASCII input, and
+    the passwords peyto generates are ASCII.
+
+    Args:
+        password: The plaintext password.
+        salt: Salt bytes; 16 random bytes when omitted (tests pass one to compare with Postgres).
+        iterations: PBKDF2 iteration count.
+
+    Returns:
+        ``SCRAM-SHA-256$<iterations>:<b64 salt>$<b64 StoredKey>:<b64 ServerKey>``.
+    """
+    salt = secrets.token_bytes(SCRAM_SALT_BYTES) if salt is None else salt
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.new(salted, b"Client Key", "sha256").digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", "sha256").digest()
+    parts = [base64.b64encode(raw).decode("ascii") for raw in (salt, stored_key, server_key)]
+    return f"SCRAM-SHA-256${iterations}:{parts[0]}${parts[1]}:{parts[2]}"
+
+
 def set_passwords(conn: psycopg.Connection[Any], passwords: dict[str, str]) -> int:
     """``ALTER ROLE ... PASSWORD`` for every role in one transaction; returns an exit code.
 
-    Never prints a password. A role that does not exist exits 2 before anything changes.
+    Sends a SCRAM-SHA-256 verifier, not the plaintext, so it cannot appear in server logs or
+    ``pg_stat_activity``. Never prints a password. A role that does not exist exits 2 before anything changes.
     """
     found = conn.execute(
         "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (list(passwords),)
@@ -139,7 +179,7 @@ def set_passwords(conn: psycopg.Connection[Any], passwords: dict[str, str]) -> i
     with conn.transaction():
         for role, password in passwords.items():
             stmt = sql.SQL("ALTER ROLE {} PASSWORD {}").format(
-                sql.Identifier(role), sql.Literal(password)
+                sql.Identifier(role), sql.Literal(scram_verifier(password))
             )
             conn.execute(stmt)
     print(f"peyto-migrate: set passwords for {', '.join(passwords)}")

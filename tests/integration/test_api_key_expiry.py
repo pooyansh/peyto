@@ -173,7 +173,17 @@ def test_rotation_expires_in_overrides_the_inherited_lifetime(
 ) -> None:
     make_key(db["api"], "rot4", ["viewer"])
     main(
-        ["rotate-key", "--principal", "rot4", "--grace", "1h", "--expires-in", "7d", "--dsn", api_dsn]
+        [
+            "rotate-key",
+            "--principal",
+            "rot4",
+            "--grace",
+            "1h",
+            "--expires-in",
+            "7d",
+            "--dsn",
+            api_dsn,
+        ]
     )
     new = capsys.readouterr().out.strip()
     when = _expires_at(db, new)
@@ -197,7 +207,9 @@ def test_rotation_with_explicit_roles_resolves_the_conflict(
 ) -> None:
     make_key(db["api"], "rot6", ["viewer"])
     make_key(db["api"], "rot6", ["admin"])
-    main(["rotate-key", "--principal", "rot6", "--grace", "1h", "--roles", "admin", "--dsn", api_dsn])
+    main(
+        ["rotate-key", "--principal", "rot6", "--grace", "1h", "--roles", "admin", "--dsn", api_dsn]
+    )
     assert _roles_of(db, capsys.readouterr().out.strip()) == ["admin"]
 
 
