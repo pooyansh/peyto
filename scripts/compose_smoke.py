@@ -541,11 +541,12 @@ def main() -> int:
         check_http(report, probe, "mlflow", f"{urls['mlflow']}/health", expect="OK")
         check_http(report, probe, "marquez", f"{urls['marquez']}/api/v1/namespaces")
         for path in ("healthz", "readyz"):
-            wait_for(
-                lambda p=path: None if http_status(probe, f"{urls['api']}/{p}")[0] == 200 else p,
-                f"api /{path}",
-                timeout,
-            )
+            api_url = f"{urls['api']}/{path}"
+
+            def api_ready(url: str = api_url, name: str = path) -> str | None:
+                return None if http_status(probe, url)[0] == 200 else name
+
+            wait_for(api_ready, f"api /{path}", timeout)
             report.record("api", True, f"GET /{path} -> 200")
         run_flow(project, report, urls, namespace, timeout)
     except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
