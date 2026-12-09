@@ -2029,6 +2029,7 @@ worker = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "feast", extra = ["postgres"] },
     { name = "httpx" },
@@ -2081,6 +2082,7 @@ provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "sc
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "feast", extras = ["postgres"], specifier = "==0.68.0" },
     { name = "httpx", specifier = ">=0.27" },

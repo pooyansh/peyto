@@ -312,6 +312,10 @@ neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMO
 (`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
 ports.
 
+## Generating secrets
+
+`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key (`pk_` plus 64 hex characters), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
+
 ## Retrying a failed official predict
 
 Submitting the same official run again (`POST /v1/runs` with `kind: predict` and the same spec and
