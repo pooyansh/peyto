@@ -5,8 +5,15 @@ fired instants as an optimisation, ``tick`` and ``cli`` run the loop. Plain cron
 replace all of it: they only need ``GET /v1/schedules`` and ``POST /v1/chains``.
 """
 
-from peyto.scheduler.client import ApiClient, ApiError, ApiRejected, ApiUnavailable, ChainCreated
-from peyto.scheduler.plan import Fire, Schedule, due_fires
+from peyto.scheduler.client import (
+    ApiClient,
+    ApiError,
+    ApiRejected,
+    ApiUnavailable,
+    ChainCreated,
+    ScheduleSnapshot,
+)
+from peyto.scheduler.plan import Fire, GridCache, Schedule, due_fires
 from peyto.scheduler.state import FireState
 
 __all__ = [
@@ -17,6 +24,8 @@ __all__ = [
     "ChainCreated",
     "Fire",
     "FireState",
+    "GridCache",
     "Schedule",
+    "ScheduleSnapshot",
     "due_fires",
 ]

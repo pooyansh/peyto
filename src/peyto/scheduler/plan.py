@@ -16,102 +16,53 @@ Nothing here talks to the network or the clock, so every property can be tested 
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 
+from peyto.retrain import winner
+from peyto.schedules import RetrainRuleOut, RuleKey, Schedule
 from peyto.timegrid import (
-    GridError,
     InMemoryCalendarSource,
+    TimeGrid,
     build_grid,
     cron_times,
-    parse_duration,
     run_times,
     to_utc,
 )
 
-__all__ = ["RETRAIN_STEPS", "Fire", "RuleKey", "Schedule", "due_fires"]
+__all__ = ["RETRAIN_STEPS", "Fire", "GridCache", "RuleKey", "Schedule", "due_fires"]
 
 log = logging.getLogger(__name__)
 
 RETRAIN_STEPS = ("backtest", "train")
+MAX_CACHED_GRIDS = 256
 _EPSILON = timedelta(microseconds=1)
-
-RuleKey = tuple[str, str]  # (spec, rule name)
-
-
-@dataclass(frozen=True)
-class Schedule:
-    """One entry of ``GET /v1/schedules``: a run rule or a cron retrain rule of a spec."""
-
-    spec: str
-    name: str
-    cron: str
-    timezone: str
-    steps: tuple[str, ...]
-    tick: bool
-    kind: Literal["run", "retrain"]
-    grid: Mapping[str, Any]
-    grid_timezone: str
-    data_lag: timedelta
-    calendars: Mapping[str, Sequence[date]] = field(default_factory=dict)
-    retrain: Mapping[str, Any] | None = None
-
-    @property
-    def key(self) -> RuleKey:
-        """The (spec, rule) this schedule's state is kept under."""
-        return (self.spec, self.name)
-
-    @classmethod
-    def from_api(cls, entry: Mapping[str, Any]) -> Schedule:
-        """Build from one JSON entry of ``GET /v1/schedules``.
-
-        Raises:
-            ValueError: If a field is missing or malformed.
-        """
-        try:
-            kind = entry["kind"]
-            if kind not in ("run", "retrain"):
-                raise ValueError(f"unknown schedule kind {kind!r}")
-            return cls(
-                spec=str(entry["spec"]),
-                name=str(entry["name"]),
-                cron=str(entry["cron"]),
-                timezone=str(entry["timezone"]),
-                steps=tuple(entry["steps"]),
-                tick=bool(entry["tick"]),
-                kind=kind,
-                grid=dict(entry["grid"]),
-                grid_timezone=str(entry["grid_timezone"]),
-                data_lag=parse_duration(str(entry["data_lag"])),
-                calendars={
-                    name: [date.fromisoformat(d) for d in days]
-                    for name, days in (entry.get("calendars") or {}).items()
-                },
-                retrain=entry.get("retrain"),
-            )
-        except (KeyError, TypeError) as exc:
-            raise ValueError(f"malformed schedule entry: {exc!r}") from exc
 
 
 @dataclass(frozen=True)
 class Fire:
     """One chain to create at ``scheduled_at``.
 
-    ``purpose`` is ``official`` for run rules and ``retrain`` for cron retrain rules (then
-    ``retrain`` holds the rule's payload). ``superseded_by`` names the rule that won the slot
-    (RET-5); a superseded fire is recorded in the fire log and never sent.
+    ``retrain`` holds the stored rule of a cron retrain fire (``purpose`` is then ``retrain``,
+    else ``official``). ``superseded_by`` names the rule that won the slot (RET-5); a superseded
+    fire is recorded in the fire log and never sent.
     """
 
     spec: str
     rule: str
     scheduled_at: datetime
     steps: tuple[str, ...]
-    purpose: Literal["official", "retrain"]
-    retrain: Mapping[str, Any] | None = None
+    retrain: RetrainRuleOut | None = None
     superseded_by: str | None = None
+
+    @property
+    def purpose(self) -> Literal["official", "retrain"]:
+        """``retrain`` for a cron retrain rule, ``official`` for a run rule."""
+        return "official" if self.retrain is None else "retrain"
 
     @property
     def key(self) -> RuleKey:
@@ -119,59 +70,83 @@ class Fire:
         return (self.spec, self.rule)
 
 
-def _instants(schedule: Schedule, start: datetime, end: datetime) -> tuple[datetime, ...]:
-    """Due instants of one schedule in ``[start, end)``; empty when its grid cannot be built."""
-    if schedule.tick:
-        try:
+class GridCache:
+    """Built grids, one per grid configuration (not per rule) and calendar content.
+
+    Building a calendar grid sorts every listed day, so the scheduler keeps the result between
+    ticks. The key is the grid config, its time zone and the days of the calendar it names.
+    """
+
+    def __init__(self) -> None:
+        self._grids: dict[tuple[str, str, int], TimeGrid] = {}
+
+    def get(self, schedule: Schedule, calendars: Mapping[str, Sequence[date]]) -> TimeGrid:
+        """The grid of ``schedule`` (built once per distinct configuration).
+
+        Raises:
+            GridError: If the grid cannot be built.
+        """
+        calendar = schedule.grid.get("calendar")
+        days = tuple(calendars.get(calendar, ())) if isinstance(calendar, str) else ()
+        key = (
+            json.dumps(schedule.grid, sort_keys=True, default=str),
+            schedule.grid_timezone,
+            hash(days),
+        )
+        grid = self._grids.get(key)
+        if grid is None:
+            if len(self._grids) >= MAX_CACHED_GRIDS:
+                self._grids.clear()
             grid = build_grid(
-                schedule.grid,
-                schedule.grid_timezone,
-                InMemoryCalendarSource(schedule.calendars),
+                schedule.grid, schedule.grid_timezone, InMemoryCalendarSource(calendars)
             )
-        except (GridError, ValueError, KeyError) as exc:  # KeyError: an unknown zone key
-            log.warning("%s/%s: grid cannot be built: %s", schedule.spec, schedule.name, exc)
-            return ()
-        return run_times(grid, schedule.data_lag, start, end)
+            self._grids[key] = grid
+        return grid
+
+
+_GRIDS = GridCache()
+
+
+def _instants(
+    schedule: Schedule,
+    start: datetime,
+    end: datetime,
+    calendars: Mapping[str, Sequence[date]],
+    grids: GridCache,
+) -> tuple[datetime, ...]:
+    """Due instants of one schedule in ``[start, end)``; raises when its rule cannot be built."""
+    if schedule.tick:
+        return run_times(grids.get(schedule, calendars), schedule.data_lag, start, end)
     return cron_times(schedule.cron, schedule.timezone, start, end)
 
 
 def _fire(schedule: Schedule, at: datetime) -> Fire:
     if schedule.kind == "retrain":
-        return Fire(
-            schedule.spec, schedule.name, at, RETRAIN_STEPS, "retrain", retrain=schedule.retrain
-        )
-    return Fire(schedule.spec, schedule.name, at, schedule.steps, "official")
+        return Fire(schedule.spec, schedule.name, at, RETRAIN_STEPS, retrain=schedule.retrain)
+    return Fire(schedule.spec, schedule.name, at, schedule.steps)
 
 
-def _is_full(fire: Fire) -> bool:
-    return fire.retrain is not None and fire.retrain.get("strategy") == "full"
+def _strategy(fire: Fire) -> str | None:
+    return None if fire.retrain is None else fire.retrain.strategy
 
 
 def _resolve_retrain_slots(fires: Sequence[Fire]) -> list[Fire]:
     """RET-5: one retrain per (spec, instant); full beats incremental, ties go to the first."""
     slots: dict[tuple[str, datetime], list[Fire]] = {}
     for fire in fires:
-        if fire.purpose == "retrain":
+        if fire.retrain is not None:
             slots.setdefault((fire.spec, fire.scheduled_at), []).append(fire)
-    resolved: dict[tuple[str, str, datetime], Fire] = {}
+    lost: dict[tuple[str, str, datetime], str] = {}
     for contenders in slots.values():
-        winner = next((f for f in contenders if _is_full(f)), contenders[0])
+        top = winner(contenders, _strategy)
         for fire in contenders:
-            resolved[(fire.spec, fire.rule, fire.scheduled_at)] = (
-                fire
-                if fire is winner
-                else Fire(
-                    fire.spec,
-                    fire.rule,
-                    fire.scheduled_at,
-                    fire.steps,
-                    fire.purpose,
-                    fire.retrain,
-                    superseded_by=winner.rule,
-                )
-            )
+            if fire is not top:
+                lost[(fire.spec, fire.rule, fire.scheduled_at)] = top.rule
     return [
-        resolved[(f.spec, f.rule, f.scheduled_at)] if f.purpose == "retrain" else f for f in fires
+        replace(f, superseded_by=lost[(f.spec, f.rule, f.scheduled_at)])
+        if (f.spec, f.rule, f.scheduled_at) in lost
+        else f
+        for f in fires
     ]
 
 
@@ -180,6 +155,10 @@ def due_fires(
     last_fired: Mapping[RuleKey, datetime],
     now: datetime,
     catch_up: timedelta,
+    *,
+    calendars: Mapping[str, Sequence[date]] | None = None,
+    grids: GridCache | None = None,
+    failed: set[RuleKey] | None = None,
 ) -> list[Fire]:
     """Every fire due in ``(max(last_fired, now - catch_up), now]``, oldest first.
 
@@ -187,9 +166,15 @@ def due_fires(
         schedules: Entries of ``GET /v1/schedules``.
         last_fired: Last instant already handled per (spec, rule); a rule without one starts
             at ``now - catch_up``. A value older than ``now - catch_up`` is clamped to it:
-            the catch-up after downtime is bounded.
+            the catch-up after downtime is bounded, so ``catch_up`` must be at least the
+            interval between plans or fires between two plans are lost (the CLI enforces it).
         now: The planning instant (aware).
         catch_up: How far back a missed instant is still fired.
+        calendars: Listed days per calendar name, for calendar grids.
+        grids: Built grids kept between calls (a module-level cache when omitted).
+        failed: When given, receives the key of every rule that could not be planned (bad time
+            zone, cron or grid). Such a rule is logged and skipped alone; the caller must not
+            advance its last-fired instant, so it is planned again next time.
 
     Returns:
         Fires sorted by instant (then spec and rule); each rule's fires are strictly
@@ -204,6 +189,8 @@ def due_fires(
     now = to_utc(now)
     if catch_up < timedelta(0):
         raise ValueError("catch_up must not be negative")
+    cache = _GRIDS if grids is None else grids
+    days = {} if calendars is None else calendars
     floor = now - catch_up
     fires: list[Fire] = []
     for schedule in schedules:
@@ -211,8 +198,14 @@ def due_fires(
         lower = floor if previous is None else max(to_utc(previous), floor)
         if lower >= now:
             continue
-        # (lower, now] as the half-open window [lower + 1us, now + 1us) the time helpers take
-        instants = _instants(schedule, lower + _EPSILON, now + _EPSILON)
+        try:
+            # (lower, now] as the half-open window [lower + 1us, now + 1us) the time helpers take
+            instants = _instants(schedule, lower + _EPSILON, now + _EPSILON, days, cache)
+        except Exception:  # one bad rule (zone, cron, grid) must not stop the others
+            log.exception("%s/%s: cannot plan this rule, skipped", schedule.spec, schedule.name)
+            if failed is not None:
+                failed.add(schedule.key)
+            continue
         fires.extend(_fire(schedule, at) for at in instants)
     ordered = sorted(fires, key=lambda f: (f.scheduled_at, f.spec, f.rule))
     return _resolve_retrain_slots(ordered)

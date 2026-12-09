@@ -7,14 +7,13 @@ behaves the same however it was fired, and one place decides RET-5 (one retrain 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 import psycopg
 
+from peyto.retrain import window_text
 from peyto.specs.model import RetrainRule
-from peyto.timegrid import format_duration
 
 __all__ = [
     "KEY_PREFIX",
@@ -22,8 +21,6 @@ __all__ = [
     "decay_chain_key",
     "in_flight",
     "retrain_payload",
-    "window_text",
-    "winner",
 ]
 
 KEY_PREFIX = "retrain"
@@ -32,13 +29,6 @@ _IN_FLIGHT_SQL = (
     "SELECT 1 FROM core.jobs WHERE spec_name = %s AND starts_with(idempotency_key, %s)"
     " AND state IN ('PENDING', 'RUNNING') LIMIT 1"
 )
-
-
-def window_text(window: Any) -> str | None:
-    """A rule's window as ``'all'``, a duration such as ``'30d'``, or None when unset."""
-    if window is None or isinstance(window, str):
-        return window
-    return format_duration(window)
 
 
 def retrain_payload(
@@ -72,11 +62,6 @@ def decay_chain_key(spec: str, rule: str, last_origin: datetime) -> str:
 def cron_chain_key(spec: str, rule: str, instant: datetime) -> str:
     """``retrain:<spec>:cron:<rule>:<scheduled instant>``."""
     return f"{KEY_PREFIX}:{spec}:cron:{rule}:{instant.astimezone(UTC).isoformat()}"
-
-
-def winner[T](contenders: Sequence[T], strategy: Callable[[T], str | None]) -> T:
-    """RET-5: a ``full`` contender wins over an ``incremental`` one; ties go to the first."""
-    return next((c for c in contenders if strategy(c) == "full"), contenders[0])
 
 
 def in_flight(conn: psycopg.Connection[Any], spec: str) -> bool:

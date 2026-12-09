@@ -82,3 +82,45 @@ def test_origins_follow_the_page_cursor() -> None:
     got = script.client().origins("s", AT, AT)
     assert [o.minute for o in got] == [0, 10]
     assert script.requests[1].url.params["cursor"] == "c1"
+
+
+def _entry(name: str, **overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "spec": "s",
+        "name": name,
+        "cron": "* * * * *",
+        "timezone": "UTC",
+        "steps": ["predict"],
+        "tick": True,
+        "kind": "run",
+        "grid": {"kind": "fixed", "every": "10m"},
+        "grid_timezone": "UTC",
+        "data_lag": "1h",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_one_malformed_schedule_entry_is_skipped_and_the_others_are_kept() -> None:
+    body = {
+        "calendars": {},
+        "schedules": [_entry("good"), _entry("bad", data_lag="soon"), {"spec": "x"}, _entry("ok")],
+    }
+    script = Script(httpx.Response(200, json=body))
+    snapshot = script.client().schedules()
+    assert [s.name for s in snapshot.schedules] == ["good", "ok"]
+
+
+def test_schedules_are_fetched_conditionally_and_a_304_returns_the_cached_answer() -> None:
+    body = {"calendars": {"c": ["2026-12-07"]}, "schedules": [_entry("good")]}
+    script = Script(
+        httpx.Response(200, json=body, headers={"ETag": '"v1"'}),
+        httpx.Response(304, headers={"ETag": '"v1"'}),
+    )
+    client = script.client()
+    first = client.schedules("s")
+    second = client.schedules("s")
+    assert second is first  # nothing was parsed again
+    assert "if-none-match" not in script.requests[0].headers
+    assert script.requests[1].headers["if-none-match"] == '"v1"'
+    assert script.requests[1].url.params["spec"] == "s"

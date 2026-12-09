@@ -65,13 +65,14 @@ from uuid import UUID
 import psycopg
 
 from peyto.jobqueue.chains import create_chain
-from peyto.jobqueue.retrain import decay_chain_key, in_flight, retrain_payload, winner
+from peyto.jobqueue.retrain import decay_chain_key, in_flight, retrain_payload
 from peyto.monitor.checks.base import LoadedSpec
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
 from peyto.promotion.gate import evaluate as evaluate_gate
 from peyto.registry import ALIAS_CHAMPION, ModelRegistry, VersionNotFound
 from peyto.registry.settings import FALSE_VALUES
+from peyto.retrain import winner
 from peyto.specs.model import ForecastSpec, RetrainRule
 from peyto.timegrid import last_complete, to_utc
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
@@ -10,12 +11,15 @@ from typing import Annotated, Any
 import psycopg
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ValidationError
 
 from peyto.api.deps import MODELER, VIEWER, Principal, get_conn, require_role
 from peyto.api.schemas import Page
 from peyto.plugins.discovery import discover_plugins
+from peyto.retrain import window_text
+from peyto.schedules import RetrainRuleOut, Schedule, SchedulesOut
 from peyto.specs.calendars import PostgresCalendarSource
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecInvalid, SpecNotFound, SpecStore, SpecVersion, parse_spec_yaml
@@ -25,7 +29,6 @@ from peyto.timegrid import (
     TimeGrid,
     build_grid,
     cron_times,
-    format_duration,
     require_aware,
     run_times,
     to_utc,
@@ -98,40 +101,6 @@ class RuleTimes(BaseModel):
     kind: str
     times: list[datetime]
     truncated: bool = False
-
-
-class RetrainRuleOut(BaseModel):
-    """The retrain rule a cron retrain entry fires with (what the train job's payload carries)."""
-
-    rule: str
-    strategy: str
-    promotion: str
-    budget: dict[str, int | float] | None
-    replay: float | None
-    window: str | None
-
-
-class ScheduleEntry(BaseModel):
-    """A scheduler-neutral entry of a spec's run or retrain rules.
-
-    ``cron``/``timezone`` are the rule as written (``tick`` entries: every minute, UTC).
-    ``grid``, ``grid_timezone`` and ``data_lag`` let a scheduler derive the due instants of an
-    ``on: period`` rule itself (``calendars`` holds the listed days of a calendar grid, which
-    a client cannot read from the database); ``retrain`` is set on retrain entries.
-    """
-
-    spec: str
-    name: str
-    cron: str
-    timezone: str
-    steps: list[str]
-    tick: bool
-    kind: str = Field(description="'run' or 'retrain'")
-    grid: dict[str, Any]
-    grid_timezone: str
-    data_lag: str
-    calendars: dict[str, list[date]]
-    retrain: RetrainRuleOut | None = None
 
 
 def _issues(items: Sequence[ValidationIssue]) -> list[IssueOut]:
@@ -381,24 +350,23 @@ def _calendar_days(conn: psycopg.Connection[Any], spec: ForecastSpec) -> dict[st
         return {}
 
 
-def _schedule_entries(spec: ForecastSpec, calendars: dict[str, list[date]]) -> list[ScheduleEntry]:
+def _schedule_entries(spec: ForecastSpec) -> list[Schedule]:
     name = spec.metadata.name
     common: dict[str, Any] = {
         "spec": name,
         "grid": spec.time.grid,
         "grid_timezone": spec.time.timezone,
-        "data_lag": format_duration(spec.time.data_lag),
-        "calendars": calendars,
+        "data_lag": spec.time.data_lag,
     }
-    entries: list[ScheduleEntry] = []
+    entries: list[Schedule] = []
     for rule in spec.time.runs:
         tick = rule.cron is None  # on: period -> the scheduler ticks every minute
         entries.append(
-            ScheduleEntry(
+            Schedule(
                 name=rule.name,
                 cron=TICK_CRON if rule.cron is None else rule.cron,
                 timezone=TICK_TIMEZONE if tick else spec.time.timezone,
-                steps=list(rule.steps),
+                steps=tuple(rule.steps),
                 tick=tick,
                 kind="run",
                 **common,
@@ -407,16 +375,12 @@ def _schedule_entries(spec: ForecastSpec, calendars: dict[str, list[date]]) -> l
     for retrain in spec.retrain or []:
         if retrain.cron is None:  # decay triggers are fired by monitoring, not a scheduler
             continue
-        window = retrain.window
-        window_text = (
-            window if window is None or isinstance(window, str) else format_duration(window)
-        )
         entries.append(
-            ScheduleEntry(
+            Schedule(
                 name=retrain.name,
                 cron=retrain.cron,
                 timezone=spec.time.timezone,
-                steps=["retrain"],
+                steps=("retrain",),
                 tick=False,
                 kind="retrain",
                 retrain=RetrainRuleOut(
@@ -425,7 +389,7 @@ def _schedule_entries(spec: ForecastSpec, calendars: dict[str, list[date]]) -> l
                     promotion=retrain.promotion,
                     budget=retrain.budget,
                     replay=retrain.replay,
-                    window=window_text,
+                    window=window_text(retrain.window),
                 ),
                 **common,
             )
@@ -433,14 +397,39 @@ def _schedule_entries(spec: ForecastSpec, calendars: dict[str, list[date]]) -> l
     return entries
 
 
-@router.get("/schedules", response_model=list[ScheduleEntry])
+def _schedules_etag(versions: Sequence[SpecVersion], calendars: dict[str, list[date]]) -> str:
+    """A strong validator of the answer: the latest spec versions and the calendar days."""
+    digest = hashlib.sha256()
+    for v in versions:
+        digest.update(f"{v.name}:{v.version}:{v.content_hash.hex()}\n".encode())
+    digest.update(json.dumps(calendars, sort_keys=True, default=str).encode())
+    return f'"{digest.hexdigest()}"'
+
+
+@router.get("/schedules", response_model=SchedulesOut)
 def schedules(
+    request: Request,
+    spec: str | None = Query(default=None, description="only this spec's entries"),
     _: Principal = Depends(require_role(VIEWER)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
-) -> list[ScheduleEntry]:
-    """Run and retrain cron rules of every spec's latest version, in a scheduler-neutral form."""
-    latest = _STORE.list(conn)
+) -> SchedulesOut | Response:
+    """Run and retrain cron rules of every spec's latest version, in a scheduler-neutral form.
+
+    The calendars of every grid come once, in a top-level map. The answer has an ``ETag`` (the
+    latest spec versions and calendar days); a request with a matching ``If-None-Match`` gets
+    ``304`` and no body, so a scheduler polling every minute transfers nothing while specs are
+    unchanged.
+    """
+    latest = [v for v in _STORE.list(conn) if spec is None or v.name == spec]
     specs = [v.to_spec() for v in latest]
-    calendars = {s.metadata.name: _calendar_days(conn, s) for s in specs}
+    calendars: dict[str, list[date]] = {}
+    for s in specs:
+        calendars.update(_calendar_days(conn, s))
     conn.rollback()
-    return [e for s in specs for e in _schedule_entries(s, calendars[s.metadata.name])]
+    etag = _schedules_etag(latest, calendars)
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    body = SchedulesOut(
+        calendars=calendars, schedules=[e for s in specs for e in _schedule_entries(s)]
+    )
+    return JSONResponse(content=jsonable_encoder(body), headers={"ETag": etag})

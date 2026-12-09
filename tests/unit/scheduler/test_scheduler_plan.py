@@ -95,10 +95,9 @@ def test_calendar_grid_period_rule_uses_the_listed_days() -> None:
         grid={"kind": "calendar", "calendar": "c"},
         grid_timezone="UTC",
         data_lag=timedelta(hours=6),
-        calendars={"c": days},
     )
     now = datetime(2026, 12, 8, 7, 0, tzinfo=UTC)
-    fires = due_fires([schedule], {}, now, timedelta(days=1))
+    fires = due_fires([schedule], {}, now, timedelta(days=1), calendars={"c": days})
     assert _times(fires) == [datetime(2026, 12, 8, 6, 0, tzinfo=UTC)]
 
 
@@ -114,12 +113,12 @@ def test_retrain_cron_fires_backtest_then_train_with_the_rule_payload() -> None:
     (fire,) = due_fires([rule], {}, now, timedelta(days=1))
     assert (fire.steps, fire.purpose) == (("backtest", "train"), "retrain")
     assert fire.scheduled_at == datetime(2026, 12, 8, 2, 0, tzinfo=UTC)
-    assert fire.retrain == {
-        "rule": "weekly",
-        "strategy": "full",
-        "promotion": "auto",
-        "window": "30d",
-    }
+    assert fire.retrain is not None
+    assert (fire.retrain.rule, fire.retrain.strategy, fire.retrain.window) == (
+        "weekly",
+        "full",
+        "30d",
+    )
     assert fire.superseded_by is None
 
 
@@ -216,3 +215,40 @@ def test_catch_up_bounds_the_number_of_fires(
     schedule = _schedule()  # one fire per 10 minutes
     fires = due_fires([schedule], {} if last is None else {schedule.key: last}, now, catch_up)
     assert len(fires) <= catch_up // timedelta(minutes=10) + 1
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"grid": {"kind": "nope"}},
+        {"grid_timezone": "Mars/Olympus"},
+    ],
+)
+def test_a_rule_that_cannot_be_planned_is_reported_failed_and_the_others_still_fire(
+    broken: dict[str, Any],
+) -> None:
+    bad = _schedule(name="bad", **broken)
+    bad_cron = _schedule(name="badcron", cron="0 * * * *", tick=False, timezone="Mars/Olympus")
+    failed: set[tuple[str, str]] = set()
+    fires = due_fires(
+        [bad, bad_cron, _cron("0 * * * *")],
+        {},
+        T0 + timedelta(hours=2),
+        timedelta(hours=2),
+        failed=failed,
+    )
+    assert {f.rule for f in fires} == {"evaluate"}
+    assert failed == {("s", "bad"), ("s", "badcron")}
+
+
+def test_ticks_every_five_minutes_with_a_catch_up_of_the_tick_lose_no_fires() -> None:
+    schedule = _schedule()  # a period every 10 minutes
+    tick = timedelta(minutes=5)
+    last: dict[tuple[str, str], datetime] = {("s", "tick"): T0}
+    seen: list[datetime] = []
+    now = T0
+    for _ in range(12):
+        now += tick
+        seen += _times(due_fires([schedule], last, now, tick))
+        last[("s", "tick")] = now
+    assert seen == [T0 + timedelta(minutes=m) for m in range(2, 60, 10)]

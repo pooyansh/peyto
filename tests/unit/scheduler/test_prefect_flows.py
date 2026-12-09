@@ -8,8 +8,9 @@ from uuid import uuid4
 
 import pytest
 
-from peyto.scheduler.client import ChainCreated
-from peyto.scheduler.plan import Schedule
+from peyto.scheduler.client import ChainCreated, ScheduleSnapshot
+from peyto.scheduler.tick import run_rule
+from peyto.schedules import Schedule
 
 prefect_flows = pytest.importorskip("peyto.scheduler.prefect_flows")
 
@@ -35,8 +36,8 @@ def _entry(**overrides: Any) -> dict[str, Any]:
 
 def _schedules() -> list[Schedule]:
     return [
-        Schedule.from_api(_entry()),
-        Schedule.from_api(
+        Schedule.model_validate(_entry()),
+        Schedule.model_validate(
             _entry(
                 name="nightly-eval",
                 cron="0 2 * * *",
@@ -45,7 +46,7 @@ def _schedules() -> list[Schedule]:
                 tick=False,
             )
         ),
-        Schedule.from_api(
+        Schedule.model_validate(
             _entry(
                 name="weekly",
                 cron="0 3 * * 1",
@@ -90,11 +91,17 @@ class _FakeClient:
         self._schedules = schedules
         self.posts: list[tuple[str, tuple[str, ...], datetime, Any]] = []
 
-    def schedules(self) -> list[Schedule]:
-        return self._schedules
+    def schedules(self, spec: str | None = None) -> ScheduleSnapshot:
+        return ScheduleSnapshot(self._schedules, {})
 
     def post_chain(
-        self, spec: str, steps: Any, *, scheduled_at: datetime, retrain: Any = None
+        self,
+        spec: str,
+        steps: Any,
+        *,
+        scheduled_at: datetime,
+        retrain: Any = None,
+        rule: str | None = None,
     ) -> ChainCreated:
         self.posts.append((spec, tuple(steps), scheduled_at, retrain))
         return ChainCreated(chain_id=uuid4(), origin=scheduled_at, created=True)
@@ -103,7 +110,7 @@ class _FakeClient:
 def test_a_flow_run_sends_the_same_chain_the_builtin_planner_would() -> None:
     client = _FakeClient(_schedules())
     now = datetime(2026, 12, 7, 2, 2, tzinfo=UTC)  # period 01:50-02:00 ends, plus the 2m lag
-    report = prefect_flows.fire(client, "s", "tick", now, timedelta(seconds=120))
+    report = run_rule(client, "s", "tick", now, timedelta(seconds=120))
     assert report.created == 1
     ((spec, steps, at, retrain),) = client.posts
     assert (spec, steps, retrain) == ("s", ("predict",), None)
@@ -113,7 +120,7 @@ def test_a_flow_run_sends_the_same_chain_the_builtin_planner_would() -> None:
 def test_a_flow_run_of_a_retrain_rule_sends_the_rule_payload() -> None:
     client = _FakeClient(_schedules())
     now = datetime(2026, 12, 7, 3, 0, tzinfo=UTC)  # a Monday
-    prefect_flows.fire(client, "s", "weekly", now, timedelta(seconds=60))
+    run_rule(client, "s", "weekly", now, timedelta(seconds=60))
     ((_, steps, _, retrain),) = client.posts
     assert steps == ("backtest", "train")
-    assert retrain["rule"] == "weekly" and retrain["strategy"] == "full"
+    assert retrain.rule == "weekly" and retrain.strategy == "full"

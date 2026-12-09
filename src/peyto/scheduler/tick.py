@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from peyto.scheduler.client import ApiClient, ApiRejected, ApiUnavailable, ChainCreated
-from peyto.scheduler.plan import Fire, Schedule, due_fires
+from peyto.scheduler.plan import Fire, GridCache, RuleKey, Schedule, due_fires
 from peyto.scheduler.state import FireState
 
 __all__ = ["BackfillError", "TickReport", "backfill", "run_rule", "run_tick"]
@@ -35,7 +36,8 @@ def _send(client: ApiClient, fire: Fire) -> ChainCreated:
         fire.spec,
         fire.steps,
         scheduled_at=fire.scheduled_at,
-        retrain=fire.retrain if fire.purpose == "retrain" else None,
+        retrain=fire.retrain,
+        rule=None if fire.retrain else fire.rule,
     )
 
 
@@ -81,27 +83,45 @@ def _handle(client: ApiClient, fire: Fire, report: TickReport) -> bool:
     return True
 
 
-def run_tick(client: ApiClient, state: FireState, now: datetime, catch_up: timedelta) -> TickReport:
+def run_tick(
+    client: ApiClient,
+    state: FireState,
+    now: datetime,
+    catch_up: timedelta,
+    grids: GridCache | None = None,
+) -> TickReport:
     """Plan what is due at ``now`` and send it; remember what was handled.
 
     A fire the API rejects (4xx) is logged and skipped for good: resending cannot change the
     answer. When the API is unreachable (or keeps answering 5xx) the tick stops at once and
     the unsent fires are planned again next tick, while they are inside the catch-up window.
-    A rule whose fires all went through is marked as handled up to ``now``.
+    A rule whose fires all went through is marked as handled up to ``now``; a rule that could
+    not be planned (bad zone, cron or grid) is skipped alone and planned again next tick.
 
     Raises:
         ApiRejected: If ``GET /v1/schedules`` is refused (for example, the key is wrong).
         ApiUnavailable: If ``GET /v1/schedules`` cannot be read.
     """
     report = TickReport()
-    schedules = client.schedules()
-    for fire in due_fires(schedules, state.last_fired, now, catch_up):
+    snapshot = client.schedules()
+    failed: set[RuleKey] = set()
+    fires = due_fires(
+        snapshot.schedules,
+        state.last_fired,
+        now,
+        catch_up,
+        calendars=snapshot.calendars,
+        grids=grids,
+        failed=failed,
+    )
+    for fire in fires:
         if not _handle(client, fire, report):
             break
         state.advance(fire.key, fire.scheduled_at)
     if not report.unavailable:
-        for schedule in schedules:
-            state.advance(schedule.key, now)
+        for schedule in snapshot.schedules:
+            if schedule.key not in failed:
+                state.advance(schedule.key, now)
     state.save()
     return report
 
@@ -121,14 +141,15 @@ def run_rule(
         ApiUnavailable: If the API cannot be reached.
     """
     report = TickReport()
-    schedules = [s for s in client.schedules() if s.spec == spec]
-    for fire in due_fires(schedules, {}, now, catch_up):
+    snapshot = client.schedules(spec)
+    schedules = [s for s in snapshot.schedules if s.spec == spec]
+    for fire in due_fires(schedules, {}, now, catch_up, calendars=snapshot.calendars):
         if fire.rule == rule and not _handle(client, fire, report):
             break
     return report
 
 
-def _backfill_rule(schedules: list[Schedule], spec: str, rule: str | None) -> Schedule:
+def _backfill_rule(schedules: Sequence[Schedule], spec: str, rule: str | None) -> Schedule:
     candidates = [s for s in schedules if s.spec == spec and s.kind == "run" and s.tick]
     if rule is not None:
         candidates = [s for s in candidates if s.name == rule]
@@ -156,10 +177,10 @@ def backfill(
         ApiRejected: If the API refuses a request.
         ApiUnavailable: If the API stays unreachable.
     """
-    chosen = _backfill_rule(client.schedules(), spec, rule)
+    chosen = _backfill_rule(client.schedules(spec).schedules, spec, rule)
     results = []
     for origin in client.origins(spec, start, end):
-        result = client.post_chain(spec, chosen.steps, origin=origin)
+        result = client.post_chain(spec, chosen.steps, origin=origin, rule=chosen.name)
         log.info(
             "backfill spec=%s origin=%s chain=%s created=%s",
             spec,

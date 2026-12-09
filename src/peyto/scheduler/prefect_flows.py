@@ -24,6 +24,7 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -36,12 +37,12 @@ except ImportError as exc:  # pragma: no cover - exercised through a subprocess 
         "peyto.scheduler.prefect_flows needs Prefect: install it with 'pip install peyto[prefect]'"
     ) from exc
 
-from peyto.scheduler.cli import DEFAULT_API, DEFAULT_KEY_ENV, read_key
+from peyto.scheduler.cli import DEFAULT_API, DEFAULT_KEY_ENV, MODE_ENV, PREFECT_MODE, read_key
 from peyto.scheduler.client import ApiClient, ApiUnavailable
 from peyto.scheduler.plan import Schedule
-from peyto.scheduler.tick import TickReport, run_rule
+from peyto.scheduler.tick import run_rule
 
-__all__ = ["build_deployments", "fetch_deployments", "fire", "fire_rule", "main"]
+__all__ = ["build_deployments", "fetch_deployments", "fire_rule", "main"]
 
 log = logging.getLogger(__name__)
 
@@ -52,15 +53,10 @@ FLOW_RETRY_DELAY_SECONDS = 30
 TAG = "peyto"
 
 
-def fire(client: ApiClient, spec: str, rule: str, now: datetime, catch_up: timedelta) -> TickReport:
-    """Send what ``rule`` of ``spec`` has due in ``(now - catch_up, now]`` (the built-in path)."""
-    return run_rule(client, spec, rule, now, catch_up)
-
-
 @flow(retries=FLOW_RETRIES, retry_delay_seconds=FLOW_RETRY_DELAY_SECONDS)
 def fire_rule(
     api_url: str, spec: str, rule: str, catch_up_seconds: float, key_env: str = DEFAULT_KEY_ENV
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """One flow run of one rule: plan its window and create the chains through the API.
 
     Raises:
@@ -72,20 +68,21 @@ def fire_rule(
         raise RuntimeError(f"no API key in ${key_env} or $PEYTO_SCHEDULER_KEY_FILE")
     scheduled = flow_run.scheduled_start_time
     now = scheduled.astimezone(UTC) if scheduled is not None else datetime.now(UTC)
-    report = fire(ApiClient(api_url, key), spec, rule, now, timedelta(seconds=catch_up_seconds))
+    client = ApiClient(api_url, key)
+    try:
+        report = run_rule(client, spec, rule, now, timedelta(seconds=catch_up_seconds))
+    finally:
+        client.close()
     log.info("prefect run %s/%s: %s", spec, rule, report)
     if report.unavailable:
         raise ApiUnavailable(f"{spec}/{rule}: the API stayed unavailable")
-    return {
-        "created": report.created,
-        "collapsed": report.collapsed,
-        "superseded": report.superseded,
-        "rejected": report.rejected,
-    }
+    return asdict(report)
 
 
 def build_deployments(
-    schedules: Sequence[Schedule], api_url: str, poll: timedelta = timedelta(seconds=60)
+    schedules: Sequence[Schedule],
+    api_url: str,
+    poll: timedelta = timedelta(seconds=DEFAULT_POLL_SECONDS),
 ) -> list[Any]:
     """One Prefect deployment per schedule rule (no network, no server needed).
 
@@ -124,7 +121,7 @@ def build_deployments(
 
 def fetch_deployments(client: ApiClient, api_url: str, poll: timedelta) -> list[Any]:
     """The deployments of every rule the API currently lists."""
-    return build_deployments(client.schedules(), api_url, poll)
+    return build_deployments(client.schedules().schedules, api_url, poll)
 
 
 def main() -> int:
@@ -134,6 +131,13 @@ def main() -> int:
     poll = timedelta(
         seconds=int(os.environ.get("PEYTO_PREFECT_POLL_SECONDS", DEFAULT_POLL_SECONDS))
     )
+    if os.environ.get(MODE_ENV, "").strip().lower() != PREFECT_MODE:
+        print(
+            f"peyto-scheduler-prefect: set {MODE_ENV}={PREFECT_MODE} (it also stops the built-in "
+            "scheduler, so chains are not fired twice)",
+            file=sys.stderr,
+        )
+        return 2
     key = read_key(DEFAULT_KEY_ENV, os.environ.get("PEYTO_SCHEDULER_KEY_FILE"))
     if key is None:
         print(f"peyto-scheduler-prefect: no API key in ${DEFAULT_KEY_ENV}", file=sys.stderr)

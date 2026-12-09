@@ -9,16 +9,24 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
 import httpx
+from pydantic import ValidationError
 
-from peyto.scheduler.plan import Schedule
+from peyto.schedules import RetrainRuleOut, Schedule
 
-__all__ = ["ApiClient", "ApiError", "ApiRejected", "ApiUnavailable", "ChainCreated"]
+__all__ = [
+    "ApiClient",
+    "ApiError",
+    "ApiRejected",
+    "ApiUnavailable",
+    "ChainCreated",
+    "ScheduleSnapshot",
+]
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +35,7 @@ DEFAULT_BACKOFF_SECONDS = 1.0
 REQUEST_TIMEOUT_SECONDS = 30.0
 SERVER_ERROR = 500
 CLIENT_ERROR = 400
+NOT_MODIFIED = 304
 
 
 class ApiError(Exception):
@@ -53,6 +62,14 @@ class ChainCreated:
     chain_id: UUID
     origin: datetime
     created: bool
+
+
+@dataclass(frozen=True)
+class ScheduleSnapshot:
+    """The answer of ``GET /v1/schedules``: the entries, and the calendar days of their grids."""
+
+    schedules: list[Schedule] = field(default_factory=list)
+    calendars: dict[str, list[date]] = field(default_factory=dict)
 
 
 class ApiClient:
@@ -85,18 +102,29 @@ class ApiClient:
         self._retries = retries
         self._backoff = backoff_seconds
         self._sleep = sleep
+        self._owns_http = http is None
+        self._cached: dict[str | None, tuple[str, ScheduleSnapshot]] = {}
+
+    def close(self) -> None:
+        """Close the HTTP client when this object built it."""
+        if self._owns_http:
+            self._http.close()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        resp = self._send(method, path, **kwargs)
+        return resp.json() if resp.content else None
+
+    def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         wait = self._backoff
         reason = ""
         for attempt in range(1, self._retries + 1):
             try:
-                resp = self._http.request(method, path, headers=self._headers, **kwargs)
+                resp = self._http.request(method, path, **{"headers": self._headers, **kwargs})
             except httpx.TransportError as exc:
                 reason = f"{type(exc).__name__}: {exc}"
             else:
                 if resp.status_code < CLIENT_ERROR:
-                    return resp.json() if resp.content else None
+                    return resp
                 if resp.status_code < SERVER_ERROR:
                     raise ApiRejected(resp.status_code, _detail(resp))
                 reason = f"HTTP {resp.status_code}: {_detail(resp)}"
@@ -108,10 +136,28 @@ class ApiClient:
                 wait *= 2
         raise ApiUnavailable(f"{method} {path} failed after {self._retries} attempts: {reason}")
 
-    def schedules(self) -> list[Schedule]:
-        """The run and cron retrain rules of every spec (``GET /v1/schedules``)."""
-        body = self._request("GET", "/v1/schedules")
-        return [Schedule.from_api(entry) for entry in body]
+    def schedules(self, spec: str | None = None) -> ScheduleSnapshot:
+        """The run and cron retrain rules (``GET /v1/schedules``), of one spec when given.
+
+        Conditional: the last answer's ``ETag`` is sent as ``If-None-Match`` and a ``304``
+        returns the cached snapshot. An entry that cannot be parsed is logged and skipped,
+        never fatal for the others.
+        """
+        cached = self._cached.get(spec)
+        headers = {"If-None-Match": cached[0]} if cached else {}
+        resp = self._send(
+            "GET",
+            "/v1/schedules",
+            params={"spec": spec} if spec else None,
+            headers={**self._headers, **headers},
+        )
+        if resp.status_code == NOT_MODIFIED and cached is not None:
+            return cached[1]
+        body = resp.json()
+        snapshot = ScheduleSnapshot(_parse_entries(body["schedules"]), _calendars(body))
+        if etag := resp.headers.get("etag"):
+            self._cached[spec] = (etag, snapshot)
+        return snapshot
 
     def post_chain(
         self,
@@ -121,7 +167,8 @@ class ApiClient:
         scheduled_at: datetime | None = None,
         origin: datetime | None = None,
         as_of: str | None = None,
-        retrain: Mapping[str, Any] | None = None,
+        retrain: RetrainRuleOut | None = None,
+        rule: str | None = None,
     ) -> ChainCreated:
         """Create (or collapse onto) the chain of one spec and instant (``POST /v1/chains``).
 
@@ -139,7 +186,9 @@ class ApiClient:
         if as_of is not None:
             body["as_of"] = as_of
         if retrain is not None:
-            body["retrain"] = dict(retrain)
+            body["retrain"] = {"rule": retrain.rule}  # the API reads the rest from the spec
+        if rule is not None:
+            body["rule"] = rule
         out = self._request("POST", "/v1/chains", json=body)
         return ChainCreated(
             chain_id=UUID(out["chain_id"]),
@@ -171,3 +220,24 @@ def _detail(resp: httpx.Response) -> str:
         return resp.text[:200]
     detail = body.get("detail", body) if isinstance(body, dict) else body
     return str(detail)[:300]
+
+
+def _parse_entries(entries: Sequence[Any]) -> list[Schedule]:
+    parsed = []
+    for entry in entries:
+        try:
+            parsed.append(Schedule.model_validate(entry))
+        except ValidationError as exc:
+            log.error("skipping a malformed schedule entry %.200r: %s", entry, exc)
+    return parsed
+
+
+def _calendars(body: Mapping[str, Any]) -> dict[str, list[date]]:
+    try:
+        return {
+            name: [date.fromisoformat(d) for d in days]
+            for name, days in (body.get("calendars") or {}).items()
+        }
+    except (ValueError, TypeError, AttributeError):
+        log.error("ignoring malformed calendars in the schedules answer", exc_info=True)
+        return {}

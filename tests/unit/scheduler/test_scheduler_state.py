@@ -43,3 +43,19 @@ def test_save_failure_is_swallowed(tmp_path: Path) -> None:
     state = FireState(blocker / "state.json")  # the parent is a file
     state.advance(("s", "r"), AT)
     state.save()  # must not raise
+
+
+def test_state_is_written_as_a_flat_list(tmp_path: Path) -> None:
+    import json
+
+    path = tmp_path / "state.json"
+    state = FireState(path)
+    state.advance(("s", "r"), AT)
+    state.save()
+    assert json.loads(path.read_text()) == [["s", "r", AT.isoformat()]]
+
+
+def test_the_earlier_nested_format_is_still_read(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text('{"s": {"r": "2026-12-07T13:00:00+00:00"}}')
+    assert FireState(path).last_fired == {("s", "r"): AT}
