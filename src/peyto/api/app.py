@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
+from peyto.api.keys_admin import bootstrap_key
 from peyto.api.routes import (
     chains,
     forecasts,
@@ -123,7 +124,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     ck.add_argument("--principal", required=True)
     ck.add_argument("--roles", required=True, help="comma-separated, e.g. admin")
     ck.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    bk = sub.add_parser("bootstrap-key", help="register $PEYTO_BOOTSTRAP_KEY as an API key")
+    bk.add_argument("--principal", default=os.environ.get("PEYTO_BOOTSTRAP_PRINCIPAL", "admin"))
+    bk.add_argument("--roles", default="admin", help="comma-separated")
+    bk.add_argument(
+        "--dsn",
+        default=os.environ.get("PEYTO_BOOTSTRAP_DSN") or os.environ.get("PEYTO_MIGRATE_APP_DSN"),
+        help="a superuser DSN ($PEYTO_BOOTSTRAP_DSN or $PEYTO_MIGRATE_APP_DSN)",
+    )
     args = parser.parse_args(argv)
+    if args.command == "bootstrap-key":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_BOOTSTRAP_DSN is required")
+        roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+        created = bootstrap_key(args.dsn, args.principal, roles)
+        print(f"peyto-api: bootstrap key {'registered' if created else 'already registered'}")
+        return
     if args.command == "create-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")

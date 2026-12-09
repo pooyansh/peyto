@@ -364,6 +364,18 @@ owner.
 `POSTGRES_PASSWORD` and `POSTGRES_PASSWORD_FILE` only take effect on a fresh data volume, as does
 `deploy/postgres-init.sql`. On an existing volume change the superuser password with `ALTER ROLE`.
 
+## First admin key
+
+`peyto-api bootstrap-key` registers the key in `PEYTO_BOOTSTRAP_KEY` (so `PEYTO_BOOTSTRAP_KEY_FILE`
+works) as an API key for `PEYTO_BOOTSTRAP_PRINCIPAL` (default `admin`) with the `admin` role, so a
+deployment can start with a key that came from its secrets. The value must be `pk_` followed by 64
+lowercase hex digits (what `create-key` issues; `openssl rand -hex 32` makes the digits). Only the
+sha256 is stored. It connects with `--dsn`, `PEYTO_BOOTSTRAP_DSN` or `PEYTO_MIGRATE_APP_DSN`,
+which must be a superuser: `core.register_api_key` is executable by no login role, so the API's own
+role cannot register a key of its choosing. Running it again with the same key is a no-op. A key
+that is already stored with other roles or a different principal, or that was revoked, exits 2, as
+does a missing or malformed value. The key is never printed.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.
