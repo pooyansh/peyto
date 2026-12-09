@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
+from peyto.config.secrets import apply_secrets
 from peyto.monitor import InMemorySink
 from peyto.monitor.alerts import AlertPayload, InMemoryAlertStore, NotifyError
 from peyto.monitor.checks.base import Observation
@@ -73,6 +75,14 @@ def parts() -> Parts:
     clock, notifier, store, sink = FakeClock(), FakeNotifier(), InMemoryAlertStore(), InMemorySink()
     config = load_monitoring_config(YAML, {"HOOK": "https://hook.test/a"})
     return Parts(RuleEngine(config, store, notifier, sink, clock), clock, notifier, store, sink)
+
+
+def test_the_shipped_webhook_variable_can_come_from_a_secret_file(tmp_path: Path) -> None:
+    hook = tmp_path / "alert_webhook"
+    hook.write_text("https://hooks.test/secret\n")
+    shipped = (Path(__file__).parents[3] / "deploy" / "monitoring.yaml").read_text()
+    env = apply_secrets({"PEYTO_ALERT_WEBHOOK_FILE": str(hook)})
+    assert load_monitoring_config(shipped, env).webhook == "https://hooks.test/secret"
 
 
 def test_config_expands_env_and_defaults() -> None:

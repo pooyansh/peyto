@@ -8,6 +8,17 @@ optional and starts only with `--profile serve` (see Online serving); the Marque
 (:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
 differs.
 
+`mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
+and `boto3`), so nothing is installed when the container starts; keep its `MLFLOW_VERSION` equal to
+the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
+MLflow's `/health`) that use the image's own Python, and the services that need MLflow or the API
+wait for them to be healthy. `serve` restarts at most five times on failure, so a missing
+`PEYTO_SERVE_SPECS` does not loop forever. Nothing in the peyto apps checks the `Host` header; only
+MLflow does (`--allowed-hosts`, which includes `peyto.localhost` for the reverse proxy).
+
+Worker work directories (`PEYTO_WORKDIR`) are scratch space only: handlers write nothing outside
+that directory and the model registry, so a worker container can be recreated at any time.
+
 ## Migrations
 
 `peyto-migrate [--dsn DSN] --dir migrations|features|PATH` applies `*.sql` in sorted order, one
@@ -107,7 +118,7 @@ ends the process (exit 1) so the supervisor restarts it; alert state lives in Po
 | `PEYTO_MONITOR_DSN` | platform Postgres as `monitor_role` (required) |
 | `PEYTO_MONITOR_API_DSN` | platform Postgres as `api_role`; creates decay retrain chains and promotes. Unset: decay retrain is off |
 | `PEYTO_AUTO_PROMOTION` | default `1`. `0`, `false`, `no` or `off` makes `promotion: auto` rules behave like `approve` |
-| `PEYTO_ALERT_WEBHOOK` | the webhook url `deploy/monitoring.yaml` posts to; empty: alerts are only recorded |
+| `PEYTO_ALERT_WEBHOOK` | the webhook url `deploy/monitoring.yaml` posts to; empty: alerts are only recorded. The url is a secret: use `PEYTO_ALERT_WEBHOOK_FILE` or `PEYTO_ALERT_WEBHOOK_SECRET` so it never shows in `docker compose config` |
 | `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | the offline history for evaluate and the skew check (`feast_worker`) |
 | `PEYTO_MONITOR_ONLINE_USER` | Feast login for the skew check's online reads, default `feast_serve` (SELECT only); the check runs only with `PEYTO_FEATURE_SOURCE=feast` |
 | `PEYTO_REGISTRY`, `MLFLOW_TRACKING_URI` | the registry; auto-promotion moves its aliases |

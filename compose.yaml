@@ -8,6 +8,13 @@ x-peyto: &peyto
   build: .
   restart: unless-stopped
 
+# Liveness probes use the image's own python: no curl in the slim image.
+x-health-probe: &health-probe
+  interval: 5s
+  timeout: 3s
+  retries: 30
+  start_period: 10s
+
 x-pg-trust: &pg-trust
   POSTGRES_HOST_AUTH_METHOD: trust
 
@@ -143,22 +150,34 @@ services:
       migrate: {condition: service_completed_successfully}
 
   mlflow:
-    image: ghcr.io/mlflow/mlflow:v3.18.0  # same version as the locked client
+    image: peyto/mlflow:${MLFLOW_VERSION:-3.18.0}
+    # Built from deploy/mlflow/Dockerfile (psycopg2 and boto3 baked in; nothing installs at
+    # start). The version is the one the locked mlflow client uses.
+    build:
+      context: ./deploy/mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-3.18.0}
+    restart: unless-stopped
     command:
       - sh
       - -c
       - >-
-        pip install --quiet psycopg2-binary &&
-        mlflow server --host 0.0.0.0 --port 5000
+        exec mlflow server --host 0.0.0.0 --port 5000
         --backend-store-uri "$$MLFLOW_BACKEND_DSN"
         --artifacts-destination /mlartifacts --serve-artifacts
-        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000"
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost"
     environment:
-      # SQLAlchemy 2.1 defaults `postgresql://` to psycopg3; the image gets psycopg2-binary.
+      # SQLAlchemy 2.1 defaults `postgresql://` to psycopg3; the image has psycopg2-binary.
       MLFLOW_BACKEND_DSN: postgresql+psycopg2://postgres@postgres:5432/mlflow
     volumes:
       - mlartifacts:/mlartifacts
     ports: ["5000:5000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -170,10 +189,13 @@ services:
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
       <<: *lineage-env  # promotions and rollbacks emit {spec}.promote
+    healthcheck:
+      <<: *health-probe
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz')"]
     ports: ["8000:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}
-      mlflow: {condition: service_started}
+      mlflow: {condition: service_healthy}
       marquez: *marquez-ready
 
   worker-exp:
@@ -191,7 +213,7 @@ services:
       - workdir-exp:/var/lib/peyto/work
     depends_on:
       feast-apply: {condition: service_completed_successfully}
-      mlflow: {condition: service_started}
+      mlflow: {condition: service_healthy}
       marquez: *marquez-ready
 
   worker-inf:
@@ -209,7 +231,7 @@ services:
       - workdir-inf:/var/lib/peyto/work
     depends_on:
       feast-apply: {condition: service_completed_successfully}
-      mlflow: {condition: service_started}
+      mlflow: {condition: service_healthy}
       marquez: *marquez-ready
 
   monitor:
@@ -238,7 +260,7 @@ services:
       - workdir-mon:/var/lib/peyto/work
     depends_on:
       feast-apply: {condition: service_completed_successfully}
-      mlflow: {condition: service_started}
+      mlflow: {condition: service_healthy}
       marquez: *marquez-ready
 
   serve:
@@ -247,6 +269,8 @@ services:
     # Start it with `docker compose --profile serve up`.
     profiles: ["serve"]
     command: ["peyto-serve", "--host", "0.0.0.0", "--port", "8001"]
+    # A missing PEYTO_SERVE_SPECS exits 2 at start; do not loop on it forever.
+    restart: on-failure:5
     environment:
       PEYTO_SERVE_DSN: postgresql://serve_role@postgres:5432/forecast_app
       # Comma-separated spec names to serve, e.g. "entity_daily,entity_10m"; required.
@@ -256,10 +280,13 @@ services:
       <<: *feast-serve-env
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
+    healthcheck:
+      <<: *health-probe
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/healthz')"]
     ports: ["8001:8001"]
     depends_on:
       feast-apply: {condition: service_completed_successfully}
-      mlflow: {condition: service_started}
+      mlflow: {condition: service_healthy}
 
   scheduler:
     <<: *peyto
@@ -287,7 +314,7 @@ services:
     volumes:
       - schedulerdata:/var/lib/peyto/scheduler
     depends_on:
-      api: {condition: service_started}
+      api: {condition: service_healthy}
 
   # --- Optional Prefect profile (`docker compose --profile prefect up`) -------------------------
   # An alternative to the `scheduler` service, not an addition: two schedulers would fire every
@@ -334,7 +361,7 @@ services:
     volumes:
       - schedulerdata:/var/lib/peyto/scheduler
     depends_on:
-      api: {condition: service_started}
+      api: {condition: service_healthy}
       prefect-server: {condition: service_healthy}
 
   console:
@@ -342,6 +369,9 @@ services:
     command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
     environment:
       PEYTO_CONSOLE_DSN: postgresql://console_role@postgres:5432/forecast_app
+    healthcheck:
+      <<: *health-probe
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8002/healthz')"]
     ports: ["8002:8002"]
     depends_on:
       migrate: {condition: service_completed_successfully}
