@@ -147,3 +147,35 @@ def test_the_audit_reason_of_a_cron_retrain_promotion_says_cron(
     _promote_cycle(db, api_connect, registry)
     reason = db["super"].execute("SELECT reason FROM core.promotions").fetchone()
     assert reason == ("auto-promotion after cron retrain nightly",)
+
+
+def test_a_superseded_cron_row_is_never_auto_promoted(
+    api_client: ApiClientFactory,
+    db: Db,
+    api_connect: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_gate(monkeypatch, passes=True)
+    db["super"].execute("TRUNCATE monitoring.retrains, core.promotions")
+    name = f"cron_{uuid4().hex[:8]}"
+    content = spec_content(name)
+    content["retrain"] = [
+        {"name": "nightly", "strategy": "full", "cron": "0 2 * * *"},
+        {"name": "weekly", "strategy": "full", "cron": "0 3 * * 1"},
+    ]
+    assert api_client(("modeler",)).post("/v1/specs", json=content).status_code == 201
+    service = api_client(("service",))
+    for rule, hour in (("nightly", 2), ("weekly", 3)):
+        at = INSTANT.replace(hour=hour)
+        body = {
+            "spec": name,
+            "steps": ["backtest", "train"],
+            "scheduled_at": at.isoformat(),
+            "retrain": {"rule": rule},
+        }
+        service.post("/v1/chains", json=body)  # the second is 409: superseded in flight
+    registry = FakeRegistry(versions=7)
+    registry.aliases["champion"] = 1
+    _promote_cycle(db, api_connect, registry)
+    states = {r["rule"]: r["state"] for r in _retrains(db)}
+    assert states == {"nightly": "promoted", "weekly": "superseded"}

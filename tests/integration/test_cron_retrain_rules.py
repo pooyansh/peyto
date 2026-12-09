@@ -135,3 +135,33 @@ def test_the_ledger_function_rejects_a_chain_that_is_not_a_cron_retrain(spec: st
             "SELECT monitoring.record_cron_retrain(%s, 'nightly', now(), %s, 'full')",
             (spec, chain),
         )
+
+
+def test_the_ledger_function_binds_the_rule_of_the_chain(
+    spec: str,
+    db: Db,
+    api_client: ApiClientFactory,  # noqa: F811
+) -> None:
+    assert _post(api_client(("service",)), spec, "nightly").status_code == 201
+    [(chain,)] = (
+        db["super"].execute("SELECT id FROM core.chains WHERE spec_name = %s", (spec,)).fetchall()
+    )
+    with pytest.raises(psycopg.errors.CheckViolation):  # a chain of rule nightly, named weekly
+        db["api"].execute(
+            "SELECT monitoring.record_cron_retrain(%s, 'weekly', now(), %s, 'incremental')",
+            (spec, chain),
+        )
+
+
+def test_the_ledger_functions_pin_the_search_path(db: Db) -> None:
+    rows = (
+        db["super"]
+        .execute(
+            "SELECT proname, proconfig FROM pg_proc WHERE proname IN"
+            " ('record_cron_retrain', 'record_cron_superseded')"
+        )
+        .fetchall()
+    )
+    assert len(rows) == 2
+    for _, config in rows:
+        assert config == ["search_path=pg_catalog, pg_temp"]
