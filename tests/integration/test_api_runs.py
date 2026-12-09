@@ -13,6 +13,7 @@ from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # 
 from api_job_support import new_spec, register_model
 
 from peyto.api.settings import ApiSettings
+from peyto.jobqueue import QueueClient
 
 pytestmark = pytest.mark.integration
 
@@ -279,3 +280,106 @@ def test_manifest_read(api_client: ApiClientFactory, db: Db, spec: str) -> None:
     assert datetime.fromisoformat(body["as_of"]) == as_of
     assert viewer.get(f"/v1/runs/{NO_SUCH_MODEL}/manifest").status_code == 404
     assert api_client(roles=None).get(f"/v1/runs/{run_id}/manifest").status_code == 401
+
+
+def _official_predict(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> tuple[Any, dict[str, Any], str]:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    client = api_client(roles=("service",))
+    body = {"spec": spec, "kind": "predict", "origin": ORIGIN}
+    first = client.post("/v1/runs", json=body)
+    assert first.status_code == 202, first.text
+    assert first.json()["reset"] is False
+    return client, body, first.json()["job_id"]
+
+
+def _state(db: Db, job_id: str) -> tuple[str, int, int, int]:
+    row = (
+        db["super"]
+        .execute(
+            "SELECT state, attempts, attempt_base, deferrals FROM core.jobs WHERE id = %s",
+            (job_id,),
+        )
+        .fetchone()
+    )
+    assert row is not None
+    return row
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED"])
+def test_official_predict_in_a_dead_state_is_reset_and_claimable(
+    api_client: ApiClientFactory,
+    api_settings: ApiSettings,
+    db: Db,
+    spec: str,
+    tmp_path: Path,
+    terminal: str,
+) -> None:
+    client, body, job_id = _official_predict(api_client, api_settings, db, spec, tmp_path)
+    lease = QueueClient(db["inf"]).claim("inference", "w1")
+    assert lease is not None and str(lease.job.id) == job_id
+    db["super"].execute(
+        "UPDATE core.jobs SET state = %s, error = 'boom', deferrals = 2, finished_at = now()"
+        " WHERE id = %s",
+        (terminal, job_id),
+    )
+    db["super"].commit()
+    r = client.post("/v1/runs", json=body)
+    assert r.status_code == 202, r.text
+    assert r.json() == {"job_id": job_id, "reset": True}
+    assert _state(db, job_id) == ("PENDING", 1, 1, 0)
+    again = QueueClient(db["inf"]).claim("inference", "w2")
+    assert again is not None and str(again.job.id) == job_id and again.attempt == 2
+
+
+@pytest.mark.parametrize("state", ["PENDING", "RUNNING", "SUCCEEDED"])
+def test_official_predict_in_a_live_state_is_left_alone(
+    api_client: ApiClientFactory,
+    api_settings: ApiSettings,
+    db: Db,
+    spec: str,
+    tmp_path: Path,
+    state: str,
+) -> None:
+    client, body, job_id = _official_predict(api_client, api_settings, db, spec, tmp_path)
+    if state != "PENDING":
+        assert QueueClient(db["inf"]).claim("inference", "w1") is not None
+    if state == "SUCCEEDED":
+        db["super"].execute(
+            "UPDATE core.jobs SET state = 'SUCCEEDED', finished_at = now() WHERE id = %s",
+            (job_id,),
+        )
+        db["super"].commit()
+    before = _state(db, job_id)
+    r = client.post("/v1/runs", json=body)
+    assert r.status_code == 202 and r.json() == {"job_id": job_id, "reset": False}
+    assert _state(db, job_id) == before and before[0] == state
+
+
+def test_failed_adhoc_run_is_not_reset(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    register_model(db, _root(api_settings), spec, tmp_path)
+    modeler = api_client(roles=("modeler",))
+    body = {"spec": spec, "kind": "predict", "origin": ORIGIN, "model_version": 1}
+    job_id = modeler.post("/v1/runs", json=body).json()["job_id"]
+    db["super"].execute(
+        "UPDATE core.jobs SET state = 'FAILED', finished_at = now() WHERE id = %s", (job_id,)
+    )
+    db["super"].commit()
+    r = modeler.post("/v1/runs", json=body)
+    assert r.json() == {"job_id": job_id, "reset": False}
+    assert _state(db, job_id)[0] == "FAILED"
+
+
+def test_resetting_a_failed_official_run_needs_the_official_role(
+    api_client: ApiClientFactory, api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    _, body, job_id = _official_predict(api_client, api_settings, db, spec, tmp_path)
+    db["super"].execute(
+        "UPDATE core.jobs SET state = 'FAILED', finished_at = now() WHERE id = %s", (job_id,)
+    )
+    db["super"].commit()
+    assert api_client(roles=("modeler",)).post("/v1/runs", json=body).status_code == 403
+    assert _state(db, job_id)[0] == "FAILED"

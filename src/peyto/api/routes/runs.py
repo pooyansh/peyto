@@ -36,7 +36,7 @@ from peyto.api.deps import (
     get_registry,
     require_role,
 )
-from peyto.jobqueue import STEP_TARGETS, job_key
+from peyto.jobqueue import STEP_TARGETS, job_key, reset_dead_jobs
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import (
     ALIAS_CHAMPION,
@@ -94,6 +94,7 @@ class JobAccepted(BaseModel):
     """The job created (or reused) for a submission."""
 
     job_id: UUID
+    reset: bool = False  # an official job that had FAILED or been CANCELLED was reset to PENDING
 
 
 class RunManifest(BaseModel):
@@ -229,8 +230,15 @@ def post_run(
             idempotency_key=key,
             submitted_by=principal.name,
         )
+        reset = purpose == "official" and _reset_if_dead(conn, job_id)
     conn.commit()
-    return JobAccepted(job_id=job_id)
+    return JobAccepted(job_id=job_id, reset=reset)
+
+
+def _reset_if_dead(conn: psycopg.Connection[Any], job_id: UUID) -> bool:
+    """Give a FAILED/CANCELLED official job a fresh budget, as a chain resend does."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        return bool(reset_dead_jobs(cur, [job_id]))
 
 
 @router.post("/runs/{run_id}:rerun", status_code=202, response_model=JobAccepted)
