@@ -34,6 +34,7 @@ KNOWLEDGE_COLUMN = "event_timestamp"
 REQUIRED_COLUMNS = ("series_id", "ds", "y")
 TARGETS = ("postgres", "feast")
 EXIT_BAD_INPUT = 2
+EXIT_DB_ERROR = 1
 _TS_TYPE = pa.timestamp("us", tz="UTC")
 
 
@@ -179,6 +180,12 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _first_line(exc: Exception) -> str:
+    """The first line of the error text; psycopg does not put the DSN password in it."""
+    text = str(exc).strip()
+    return text.splitlines()[0] if text else type(exc).__name__
+
+
 def main(
     argv: Sequence[str] | None = None,
     connect: Callable[[str], psycopg.Connection[Any]] = psycopg.connect,
@@ -200,6 +207,12 @@ def main(
     except ObservationFileError as exc:
         print(f"peyto-load: {exc}", file=sys.stderr)
         return EXIT_BAD_INPUT
+    except psycopg.OperationalError as exc:
+        print(f"peyto-load: cannot reach the database: {_first_line(exc)}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    except psycopg.Error as exc:
+        print(f"peyto-load: database error: {_first_line(exc)}", file=sys.stderr)
+        return EXIT_DB_ERROR
     print(f"peyto-load: loaded {count} rows into {target}")
     return 0
 

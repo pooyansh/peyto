@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -161,3 +162,31 @@ def test_main_exits_2_without_a_dsn_and_for_a_bad_file(
     monkeypatch.setenv("PEYTO_FEATURES_LOADER_DSN", "postgresql://x@h/db")
     assert main(argv, connect=lambda _: FakeConn()) == 2  # type: ignore[arg-type,return-value]
     assert "missing column" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (psycopg.OperationalError("connection to server at secret-host failed"), 2),
+        (psycopg.errors.UndefinedTable("relation x does not exist"), 1),
+    ],
+)
+def test_main_reports_database_errors_in_one_line_without_the_dsn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: psycopg.Error,
+    code: int,
+) -> None:
+    dsn = "postgresql://loader:hunter2@secret-host/db"
+    monkeypatch.setenv("PEYTO_FEATURES_LOADER_DSN", dsn)
+    path = _basic(tmp_path / "o.parquet")
+
+    def connect(_: str) -> FakeConn:
+        raise error
+
+    argv = ["--dataset", "d", "--file", str(path), "--loaded-at", "2026-02-01"]
+    assert main(argv, connect=connect) == code  # type: ignore[arg-type]
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1 and err.startswith("peyto-load:")
+    assert "hunter2" not in err and dsn not in err
