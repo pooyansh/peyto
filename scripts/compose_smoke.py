@@ -298,7 +298,9 @@ def load_observations(project: str, report: Report) -> str:
     return origin
 
 
-def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float) -> None:
+def run_flow(
+    project: str, report: Report, urls: dict[str, str], namespace: str, timeout: float
+) -> None:
     """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
     api = Api(urls["api"])
     tag = secrets.token_hex(3)
@@ -350,6 +352,9 @@ def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float)
     report.record("api", True, f"published forecast read: {len(published)} rows at {origin}")
     check_serve(report, urls["serve"], viewer, published, origin, timeout)
     check_console(report, urls["console"])
+    # Before the scheduler fires its own chains: their refused (already published) predicts end
+    # ABORTED and would replace the smoke chain's COMPLETED run as the job's latest run.
+    check_lineage(report, urls["marquez"], namespace, timeout)
     check_scheduler(project, report, tag, timeout)
 
 
@@ -542,8 +547,7 @@ def main() -> int:
                 timeout,
             )
             report.record("api", True, f"GET /{path} -> 200")
-        run_flow(project, report, urls, timeout)
-        check_lineage(report, urls["marquez"], namespace, timeout)
+        run_flow(project, report, urls, namespace, timeout)
     except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
         print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
         report.record("api", False, f"aborted: {exc}"[:300])
