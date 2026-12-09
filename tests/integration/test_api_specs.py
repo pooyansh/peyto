@@ -313,7 +313,9 @@ def test_schedules_shape_ticks_and_retrain_cron_rules(
     )
     assert modeler.post("/v1/specs", json=body).status_code == 201
 
-    entries = [e for e in api_client().get("/v1/schedules").json() if e["spec"] == name]
+    answer = api_client().get("/v1/schedules", params={"spec": name}).json()
+    entries = answer["schedules"]
+    assert {e["spec"] for e in entries} == {name}  # ?spec= filters
     by_name = {e["name"]: e for e in entries}
     assert set(by_name) == {"daily", "evaluate", "refresh"}  # decay trigger is not scheduled
     assert by_name["daily"] == {
@@ -324,12 +326,53 @@ def test_schedules_shape_ticks_and_retrain_cron_rules(
         "steps": ["materialize", "predict"],
         "tick": True,
         "kind": "run",
+        "grid": {"kind": "calendar", "calendar": CAL},
+        "grid_timezone": "America/Toronto",
+        "data_lag": "6h",
+        "retrain": None,
     }
+    assert answer["calendars"][CAL][:3] == ["2026-01-01", "2026-01-02", "2026-01-05"]
     assert by_name["evaluate"]["cron"] == "0 20 * * 1-5"
     assert by_name["evaluate"]["timezone"] == "America/Toronto"
     assert by_name["evaluate"]["tick"] is False
     assert (by_name["refresh"]["kind"], by_name["refresh"]["cron"]) == ("retrain", "0 2 * * *")
     assert by_name["refresh"]["tick"] is False
+    assert by_name["refresh"]["retrain"] == {
+        "rule": "refresh",
+        "strategy": "incremental",
+        "promotion": "auto",
+        "budget": {"epochs": 3},
+        "replay": None,
+        "window": None,
+    }
+    assert by_name["refresh"]["data_lag"] == "6h"
+
+
+def test_schedule_entries_of_a_fixed_grid_carry_no_calendars(
+    api_client: ApiClientFactory, name: str
+) -> None:
+    body = _spec(name, {"kind": "fixed", "every": "10m"})
+    api_client(("modeler",)).post("/v1/specs", json=body)
+    answer = api_client().get("/v1/schedules", params={"spec": name}).json()
+    [entry] = answer["schedules"]
+    assert entry["grid"] == {"kind": "fixed", "every": "10m"}
+    assert answer["calendars"] == {}
+
+
+def test_schedules_have_an_etag_and_answer_304_while_nothing_changed(
+    api_client: ApiClientFactory, name: str
+) -> None:
+    modeler = api_client(("modeler",))
+    modeler.post("/v1/specs", json=_spec(name, {"kind": "fixed", "every": "10m"}))
+    viewer = api_client()
+    first = viewer.get("/v1/schedules", params={"spec": name})
+    etag = first.headers["etag"]
+    same = viewer.get("/v1/schedules", params={"spec": name}, headers={"If-None-Match": etag})
+    assert (same.status_code, same.content) == (304, b"")
+    changed = _spec(name, {"kind": "fixed", "every": "5m"})
+    assert modeler.post("/v1/specs", json=changed).status_code == 201
+    again = viewer.get("/v1/schedules", params={"spec": name}, headers={"If-None-Match": etag})
+    assert again.status_code == 200 and again.headers["etag"] != etag
 
 
 def test_register_keeps_warnings_out_of_the_way(api_client: ApiClientFactory, name: str) -> None:

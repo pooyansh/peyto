@@ -22,7 +22,7 @@ from peyto.publish import (
     insert_staged,
     publish,
 )
-from peyto.registry import PluginNotInstalled, VersionNotFound, runnable
+from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound, runnable
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
 from peyto.worker.context import WorkerContext
@@ -150,23 +150,46 @@ def _forecast(
     return output if not sanity else "sanity check failed: " + "; ".join(sanity)
 
 
+def _resolve_version(
+    ctx: WorkerContext, lease: Lease, spec: ForecastSpec
+) -> tuple[int, bool] | str:
+    """The version to run and whether it came from ``@champion``, or why there is none.
+
+    An explicit pin always wins. Only an unpinned official predict (what a chain creates)
+    falls back to the champion; other purposes must name their version.
+    """
+    job = lease.job
+    if job.model_version is not None:
+        return job.model_version, False
+    if job.purpose != OFFICIAL:
+        return "no model version pinned"
+    champion = ctx.registry.resolve(spec.metadata.name, ALIAS_CHAMPION)
+    if champion is None:
+        return f"no model version pinned and {spec.metadata.name} has no champion"
+    return champion, True
+
+
 def handle_predict(
     ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper
 ) -> None:
     """Forecast one origin with the pinned model version.
 
+    An official predict without a pin (the chain's predict step) resolves ``@champion`` here,
+    pins the number on the job (so the publish ledger names it) and records it in the manifest.
     Official runs publish through the fenced staging path (keeper stopped before publish);
     other purposes write ``forecast.adhoc_forecasts``. Stale history is deferred while the
     run's deadline allows, unless the job pins its as_of.
     """
     job = lease.job
-    if job.model_version is None:
-        QueueClient(conn).finish(lease, "FAILED", "no model version pinned", strict=True)
-        return
     if job.origin is None:
         QueueClient(conn).finish(lease, "FAILED", "predict job has no origin", strict=True)
         return
-    spec, grid, _ = load_job_spec(conn, job)
+    spec, grid, _ = load_job_spec(conn, job, ctx.spec_cache)
+    resolved = _resolve_version(ctx, lease, spec)
+    if isinstance(resolved, str):
+        QueueClient(conn).finish(lease, "FAILED", resolved, strict=True)
+        return
+    version, from_champion = resolved
     try:
         inputs = build_inputs(
             spec,
@@ -181,7 +204,9 @@ def handle_predict(
         _defer_or_fail(conn, lease, spec, grid, stale)
         return
     keeper.check()
-    result = _forecast(ctx, spec, inputs, job.model_version, discover_plugins())
+    if from_champion:
+        QueueClient(conn).pin_model_version(lease, version, strict=True)
+    result = _forecast(ctx, spec, inputs, version, discover_plugins())
     if isinstance(result, str):
         QueueClient(conn).finish(lease, "FAILED", result, strict=True)
         return
@@ -191,11 +216,12 @@ def handle_predict(
         origin=job.origin,
         job_id=job.id,
         attempt=lease.attempt,
-        model_version=job.model_version,
+        model_version=version,
     )
-    QueueClient(conn).record_manifest(
-        lease, {"predict": {"model_version": job.model_version, "rows": len(rows)}}, strict=True
-    )
+    manifest: dict[str, Any] = {"model_version": version, "rows": len(rows)}
+    if from_champion:
+        manifest["resolved_from"] = ALIAS_CHAMPION
+    QueueClient(conn).record_manifest(lease, {"predict": manifest}, strict=True)
     if job.purpose == OFFICIAL:
         _publish_official(conn, lease, keeper, rows)
     else:

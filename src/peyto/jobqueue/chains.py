@@ -4,7 +4,7 @@ The API (``api_role``) is the control plane: it inserts chains and jobs and rese
 failed steps when a chain is resent. Workers never write these tables; every worker
 state change goes through the fenced functions wrapped by ``client.py``.
 
-Idempotency: the chain key is ``<purpose>:<spec>:<origin>`` and job keys come from
+Idempotency: the chain key is ``<purpose>:<spec>[:<rule>]:<origin>`` and job keys come from
 ``keys.py``. Repeated scheduler ticks inside one period derive the same origin and
 collapse onto the same chain (``created=False``); resending resets failed steps with
 a fresh retry budget while attempt numbers keep increasing, so fencing tokens are
@@ -78,6 +78,7 @@ def create_chain(
     chain_key: str | None = None,
     job_keys: Mapping[str, str] | None = None,
     spec_version: int | None = None,
+    rule: str | None = None,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -96,7 +97,9 @@ def create_chain(
     payload (in step order). ``chain_key`` replaces the derived chain key, and ``job_keys``
     (one idempotency key per step, computed by the caller) the derived job keys, for chains with
     their own identity, such as a decay retrain, which has no model version yet;
-    ``spec_version`` pins the spec version the jobs run against.
+    ``spec_version`` pins the spec version the jobs run against. ``rule`` (official chains) is
+    the run rule that fires the chain: it is part of the chain and job keys, so two rules on one
+    origin keep separate chains (I-28); without it the keys are the rule-less legacy ones.
 
     Raises:
         ValueError: If neither/both of scheduled_at/origin are given, steps are empty
@@ -134,7 +137,8 @@ def create_chain(
         if not hit or hit[0].start != resolved:
             raise InvalidOriginError(f"{resolved.isoformat()} is not a period start of the grid")
 
-    chain_key = chain_key or f"{purpose}:{spec_name}:{resolved.isoformat()}"
+    scope = spec_name if rule is None else f"{spec_name}:{rule}"
+    chain_key = chain_key or f"{purpose}:{scope}:{resolved.isoformat()}"
     keys = [
         job_keys[step]
         if job_keys is not None
@@ -145,6 +149,7 @@ def create_chain(
             origin=resolved,
             model_version=model_version,
             trigger=trigger,
+            rule=rule,
         )
         for step in steps
     ]
@@ -240,6 +245,7 @@ def _default_job_key(
     origin: datetime,
     model_version: int | None,
     trigger: str | None,
+    rule: str | None = None,
 ) -> str:
     if step == "materialize":
         return job_key(purpose="materialize", scope=spec_name, trigger=trigger)
@@ -249,6 +255,7 @@ def _default_job_key(
         kind=STEP_TARGETS[step][0],
         origin=origin,
         version=model_version if purpose in ("adhoc", "shadow") else None,
+        rule=rule if purpose == "official" else None,
     )
 
 

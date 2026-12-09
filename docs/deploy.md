@@ -2,9 +2,11 @@
 
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
 `mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
-`api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002); `serve` (:8001) is optional and
-starts only with `--profile serve` (see Online serving). One image serves every peyto
-service; only the command differs.
+`api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002), and the lineage backend
+`marquez` (API on host :5002) with its own Postgres `marquez-db` (see Lineage). `serve` (:8001) is
+optional and starts only with `--profile serve` (see Online serving); the Marquez UI `marquez-web`
+(:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
+differs.
 
 ## Migrations
 
@@ -147,6 +149,134 @@ that is already champion is recorded `promoted` without promoting again. Run
 `GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
 Accuracy page read the scored forecasts.
 
+## Scheduler
+
+`peyto-scheduler` is the built-in scheduler and runs as the `scheduler` service of the default
+stack. It reads `GET /v1/schedules` and creates chains through `POST /v1/chains`, and does nothing
+else: no database, feature store or registry access (SCH-1 to SCH-4). It fires
+`on: period` rules at `period end + data_lag` of each period of the spec's grid, `cron` rules at
+their own times (in the spec's time zone), and the cron retrain rules as a `backtest` + `train`
+chain that carries the rule's strategy, window, budget and replay. It always sends the scheduled
+instant (`scheduled_at`), never "now"; the API derives the origin and collapses repeats, so a
+duplicate or replayed tick creates no new chain. When two retrain rules fall on the same instant,
+a `full` rule wins over an `incremental` one (RET-5) and the log shows the other as
+`superseded`. After downtime it catches up the missed instants of the last `--catch-up` (default
+1 h); a longer outage needs a backfill. A request is retried with backoff on a connection error
+or a 5xx answer, never on a 4xx (the fire is logged as rejected and skipped). The optional state
+file (`--state`, in the `schedulerdata` volume) only avoids re-sending; losing it is harmless.
+
+**Its API key.** The scheduler has its own key with the `service` role, which may create chains
+and nothing administrative. Create it once, after the API is up, and give it to the scheduler:
+
+```sh
+docker compose exec api peyto-api create-key --principal scheduler --roles service \
+  | docker compose exec -T scheduler sh -c 'umask 077; cat > /var/lib/peyto/scheduler/key'
+```
+
+The file is re-read on every tick, so no restart is needed; until a key exists the scheduler
+stays up and idle. Alternatively set `PEYTO_SCHEDULER_KEY` (for example in `.env`), which takes
+precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_FILE` at a secret mounted by your
+platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
+
+| Variable or option | Meaning |
+|---|---|
+| `--api`, `PEYTO_SCHEDULER_API` | API URL (compose: `http://api:8000`) |
+| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_FILE` | where the key comes from |
+| `--tick`, `PEYTO_SCHEDULER_TICK` | seconds between ticks (default `60s`) |
+| `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`); must be at least `--tick` |
+| `--state`, `PEYTO_SCHEDULER_STATE` | the last-fired JSON file (optional) |
+| `--once` | run one tick and exit (exit 1 if the API was unreachable) |
+| `--backfill SPEC --start T --end T [--rule NAME]` | one chain per grid period of `SPEC` in `[start, end)` through `/v1/specs/{name}/origins`; `--rule` picks the `on: period` rule when a spec has several |
+
+A cron retrain rule with `promotion: auto` is promoted like a decay retrain: when the API creates
+its chain it records a `monitoring.retrains` row (`trigger = 'cron'`), and the monitor, once the
+train has finished, runs the full gate and promotes as `system:auto` only while
+`PEYTO_AUTO_PROMOTION` is on and the rule still says `auto`. A `promotion: approve` rule leaves
+the challenger for a human.
+
+An official predict created by a chain has no model version: the inference worker resolves
+`@champion` when it runs it and records the version on the job and in the run manifest
+(`predict.resolved_from`). With no champion the job fails with "no model version pinned and
+SPEC has no champion"; resend the chain (`POST /v1/chains`, same origin) after promoting one.
+
+**Which scheduler to use.** All three send the same `POST /v1/chains` calls with the same
+instants, so you can switch between them without touching specs or data.
+
+| | Built-in loop (default) | Prefect profile | Plain cron |
+|---|---|---|---|
+| Runs as | the `scheduler` service | `prefect-server` + `prefect-scheduler` (profile `prefect`) | your crontab |
+| Good for | most installs: nothing else to run | teams that already run Prefect and want run history, retries and a UI for schedules | hosts that already have cron and few rules |
+| Catches up after downtime | yes, the last `--catch-up` | per Prefect's late-run handling; longer gaps need a backfill | no; run `peyto-scheduler --backfill` for the gap |
+| New rules or specs | picked up on the next tick | restart `prefect-scheduler` (deployments are built at start) | edit the crontab |
+| Cost | none | a Prefect server and a second image with Prefect | none |
+
+Run only one of them against a stack. Two would only create each chain twice, which the API
+collapses, but there is no reason to.
+
+**Prefect profile.** `docker compose --profile prefect up -d prefect-server prefect-scheduler`
+(Prefect 3.9.6, `prefecthq/prefect:3.9.6-python3.12` for the server; the UI is on
+http://localhost:4200). Set `PEYTO_SCHEDULER_MODE=prefect` (in `.env` or the shell) before
+starting: the built-in `scheduler` then exits without firing anything and `prefect-scheduler`
+refuses to start without it, so the two never run together (otherwise every chain is fired twice).
+Outside Compose, do not run `peyto-scheduler` next to Prefect, or set the same variable.
+`prefect-scheduler` is the platform Dockerfile built with the `prefect` extra
+(`PEYTO_EXTRAS` build argument; the platform image has no Prefect and never imports it). It uses
+the same key as the built-in scheduler (`PEYTO_SCHEDULER_KEY` or the key file in the
+`schedulerdata` volume). On start it reads `GET /v1/schedules` and serves one deployment per
+rule named `<spec>--<rule>`: a cron rule runs on its own cron and time zone, an `on: period`
+rule polls every `PEYTO_PREFECT_POLL_SECONDS` (60) and plans the last two polls. Each flow run
+calls the same planner and `post_chain` as one built-in tick for that rule, so RET-5 and the
+idempotency are unchanged; a run fails and is retried (twice, 30 s apart) when the API is
+unavailable. Outside Compose: `pip install 'peyto[prefect]'`, set `PREFECT_API_URL` and run
+`peyto-scheduler-prefect`.
+
+**Cron instead of the loop.** Any scheduler that makes the same calls works: one crontab line per
+rule of `GET /v1/schedules`, for example
+`* * * * * curl -fsS -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d "{\"spec\":\"s\",\"steps\":[\"predict\"],\"scheduled_at\":\"$(date -u +\%FT\%TZ)\"}" http://api:8000/v1/chains`
+for an `on: period` rule (a minute tick; the API turns each tick into at most one chain per period)
+and the rule's own cron expression for a `cron` rule.
+
+## Lineage (OpenLineage, Marquez)
+
+Every job attempt emits OpenLineage events (`START` when a worker claims it, `COMPLETE` or `FAIL`
+when it ends, after the publish for predict), so any forecast traces back to its feature views,
+model version and spec. The generic worker loop does this for every kind, `evaluate` runs of the
+monitor included; promotions and rollbacks (the API's, and the monitor's auto-promotion) emit one
+`{spec}.promote` `COMPLETE` with the new champion version as input and the alias as output. An
+attempt that ends without finishing (a deferral, a lost lease) emits `ABORT`. The run id is
+`core.runs.id`, the same UUID as the MLflow `platform_run_id` tag.
+
+Marquez is always on in the compose stack: `marquez` (`marquezproject/marquez:${MARQUEZ_VERSION}`,
+default 0.51.1) on its own Postgres `marquez-db`, never the platform one. `api`, `worker-exp`,
+`worker-inf` and `monitor` start after Marquez has started, never after it is healthy (lineage never
+blocks startup; a failed delivery is counted and dropped), and send events to `http://marquez:5000`. Open `http://localhost:5002/api/v1/namespaces` for the API;
+`docker compose --profile lineage-ui up -d` adds the UI on `http://localhost:3000`. Events carry no
+`parent` facet (Marquez would rename the job after its parent), so every job is `<spec>.<kind>`;
+a train run reads the `forecast.backtests` dataset the backtest writes.
+
+Configuration is environment only:
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENLINEAGE_URL` | Marquez (or any OpenLineage HTTP backend); selects the HTTP emitter |
+| `OPENLINEAGE_FILE_DIR` | Directory for JSON lines (`events.jsonl`); used when `OPENLINEAGE_URL` is unset. The transport for tests and for a stack without Marquez |
+| `OPENLINEAGE_NAMESPACE` | Job namespace (default `forecast-platform`) |
+| `PEYTO_LINEAGE_POSTGRES_NAMESPACE`, `PEYTO_LINEAGE_MLFLOW_NAMESPACE` | Dataset namespaces (defaults `postgres://postgres:5432`, `mlflow://mlflow:5000`) |
+
+With neither `OPENLINEAGE_URL` nor `OPENLINEAGE_FILE_DIR` lineage is off. The HTTP emitter queues
+events and posts them from a background thread with a 2 s timeout and no retry, so emission never
+delays or fails a job. A failed delivery is logged (`lineage_emit_failed`) and counted: on the
+monitoring queue as a `lineage_emit_failed` row in `monitoring.data_checks`, and everywhere in
+the run manifest of the worker's next attempt (`lineage_emit_failed`: the worker's count so far).
+The client is the `lineage` extra (`openlineage-python`, pinned), installed in the image.
+
+The Marquez settings come from `deploy/marquez.yml`, the image's `marquez.dev.yml` with the
+database name, user and password read from `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`
+(the dev file hard-codes them) and OpenSearch switched off (`search.enabled: false`). Other
+variables of the 0.51 image: `POSTGRES_HOST`, `POSTGRES_PORT`, `MARQUEZ_PORT`,
+`MARQUEZ_ADMIN_PORT`. The UI reads `MARQUEZ_HOST` and `MARQUEZ_PORT`. Like the other databases,
+`marquez-db` trusts connections in dev; set a password there for production.
+
 ## Registry settings
 
 The API, serve, the monitor and both workers read the registry location from the same variables:
@@ -159,8 +289,11 @@ read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
 ## Smoke-test the stack
 
 Brings up every service in its own container, pushes one forecast through them (spec, observations
-in the feature store, backtest, train, promote, materialize, predict) and checks that the API,
-serve and the console agree. It prints a PASS/FAIL line per service.
+in the feature store, backtest, train, promote, then a materialize and predict chain whose predict
+resolves the champion) and checks that the API, serve and the console agree, then that Marquez holds
+a completed run for the spec's backtest, train, predict and promote jobs. At the end it creates the
+scheduler's `service` key, writes it into the `scheduler` container and waits for the scheduler's
+first fired chain. It prints a PASS/FAIL line per service.
 
 ```sh
 PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
@@ -172,8 +305,9 @@ serve starts before the spec exists and loads the champion on its next refresh (
 `PEYTO_SERVE_REFRESH_SECONDS`, 60 s), so the test waits for `/readyz`. The first admin key comes
 from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
 observations are loaded by a script run in the `api` container as `feature_loader`, because
-neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL` to
-test another project or host ports.
+neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL`
+(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
+ports.
 
 ## Retrying a failed official predict
 

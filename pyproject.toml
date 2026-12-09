@@ -22,6 +22,8 @@ peyto-worker = "peyto.worker.cli:main"
 peyto-monitor = "peyto.monitor.cli:main"
 peyto-migrate = "peyto.migrate:main"
 peyto-feast-apply = "peyto.feast_repo.cli:main"
+peyto-scheduler = "peyto.scheduler.cli:main"
+peyto-scheduler-prefect = "peyto.scheduler.prefect_flows:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -57,6 +59,16 @@ monitor = [
 feast = [
     "feast[postgres]==0.68.0",
 ]
+scheduler = [
+    "httpx>=0.27",
+]
+lineage = [
+    "openlineage-python==1.55.0",
+]
+prefect = [
+    "prefect==3.9.6",
+    "httpx>=0.27",
+]
 
 [dependency-groups]
 dev = [
@@ -74,6 +86,9 @@ dev = [
     "httpx>=0.27",
     "types-pyyaml>=6.0.12.20261206",
     "feast[postgres]==0.68.0",
+    "openlineage-python==1.55.0",
+    "jsonschema>=4.26.0",
+    "prefect==3.9.6",
 ]
 
 [build-system]
@@ -110,6 +125,7 @@ extend-immutable-calls = ["fastapi.Depends", "peyto.api.deps.require_role"]
 [tool.ruff.lint.per-file-ignores]
 # pytest fixtures imported from api_fixtures are "redefined" by test arguments.
 "tests/integration/test_api_*.py" = ["F811"]
+"tests/integration/test_cron_retrain_promotion.py" = ["F811"]
 
 [tool.mypy]
 python_version = "3.12"

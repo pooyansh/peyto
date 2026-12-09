@@ -212,7 +212,7 @@ def handle_train(
     if origin is None:
         QueueClient(conn).finish(lease, "FAILED", "train job has no origin", strict=True)
         return
-    spec, grid, spec_version = load_job_spec(conn, lease.job)
+    spec, grid, spec_version = load_job_spec(conn, lease.job, ctx.spec_cache)
     cls = plugin_class(spec)
     name = spec.metadata.name
     payload = lease.job.payload
@@ -249,7 +249,14 @@ def handle_train(
     queue = QueueClient(conn)
     queue.record_manifest(
         lease,
-        {"train": {"model_version": version, "strategy": choice.strategy, "tags": tags}},
+        {
+            "train": {
+                "model_version": version,
+                "strategy": choice.strategy,
+                "tags": tags,
+                "backtest_job_id": str(evidence.job_id) if evidence else None,
+            }
+        },
         strict=True,
     )
     queue.finish(lease, "SUCCEEDED", strict=True)

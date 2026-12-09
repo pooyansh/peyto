@@ -26,6 +26,17 @@ x-feast-serve-env: &feast-serve-env
   FEAST_PG_DB: peyto_features
   FEAST_PG_USER: feast_serve
 
+# Every service that emits lineage sends OpenLineage events to Marquez (always on). For tests
+# or a stack without Marquez, replace OPENLINEAGE_URL by OPENLINEAGE_FILE_DIR (docs/deploy.md).
+x-lineage-env: &lineage-env
+  OPENLINEAGE_URL: http://marquez:5000
+  OPENLINEAGE_NAMESPACE: ${OPENLINEAGE_NAMESPACE:-forecast-platform}
+
+# Lineage never blocks anything: emitters start with Marquez, not after it is healthy, and
+# deliveries that fail are counted and dropped.
+x-marquez-ready: &marquez-ready
+  condition: service_started
+
 services:
   postgres:
     image: postgres:16
@@ -40,6 +51,57 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # Marquez's own Postgres (STO-1: lineage never shares a server with the queue).
+  marquez-db:
+    image: postgres:16
+    environment:
+      <<: *pg-trust
+      POSTGRES_DB: marquez
+      POSTGRES_USER: marquez
+    volumes:
+      - marquezdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marquez -d marquez"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  marquez:
+    image: marquezproject/marquez:${MARQUEZ_VERSION:-0.51.1}
+    restart: unless-stopped
+    environment:
+      MARQUEZ_CONFIG: /etc/marquez/marquez.yml
+      MARQUEZ_PORT: "5000"
+      MARQUEZ_ADMIN_PORT: "5001"
+      POSTGRES_HOST: marquez-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: marquez
+      POSTGRES_USER: marquez
+      POSTGRES_PASSWORD: ${MARQUEZ_DB_PASSWORD:-marquez}  # unused while marquez-db trusts
+    volumes:
+      - ./deploy/marquez.yml:/etc/marquez/marquez.yml:ro
+    ports: ["5002:5000"]  # host 5002: MLflow already uses 5000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5001/healthcheck > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    depends_on:
+      marquez-db: {condition: service_healthy}
+
+  # Optional lineage UI: docker compose --profile lineage-ui up
+  marquez-web:
+    image: marquezproject/marquez-web:${MARQUEZ_VERSION:-0.51.1}
+    restart: unless-stopped
+    profiles: ["lineage-ui"]
+    environment:
+      MARQUEZ_HOST: marquez
+      MARQUEZ_PORT: "5000"
+    ports: ["3000:3000"]
+    depends_on:
+      marquez: {condition: service_healthy}
 
   feast-db:
     image: postgres:16
@@ -107,10 +169,12 @@ services:
       PEYTO_API_DSN: postgresql://api_role@postgres:5432/forecast_app
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      <<: *lineage-env  # promotions and rollbacks emit {spec}.promote
     ports: ["8000:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
+      marquez: *marquez-ready
 
   worker-exp:
     <<: *peyto
@@ -118,7 +182,7 @@ services:
     environment:
       PEYTO_APP_DSN: postgresql://exp_role@postgres:5432/forecast_app
       PEYTO_FEATURE_SOURCE: feast
-      <<: *feast-worker-env
+      <<: [*feast-worker-env, *lineage-env]
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
@@ -128,6 +192,7 @@ services:
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
+      marquez: *marquez-ready
 
   worker-inf:
     <<: *peyto
@@ -135,7 +200,7 @@ services:
     environment:
       PEYTO_APP_DSN: postgresql://inf_role@postgres:5432/forecast_app
       PEYTO_FEATURE_SOURCE: feast
-      <<: *feast-worker-env
+      <<: [*feast-worker-env, *lineage-env]
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
       PEYTO_WORKDIR: /var/lib/peyto/work
@@ -145,6 +210,7 @@ services:
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
+      marquez: *marquez-ready
 
   monitor:
     <<: *peyto
@@ -159,7 +225,9 @@ services:
       PEYTO_AUTO_PROMOTION: ${PEYTO_AUTO_PROMOTION:-1}
       PEYTO_ALERT_WEBHOOK: ${PEYTO_ALERT_WEBHOOK:-}
       PEYTO_FEATURE_SOURCE: feast
-      <<: *feast-worker-env  # evaluate and the skew check read the offline history
+      # evaluate and the skew check read the offline history; evaluate runs and auto-promotions
+      # emit lineage
+      <<: [*feast-worker-env, *lineage-env]
       PEYTO_MONITOR_ONLINE_USER: feast_serve  # the skew check reads the online store read-only
       PEYTO_REGISTRY: mlflow
       MLFLOW_TRACKING_URI: http://mlflow:5000
@@ -171,6 +239,7 @@ services:
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
+      marquez: *marquez-ready
 
   serve:
     <<: *peyto
@@ -192,6 +261,82 @@ services:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_started}
 
+  scheduler:
+    <<: *peyto
+    # Exits (code 0, not restarted) when PEYTO_SCHEDULER_MODE=prefect: with the prefect profile
+    # only the Prefect scheduler may fire chains (see the profile below).
+    restart: on-failure
+    # Fires the chains of every spec's run rules and cron retrain rules through the API only
+    # (no database, no feature store). It needs its own API key with the `service` role:
+    # create it once (docs/deploy.md, "Scheduler") and either put it in PEYTO_SCHEDULER_KEY or
+    # write it to /var/lib/peyto/scheduler/key; the file is re-read every tick, and without a
+    # key the scheduler stays up and idle.
+    command:
+      - peyto-scheduler
+      - --api
+      - http://api:8000
+      - --key-file
+      - /var/lib/peyto/scheduler/key
+      - --state
+      - /var/lib/peyto/scheduler/state.json
+    environment:
+      PEYTO_SCHEDULER_MODE: ${PEYTO_SCHEDULER_MODE:-builtin}
+      PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
+      PEYTO_SCHEDULER_TICK: ${PEYTO_SCHEDULER_TICK:-60s}
+      PEYTO_SCHEDULER_CATCH_UP: ${PEYTO_SCHEDULER_CATCH_UP:-1h}
+    volumes:
+      - schedulerdata:/var/lib/peyto/scheduler
+    depends_on:
+      api: {condition: service_started}
+
+  # --- Optional Prefect profile (`docker compose --profile prefect up`) -------------------------
+  # An alternative to the `scheduler` service, not an addition: two schedulers would fire every
+  # chain twice. Put PEYTO_SCHEDULER_MODE=prefect in .env (or the shell) before starting the
+  # profile: the built-in `scheduler` then refuses to run and `prefect-scheduler` refuses to run
+  # without it. Prefect only owns the timing; the flow runs call the same planner and
+  # POST /v1/chains.
+  prefect-server:
+    image: prefecthq/prefect:3.9.6-python3.12
+    profiles: ["prefect"]
+    restart: unless-stopped
+    command: ["prefect", "server", "start", "--host", "0.0.0.0", "--port", "4200"]
+    environment:
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    volumes:
+      - prefectdata:/root/.prefect
+    ports: ["4200:4200"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4200/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  prefect-scheduler:
+    # Same Dockerfile with the prefect extra: one deployment per schedule rule of the API,
+    # served by this process. Needs the scheduler's API key like the built-in loop.
+    image: peyto/platform-prefect:${PEYTO_VERSION:-local}
+    build:
+      context: .
+      args:
+        PEYTO_EXTRAS: >-
+          --extra api --extra console --extra worker --extra monitor --extra scheduler
+          --extra mlflow --extra feast --extra lineage --extra prefect
+    profiles: ["prefect"]
+    restart: unless-stopped
+    command: ["peyto-scheduler-prefect"]
+    environment:
+      PEYTO_SCHEDULER_API: http://api:8000
+      PEYTO_SCHEDULER_MODE: ${PEYTO_SCHEDULER_MODE:-}
+      PEYTO_SCHEDULER_KEY: ${PEYTO_SCHEDULER_KEY:-}
+      PEYTO_SCHEDULER_KEY_FILE: /var/lib/peyto/scheduler/key
+      PEYTO_PREFECT_POLL_SECONDS: ${PEYTO_PREFECT_POLL_SECONDS:-60}
+      PREFECT_API_URL: http://prefect-server:4200/api
+    volumes:
+      - schedulerdata:/var/lib/peyto/scheduler
+    depends_on:
+      api: {condition: service_started}
+      prefect-server: {condition: service_healthy}
+
   console:
     <<: *peyto
     command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
@@ -204,7 +349,10 @@ services:
 volumes:
   pgdata:
   feastdata:
+  marquezdata:
   mlartifacts:
   workdir-exp:
   workdir-inf:
   workdir-mon:
+  schedulerdata:
+  prefectdata:

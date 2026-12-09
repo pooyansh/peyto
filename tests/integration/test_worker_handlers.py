@@ -657,11 +657,45 @@ def test_predict_adhoc_writes_adhoc_forecasts_only(env: Env) -> None:
     assert env.scalar("SELECT count(*) FROM forecast.forecasts WHERE spec = %s", env.spec) == 0
 
 
-def test_predict_without_pinned_version_fails(env: Env) -> None:
+def test_predict_official_without_pin_resolves_the_champion(env: Env, tmp_path: Path) -> None:
+    version = register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    job_id = env.job(kind="predict", queue="inference")
+    assert env.run("inference", "inf_role")
+    row = env.row(job_id)
+    assert row["state"] == "SUCCEEDED", row["error"]
+    assert row["model_version"] == version
+    ledger = env.db["super"].execute(
+        "SELECT model_version FROM forecast.published WHERE spec = %s", (env.spec,)
+    )
+    assert ledger.fetchall() == [(version,)]
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", job_id)
+    assert manifest["predict"]["model_version"] == version
+    assert manifest["predict"]["resolved_from"] == "champion"
+
+
+def test_predict_official_without_pin_or_champion_fails_clearly(env: Env) -> None:
     job_id = env.job(kind="predict", queue="inference")
     env.run("inference", "inf_role")
     row = env.row(job_id)
+    assert row["state"] == "FAILED"
+    assert row["error"] == f"no model version pinned and {env.spec} has no champion"
+    assert env.scalar("SELECT count(*) FROM forecast.published WHERE spec = %s", env.spec) == 0
+
+
+def test_predict_adhoc_without_pin_still_fails(env: Env, tmp_path: Path) -> None:
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)
+    job_id = env.job(kind="predict", queue="inference", purpose="adhoc")
+    env.run("inference", "inf_role")
+    row = env.row(job_id)
     assert (row["state"], row["error"]) == ("FAILED", "no model version pinned")
+
+
+def test_predict_explicit_pin_wins_over_the_champion(env: Env, tmp_path: Path) -> None:
+    _trained(env)  # version 1, challenger only
+    register_model(env.db, str(env.registry_root), env.spec, tmp_path)  # version 2, champion
+    job_id = _predict(env)  # pinned to 1
+    assert env.row(job_id)["state"] == "SUCCEEDED", env.row(job_id)["error"]
+    assert env.scalar("SELECT model_version FROM forecast.published WHERE spec = %s", env.spec) == 1
 
 
 def test_predict_unknown_version_fails_with_reason(env: Env) -> None:

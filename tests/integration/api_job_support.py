@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -14,10 +15,13 @@ from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.features import FeatureSource
+from peyto.lineage.emitters import EVENTS_FILE
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion import service
 from peyto.promotion.gate import Check, GateResult
 from peyto.registry import FilesystemRegistry, ModelRegistry
+from peyto.scheduler import ApiClient, FireState
+from peyto.scheduler.tick import TickReport, run_tick
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
 from peyto.worker.context import WorkerContext
@@ -26,10 +30,12 @@ __all__ = [
     "APP_DB",
     "AT",
     "job_row",
+    "lineage_events",
     "new_spec",
     "register_model",
     "run_manifest",
     "scalar",
+    "simulate_ticks",
     "spec_content",
     "worker_ctx",
 ]
@@ -172,3 +178,31 @@ def scalar(conn: psycopg.Connection[Any], query: str, *params: Any) -> Any:
     row = conn.execute(query, params).fetchone()
     assert row is not None
     return row[0]
+
+
+def lineage_events(directory: Path) -> list[dict[str, Any]]:
+    """Every OpenLineage event the file emitter wrote under ``directory``, in order."""
+    path = directory / EVENTS_FILE
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+
+def simulate_ticks(
+    client: ApiClient,
+    state: FireState,
+    start: datetime,
+    end: datetime,
+    catch_up: timedelta,
+    step: timedelta = timedelta(minutes=1),
+) -> TickReport:
+    """Run a scheduler tick every ``step`` in ``(start, end]``; the reports are summed."""
+    total = TickReport()
+    now = start
+    while now < end:
+        now += step
+        report = run_tick(client, state, now, catch_up)
+        total.created += report.created
+        total.collapsed += report.collapsed
+        total.rejected += report.rejected
+        total.superseded += report.superseded
+        total.unavailable |= report.unavailable
+    return total

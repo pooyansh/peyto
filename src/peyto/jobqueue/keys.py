@@ -39,12 +39,14 @@ def job_key(
     scope: str | None = None,
     trigger: str | None = None,
     request_id: str | None = None,
+    rule: str | None = None,
 ) -> str:
     """Build the idempotency key for a job, per the doc's key table.
 
     Shapes: ``official:<spec>:<kind>:<origin>:champion``,
     ``<purpose>:<spec>:<kind>:<origin>:v<N>`` (adhoc/shadow),
-    ``materialize:<scope>:<trigger>``, ``<purpose>:<request id>`` (rerun/dry_run).
+    ``materialize:<scope>:<trigger>``, ``<purpose>:<request id>`` (rerun/dry_run). An official
+    key may carry the run rule that fired it: ``official:<spec>:<rule>:<kind>:<origin>:champion``.
     The origin is normalised to UTC, so equal instants in any zone give the same key.
 
     Raises:
@@ -61,12 +63,14 @@ def job_key(
         "scope": scope,
         "trigger": trigger,
         "request_id": request_id,
+        "rule": rule,
     }
     required = _REQUIRED[purpose]
     missing = [name for name in required if args[name] is None]
     if missing:
         raise ValueError(f"purpose {purpose!r} requires {', '.join(missing)}")
-    forbidden = [name for name, value in args.items() if name not in required and value is not None]
+    allowed = (*required, "rule") if purpose == "official" else required
+    forbidden = [name for name, value in args.items() if name not in allowed and value is not None]
     if forbidden:
         raise ValueError(f"purpose {purpose!r} does not accept {', '.join(forbidden)}")
     if version is not None and version < 1:
@@ -78,4 +82,5 @@ def job_key(
     # Validation above guarantees spec/kind/origin are set for the remaining purposes.
     origin_iso = to_utc(cast("datetime", origin)).isoformat()
     suffix = "champion" if purpose == "official" else f"v{version}"
-    return f"{purpose}:{spec}:{kind}:{origin_iso}:{suffix}"
+    scope = spec if rule is None else f"{spec}:{rule}"  # I-28: an official key may name its rule
+    return f"{purpose}:{scope}:{kind}:{origin_iso}:{suffix}"

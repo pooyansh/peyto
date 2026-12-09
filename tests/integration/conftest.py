@@ -228,3 +228,9 @@ def feast_source_for(feast_store: Any, feast_dsn: Any, features_db: str) -> Call
         return FeastFeatureSource(store if store is not None else feast_store, connect)
 
     return build
+
+
+@pytest.fixture
+def lineage_dir(tmp_path: Path) -> Path:
+    """Where a test's ``FileEmitter`` writes its events (see ``api_job_support.lineage_events``)."""
+    return tmp_path / "lineage"

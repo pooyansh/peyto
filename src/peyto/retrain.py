@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, Self
+
+from peyto.timegrid import format_duration
 
 __all__ = [
     "IncrementalFit",
@@ -12,6 +14,8 @@ __all__ = [
     "StrategyChoice",
     "choose_strategy",
     "supports_incremental",
+    "window_text",
+    "winner",
 ]
 
 Strategy = Literal["full", "incremental"]
@@ -66,3 +70,15 @@ def choose_strategy(
     if parent_version is None:
         return StrategyChoice("full", None, "no champion to continue from")
     return StrategyChoice("incremental", parent_version, None)
+
+
+def window_text(window: Any) -> str | None:
+    """A retrain rule's window as ``'all'``, a duration such as ``'30d'``, or None when unset."""
+    if window is None or isinstance(window, str):
+        return window
+    return format_duration(window)
+
+
+def winner[T](contenders: Sequence[T], strategy: Callable[[T], str | None]) -> T:
+    """RET-5: a ``full`` contender wins over an ``incremental`` one; ties go to the first."""
+    return next((c for c in contenders if strategy(c) == "full"), contenders[0])

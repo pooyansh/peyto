@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +12,11 @@ import psycopg
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper
+from peyto.lineage import LineageEmitter, NoopEmitter
 from peyto.monitor import MetricsSink
 from peyto.registry import ModelRegistry
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecVersion
 
 __all__ = ["Handler", "WorkerContext"]
 
@@ -30,6 +33,9 @@ class WorkerContext:
         workdir: Scratch directory for model artifacts.
         worker_id: Identity used in the lease token.
         sink: Monitoring output (the ``monitoring`` queue's handlers); None elsewhere.
+        lineage: Where run events go (START on claim, a terminal event at the end).
+        spec_cache: Pinned spec versions already read (a job's handler and its lineage events
+            share one read); filled and read by ``peyto.worker.specs``.
     """
 
     connect: Callable[[], psycopg.Connection[Any]]
@@ -39,6 +45,10 @@ class WorkerContext:
     workdir: Path
     worker_id: str
     sink: MetricsSink | None = None
+    lineage: LineageEmitter = field(default_factory=NoopEmitter)
+    spec_cache: dict[tuple[str, int], tuple[SpecVersion, ForecastSpec]] = field(
+        default_factory=dict
+    )
 
 
 Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]

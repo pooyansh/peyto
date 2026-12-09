@@ -284,7 +284,7 @@ def handle_evaluate(
         QueueClient(conn).finish(lease, "FAILED", "no metrics sink configured", strict=True)
         return
     job = lease.job
-    spec, grid, _ = load_job_spec(conn, job)
+    spec, grid, _ = load_job_spec(conn, job, ctx.spec_cache)
     name, data_lag = spec.metadata.name, spec.time.data_lag
     candidates = dict(conn.execute(_UNFINISHED_SQL, (name, job.origin, job.origin)).fetchall())
     if not candidates:

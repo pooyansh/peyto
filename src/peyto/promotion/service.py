@@ -37,6 +37,7 @@ from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
 
 __all__ = [
     "GateFailed",
+    "OnPromoted",
     "PromotionError",
     "PromotionRecord",
     "history",

@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
-from api_job_support import new_spec
+from api_job_support import AT, new_spec, spec_content
+
+from peyto.plugins.discovery import discover_plugins
+from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecStore
 
 pytestmark = pytest.mark.integration
 
@@ -212,3 +217,89 @@ def test_spec_whose_grid_cannot_be_rebuilt_is_422(api_client: ApiClientFactory, 
     )
     assert r.status_code == 422
     assert "cannot build grid" in r.json()["detail"]
+
+
+RETRAIN = {"rule": "weekly"}
+STORED_RULES = [
+    {"name": "weekly", "strategy": "full", "cron": "0 2 * * 1", "window": "30d"},
+    {"name": "nightly", "strategy": "incremental", "cron": "0 2 * * *", "budget": {"epochs": 3}},
+]
+
+
+@pytest.fixture
+def retrain_spec(db: Db) -> str:
+    """A spec whose stored retrain rules are STORED_RULES."""
+    name = f"rt_{uuid4().hex[:10]}"
+    content = spec_content(name)
+    content["retrain"] = STORED_RULES
+    SpecStore().register(
+        db["api"],
+        ForecastSpec.model_validate(content),
+        submitted_by="alice",
+        plugins=discover_plugins(),
+        at=AT,
+    )
+    return name
+
+
+def _retrain_body(spec: str, **overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "spec": spec,
+        "steps": ["backtest", "train"],
+        "scheduled_at": TICK.isoformat(),
+        "retrain": RETRAIN,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_cron_retrain_chain_carries_the_rule_payload_on_both_steps(
+    api_client: ApiClientFactory, db: Db, retrain_spec: str
+) -> None:
+    spec = retrain_spec
+    client = api_client(roles=("service",))
+    first = client.post("/v1/chains", json=_retrain_body(spec))
+    assert first.status_code == 201
+    rows = (
+        db["super"]
+        .execute(
+            "SELECT kind, purpose, payload, idempotency_key FROM core.jobs"
+            " WHERE spec_name = %s ORDER BY kind",
+            (spec,),
+        )
+        .fetchall()
+    )
+    assert {r[0] for r in rows} == {"backtest", "train"}
+    for _, purpose, payload, _key in rows:
+        assert purpose == "adhoc"
+        assert payload == {
+            "retrain": True,
+            "trigger": "cron",
+            "rule": "weekly",
+            "strategy": "full",
+            "promotion": "auto",
+            "window": "30d",
+        }
+    assert all(key.startswith(f"retrain:{spec}:cron:weekly:") for *_, key in rows)
+    again = client.post("/v1/chains", json=_retrain_body(spec))
+    assert (again.status_code, again.json()["created"]) == (200, False)
+    assert again.json()["chain_id"] == first.json()["chain_id"]
+
+
+def test_a_second_retrain_rule_in_the_same_slot_is_refused_while_one_is_in_flight(
+    api_client: ApiClientFactory, retrain_spec: str
+) -> None:
+    client = api_client(roles=("service",))
+    a = client.post("/v1/chains", json=_retrain_body(retrain_spec))
+    b = client.post("/v1/chains", json=_retrain_body(retrain_spec, retrain={"rule": "nightly"}))
+    assert (a.status_code, b.status_code) == (201, 409)
+
+
+@pytest.mark.parametrize("steps", [["predict"], ["backtest", "predict"], ["evaluate"]])
+def test_retrain_chains_only_backtest_and_train(
+    api_client: ApiClientFactory, retrain_spec: str, steps: list[str]
+) -> None:
+    r = api_client(roles=("service",)).post(
+        "/v1/chains", json=_retrain_body(retrain_spec, steps=steps)
+    )
+    assert r.status_code == 422

@@ -195,6 +195,24 @@ class QueueClient:
         )
         return _fenced(done, strict, "manifest", lease)
 
+    def pin_model_version(self, lease: Lease, version: int, *, strict: bool = False) -> bool:
+        """Record the model version an official predict resolved at run time (fenced).
+
+        Publishing reads the version from the job row, so an unpinned official predict must
+        pin before it publishes. Refused for other kinds and purposes, and when the job already
+        names a different version.
+
+        Raises:
+            LeaseLost: If the fence refuses and ``strict`` is set (otherwise returns False).
+        """
+        done = bool(
+            self._scalar(
+                "SELECT core.pin_job_model_version(%s::uuid, %s, %s::int, %s::int)",
+                (lease.job.id, lease.worker_id, lease.attempt, version),
+            )
+        )
+        return _fenced(done, strict, "model pin", lease)
+
     def cancel(self, job_id: UUID) -> bool:
         """Cancel a PENDING job (api_role only); dependents become UPSTREAM_FAILED."""
         return bool(self._scalar("SELECT core.cancel_job(%s)", (job_id,)))
