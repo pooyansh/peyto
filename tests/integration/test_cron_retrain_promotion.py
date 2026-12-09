@@ -135,3 +135,15 @@ def test_a_cron_retrain_with_promotion_approve_is_not_promoted(
     _promote_cycle(db, api_connect, registry)
     assert registry.aliases == {"champion": 1} and _promotions(db) == [] and approvers == []
     assert [r["state"] for r in _retrains(db)] == ["skipped_disabled"]
+
+
+def test_the_audit_reason_of_a_cron_retrain_promotion_says_cron(
+    cron_retrain: Any, db: Db, api_connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_gate(monkeypatch, passes=True)
+    cron_retrain("auto")
+    registry = FakeRegistry(versions=7)
+    registry.aliases["champion"] = 1
+    _promote_cycle(db, api_connect, registry)
+    reason = db["super"].execute("SELECT reason FROM core.promotions").fetchone()
+    assert reason == ("auto-promotion after cron retrain nightly",)

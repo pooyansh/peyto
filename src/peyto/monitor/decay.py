@@ -65,6 +65,7 @@ from uuid import UUID
 import psycopg
 
 from peyto.jobqueue.chains import create_chain
+from peyto.jobqueue.retrain import decay_chain_key, in_flight, retrain_payload, winner
 from peyto.monitor.checks.base import LoadedSpec
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
@@ -72,7 +73,7 @@ from peyto.promotion.gate import evaluate as evaluate_gate
 from peyto.registry import ALIAS_CHAMPION, ModelRegistry, VersionNotFound
 from peyto.registry.settings import FALSE_VALUES
 from peyto.specs.model import ForecastSpec, RetrainRule
-from peyto.timegrid import format_duration, last_complete, to_utc
+from peyto.timegrid import last_complete, to_utc
 
 __all__ = [
     "AUTO_APPROVER",
@@ -89,7 +90,6 @@ log = logging.getLogger(__name__)
 AUTO_PROMOTION_ENV = "PEYTO_AUTO_PROMOTION"
 AUTO_APPROVER = "system:auto"
 RETRAIN_SUBMITTER = "system:decay"
-KEY_PREFIX = "retrain"
 MAX_ATTEMPTS = 5  # a promotion that keeps failing is left to a human after this many tries
 BACKOFF_BASE = timedelta(minutes=1)  # retry delay after attempt n: BACKOFF_BASE * 2 ** (n - 1)
 BACKOFF_MAX = timedelta(hours=1)
@@ -104,10 +104,6 @@ _SKILL_SQL = (
     " WHERE fully_matured ORDER BY origin DESC LIMIT %s"
 )
 _CHAIN_ID_SQL = "SELECT id FROM core.chains WHERE idempotency_key = %s"
-_IN_FLIGHT_SQL = (
-    "SELECT 1 FROM core.jobs WHERE spec_name = %s AND starts_with(idempotency_key, %s)"
-    " AND state IN ('PENDING', 'RUNNING') LIMIT 1"
-)
 _SUPERSEDED_SQL = (
     "INSERT INTO monitoring.retrains (spec, rule, last_origin, strategy, state, reason,"
     " created_at, updated_at) VALUES (%s, %s, %s, %s, 'superseded', %s, %s, %s)"
@@ -122,7 +118,7 @@ _TRIGGERED_SQL = (
     " WHERE monitoring.retrains.state = 'superseded'"
 )
 _PENDING_PROMOTION_SQL = (
-    "SELECT r.spec, r.rule, r.last_origin, r.state, r.attempts, r.updated_at,"
+    "SELECT r.spec, r.rule, r.last_origin, r.state, r.attempts, r.updated_at, r.trigger,"
     " (m.manifest -> 'train' ->> 'model_version')::int"
     " FROM monitoring.retrains r"
     " JOIN core.jobs j ON j.chain_id = r.chain_id AND j.kind = 'train' AND j.state = 'SUCCEEDED'"
@@ -169,36 +165,9 @@ class _Fired:
     rule: RetrainRule
     last_origin: datetime
 
-    @property
-    def key(self) -> str:
-        return f"{self.rule.name}:{self.last_origin.isoformat()}"
-
 
 def _chain_key(spec: str, fired: _Fired) -> str:
-    return f"{KEY_PREFIX}:{spec}:{fired.key}"
-
-
-def _winner(fired: list[_Fired]) -> _Fired:
-    """A ``full`` rule wins over an ``incremental`` one; ties go to the first in the spec."""
-    return next((f for f in fired if f.rule.strategy == "full"), fired[0])
-
-
-def _train_payload(rule: RetrainRule, last_origin: datetime) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "retrain": True,
-        "trigger": "decay",
-        "rule": rule.name,
-        "last_origin": last_origin.isoformat(),
-        "strategy": rule.strategy,
-        "promotion": rule.promotion,
-    }
-    if rule.budget is not None:
-        payload["budget"] = rule.budget
-    if rule.replay is not None:
-        payload["replay"] = rule.replay
-    if rule.window is not None:
-        payload["window"] = rule.window if rule.window == "all" else format_duration(rule.window)
-    return payload
+    return decay_chain_key(spec, fired.rule.name, fired.last_origin)
 
 
 @dataclass(frozen=True)
@@ -211,6 +180,7 @@ class _Pending:
     state: str
     attempts: int
     updated_at: datetime
+    trigger: str
     version: int
 
     @property
@@ -271,17 +241,17 @@ class DecayRetrain:
         if not fired:
             return
         name = loaded.name
-        winner = _winner(fired)
-        for loser in (f for f in fired if f is not winner):
+        top = winner(fired, lambda f: f.rule.strategy)
+        for loser in (f for f in fired if f is not top):
             self._record_superseded(conn, name, loser, "full_wins", now)
-        chain = conn.execute(_CHAIN_ID_SQL, (_chain_key(name, winner),)).fetchone()
+        chain = conn.execute(_CHAIN_ID_SQL, (_chain_key(name, top),)).fetchone()
         if chain is not None:  # fired before: make sure the ledger knows (a crash can lose it)
-            self._record_triggered(conn, name, winner, chain[0], now)
+            self._record_triggered(conn, name, top, chain[0], now)
             return
-        if conn.execute(_IN_FLIGHT_SQL, (name, f"{KEY_PREFIX}:")).fetchone():
-            self._record_superseded(conn, name, winner, "in_flight", now)
+        if in_flight(conn, name):
+            self._record_superseded(conn, name, top, "in_flight", now)
             return
-        self._submit(conn, loaded, winner, now)
+        self._submit(conn, loaded, top, now)
 
     def _fired(self, conn: psycopg.Connection[Any], spec: ForecastSpec) -> list[_Fired]:
         name = spec.metadata.name
@@ -330,7 +300,7 @@ class DecayRetrain:
     ) -> None:
         name, spec = loaded.name, loaded.spec
         origin = last_complete(loaded.grid, now, spec.time.data_lag).start
-        payload = _train_payload(fired.rule, fired.last_origin)
+        payload = retrain_payload(fired.rule, "decay", fired.last_origin)
         chain_key = _chain_key(name, fired)
         with contextlib.closing(self._connect()) as actions:
             result = create_chain(
@@ -430,7 +400,7 @@ class DecayRetrain:
                     spec_name,
                     version,
                     actor=AUTO_APPROVER,
-                    reason=f"auto-promotion after decay retrain {pending.rule}",
+                    reason=f"auto-promotion after {pending.trigger} retrain {pending.rule}",
                     gate=gate,
                     on_promoted=self._on_promoted,
                 )
