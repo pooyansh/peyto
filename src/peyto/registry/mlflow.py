@@ -25,6 +25,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 from peyto.contracts import ArtifactManifest
+from peyto.registry.deps import write_requirements_file
 from peyto.registry.filesystem import _artifact_from_json, _artifact_to_json
 from peyto.registry.loader import LoadedModel, load_forecaster
 from peyto.registry.port import (
@@ -162,6 +163,7 @@ class MlflowRegistry:
         untagged orphan remains, and the original error is re-raised.
         """
         validate_model_name(name)
+        manifest = manifest.with_requirements()
         with self._lock:
             run_id = self._log_run(name, model_dir, artifact, manifest, metrics)
             self._ensure_model(name)
@@ -196,6 +198,7 @@ class MlflowRegistry:
             tags={"mlflow.runName": f"{name}.train", "platform_run_id": manifest.run_id},
         )
         run_id = str(run.info.run_id)
+        requirements = manifest.requirements
         try:
             for key, value in manifest.params.items():
                 client.log_param(run_id, key, str(value))
@@ -209,6 +212,7 @@ class MlflowRegistry:
                 shutil.copytree(model_dir, staged_dir)
                 manifest_path = Path(tmp) / "artifact_manifest.json"
                 manifest_path.write_text(json.dumps(artifact_json), "utf-8")
+                write_requirements_file(Path(tmp) / "requirements.txt", requirements)
                 saved = Path(tmp) / _MODEL_PATH
                 no_uv = Path(tmp) / "no_uv_project"
                 no_uv.mkdir()
@@ -216,7 +220,7 @@ class MlflowRegistry:
                     path=str(saved),
                     python_model=ForecasterPyFunc(),
                     artifacts={MODEL_DIR_KEY: str(staged_dir), MANIFEST_KEY: str(manifest_path)},
-                    pip_requirements=[],
+                    pip_requirements=list(requirements),
                     # An empty dir has no uv.lock, so MLflow does not copy this repo's
                     # uv.lock/pyproject.toml into the logged model.
                     uv_project_path=no_uv,
@@ -283,6 +287,36 @@ class MlflowRegistry:
             return {}
         run = self._client.get_run(str(mv.run_id))
         return {str(k): float(v) for k, v in run.data.metrics.items()}
+
+    def requirements(self, name: str, version: int) -> tuple[str, ...]:
+        """Dependencies recorded at registration (empty for old versions).
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        from mlflow.exceptions import MlflowException
+
+        mv = self._get_mv(name, version)
+        if not mv.run_id:
+            return ()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                local_path = Path(
+                    self._client.download_artifacts(
+                        str(mv.run_id), f"{_MODEL_PATH}/requirements.txt", tmp
+                    )
+                )
+                if not local_path.exists():
+                    return ()
+                return tuple(
+                    line.strip()
+                    for line in local_path.read_text("utf-8").splitlines()
+                    if line.strip()
+                )
+        except MlflowException as exc:
+            if self._is_missing(exc):
+                return ()
+            raise
 
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """All versions ascending.

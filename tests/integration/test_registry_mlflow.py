@@ -13,6 +13,7 @@ from contract import RegistryContract, make_manifest, save_model
 from mlflow.exceptions import MlflowException
 
 from peyto.registry import ReadOnlyRegistry, ReadOnlyRegistryError, VersionNotFound
+from peyto.registry.deps import compute_deps_hash
 from peyto.registry.mlflow import MlflowRegistry
 
 pytestmark = pytest.mark.integration
@@ -118,7 +119,11 @@ def test_register_sets_tags_in_create_call(
     directory = tmp_path / "m"
     _, artifact = save_model(directory)
     mlflow_registry.register("m", str(directory), artifact, make_manifest(), {})
-    assert calls[0]["tags"] == make_manifest().to_tags()
+    recorded = mlflow_registry.requirements("m", 1)
+    assert recorded
+    expected = make_manifest().to_tags()
+    expected["deps_hash"] = compute_deps_hash(recorded)
+    assert calls[0]["tags"] == expected
 
 
 def test_list_versions_rejects_invalid_name(mlflow_registry: MlflowRegistry) -> None:
