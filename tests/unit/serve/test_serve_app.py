@@ -91,6 +91,18 @@ def test_unknown_spec_is_404(env: Env) -> None:
     assert _post(env, spec="nope").status_code == 404
 
 
+def test_serving_every_stored_spec_answers_for_a_spec_stored_before_the_refresh() -> None:
+    env = Env(all_specs=True)
+    env.store.put("a", ORIGIN)
+    assert _post(env, series=["a"]).status_code == 200
+    assert _post(env, series=["a"], spec="later").status_code == 404
+    env.stored.append("later")
+    assert _post(env, series=["a"], spec="later").status_code == 404  # until the next refresh
+    env.cache.refresh()
+    assert _post(env, series=["a"], spec="later").status_code == 200
+    assert TestClient(env.app).get("/v1/online/features?spec=later&series_id=a").status_code == 200
+
+
 def test_model_version_needs_the_modeler_role(env: Env) -> None:
     assert _post(env, model_version=1).status_code == 403
     env.principal = Principal("m", frozenset({"modeler"}))

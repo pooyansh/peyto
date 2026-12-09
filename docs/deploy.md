@@ -69,6 +69,21 @@ before the end of the last run and re-upserts the latest value per key. A loader
 set `event_timestamp` no older than its commit time minus that overlap, or the row never reaches
 the online store.
 
+## Loading observations (peyto-load)
+
+`peyto-load --dataset D --file obs.parquet|obs.csv --loaded-at T [--target postgres|feast]` loads
+observations as `feature_loader` through `PEYTO_FEATURES_LOADER_DSN` (also `_FILE`/`_SECRET`). It
+wraps `load_observations` (target `postgres`, table `features.observations`, keyed by the dataset)
+and `load_feast_observations` (target `feast`, table `features.target_values`, which has no
+dataset: `--dataset` is ignored there). The target defaults to `PEYTO_FEATURE_SOURCE`, else
+`postgres`. The command exits 2 on a bad file or configuration; the load is one transaction.
+
+The ingestion contract: columns `series_id` (text), `ds` (the period start; timestamps without a
+zone are UTC) and `y` (numeric), none empty, and optionally `event_timestamp`, the time the value
+became known. Rows without one get `--loaded-at` (ISO-8601, naive means UTC). A series may not
+repeat a `ds` with the same knowledge time; a correction is a row with a later one. For the Feast
+target, keep the knowledge time within `PEYTO_MATERIALIZE_OVERLAP` of the commit time (see above).
+
 ## Online serving (serve, :8001)
 
 `peyto-serve` answers `POST /v1/online/forecast` with the registry's `@champion` and the
@@ -78,7 +93,7 @@ that sets `model_version` needs the `modeler` role). Settings:
 | Variable | Meaning |
 |---|---|
 | `PEYTO_SERVE_DSN` | platform Postgres as `serve_role` (reads keys, specs, calendars and forecasts; inserts `forecast.online_requests`, nothing else) |
-| `PEYTO_SERVE_SPECS` | comma-separated spec names to serve (required; the compose file passes it through from the environment) |
+| `PEYTO_SERVE_SPECS` | comma-separated spec names to serve, or `*` for every stored spec (required; the compose file passes it through from the environment) |
 | `PEYTO_SERVE_PRELOAD` | `spec=version` pairs to keep loaded besides the champion and the previous champion |
 | `PEYTO_SERVE_MAX_SERIES` | most series per request, default 100 (413 above it) |
 | `PEYTO_SERVE_REFRESH_SECONDS` | how often aliases are re-resolved and specs reloaded, default 60 |
@@ -91,6 +106,12 @@ atomically after a refresh, so a champion promoted while it runs is served withi
 every served spec has a champion loaded and the online store answers; `GET /healthz` is
 liveness. Online answers need a fresh `target_recent`: the `materialize` step rebuilds it every
 period, and a request whose history ends before the origin is 409 unless `allow_stale` is set.
+
+With `PEYTO_SERVE_SPECS=*` serve lists `core.specs` at every refresh and serves each stored spec.
+A spec stored after a refresh is unknown (404) until the next one, and a spec that has no
+champion yet answers 503 without making `/readyz` fail. In both modes a spec that is added or
+promoted shows up and `/readyz` reflects it with a lag of up to one `PEYTO_SERVE_REFRESH_SECONDS`
+(default 60 s).
 
 serve is under the compose profile `serve`: a plain `docker compose up` does not start it (it
 exits with status 2 without `PEYTO_SERVE_SPECS`). Start the stack with it using

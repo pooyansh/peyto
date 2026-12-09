@@ -303,3 +303,62 @@ def test_get_served_rejects_a_spec_that_is_not_served(env: Env) -> None:
     cache.refresh()
     with pytest.raises(UnknownSpec):
         cache.get_served("other")
+
+
+def test_a_spec_lister_serves_every_stored_spec_from_the_next_refresh(env: Env) -> None:
+    env.register("a", champion=True)
+    stored = ["a"]
+    cache = ModelCache(
+        env.registry,
+        (),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        spec_lister=lambda: list(stored),
+    )
+    assert not cache.ready() and not cache.serves("a")
+    cache.refresh()
+    assert cache.ready() and cache.serves("a") and cache.get("a").version == 1
+    env.register("b", champion=True)
+    stored.append("b")
+    assert not cache.serves("b")  # served only after the next refresh
+    cache.refresh()
+    assert cache.serves("b") and cache.get("b").version == 1
+
+
+def test_a_stored_spec_without_a_champion_does_not_block_readiness_when_listing(
+    env: Env,
+) -> None:
+    env.register("a")  # no champion
+    cache = ModelCache(
+        env.registry,
+        (),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        spec_lister=lambda: ["a"],
+    )
+    cache.refresh()
+    assert cache.ready()
+    with pytest.raises(VersionNotServed):
+        cache.get("a")
+
+
+def test_a_failing_lister_keeps_the_previous_list(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    env.register("a", champion=True)
+    calls = {"n": 0}
+
+    def lister() -> list[str]:
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise OSError("db down")
+        return ["a"]
+
+    cache = ModelCache(
+        env.registry,
+        (),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        spec_lister=lister,
+    )
+    cache.refresh()
+    cache.refresh()
+    assert cache.serves("a") and cache.get("a").version == 1
+    assert "cannot list the stored specs" in caplog.text

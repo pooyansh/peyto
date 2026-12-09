@@ -144,21 +144,27 @@ def loaded(version: int) -> LoadedModel:
 
 
 class Env:
-    def __init__(self, *, max_series: int = 3) -> None:
+    def __init__(self, *, max_series: int = 3, all_specs: bool = False) -> None:
+        self.stored: list[str] = [NAME]  # what the spec lister returns when all_specs is set
         self.store = FakeStore()
         self.registry = FakeRegistry()
         served = ServedSpec(3, make_spec(), make_grid())
         self.cache = ModelCache(
             self.registry,  # type: ignore[arg-type]
-            (NAME,),
+            () if all_specs else (NAME,),
             lambda _: served,
             loader=lambda spec, version: loaded(version),
+            spec_lister=(lambda: list(self.stored)) if all_specs else None,
         )
         self.cache.refresh()
         self.logged: list[Any] = []
         self.now = NOW
         self.principal = Principal("tester", frozenset({"viewer"}))
-        settings = ServeSettings(dsn="postgresql://x", specs=(NAME,), max_series=max_series)
+        settings = ServeSettings(
+            dsn="postgresql://x",
+            specs=("*",) if all_specs else (NAME,),
+            max_series=max_series,
+        )
         self.app: FastAPI = create_app(
             settings,
             cache=self.cache,

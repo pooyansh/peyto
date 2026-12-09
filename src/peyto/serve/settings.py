@@ -9,16 +9,19 @@ from pydantic import Field
 
 from peyto.registry.settings import RegistrySettings
 
-__all__ = ["DEFAULT_MAX_SERIES", "DEFAULT_REFRESH_SECONDS", "ServeSettings"]
+__all__ = ["ALL_SPECS", "DEFAULT_MAX_SERIES", "DEFAULT_REFRESH_SECONDS", "ServeSettings"]
 
 DEFAULT_MAX_SERIES = 100
 DEFAULT_REFRESH_SECONDS = 60.0
+ALL_SPECS = "*"  # PEYTO_SERVE_SPECS value that serves every stored spec
 
 
 def _parse_specs(raw: str) -> tuple[str, ...]:
     specs = tuple(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
     if not specs:
-        raise ValueError("PEYTO_SERVE_SPECS must name at least one spec")
+        raise ValueError("PEYTO_SERVE_SPECS must name at least one spec (or * for all)")
+    if ALL_SPECS in specs and len(specs) > 1:
+        raise ValueError(f"PEYTO_SERVE_SPECS: {ALL_SPECS} cannot be combined with spec names")
     return specs
 
 
@@ -33,7 +36,7 @@ def _parse_preload(raw: str, specs: tuple[str, ...]) -> dict[str, int]:
             raise ValueError(
                 f"invalid PEYTO_SERVE_PRELOAD entry {item!r}: expected spec=<version >= 1>"
             )
-        if spec not in specs:
+        if specs != (ALL_SPECS,) and spec not in specs:
             raise ValueError(
                 f"PEYTO_SERVE_PRELOAD names {spec!r}, which is not in PEYTO_SERVE_SPECS"
             )
@@ -61,15 +64,21 @@ class ServeSettings(RegistrySettings):
     """
 
     dsn: str
-    specs: tuple[str, ...]
+    specs: tuple[str, ...]  # ("*",) serves every stored spec, discovered at each refresh
     preload: dict[str, int] = Field(default_factory=dict)
     max_series: int = DEFAULT_MAX_SERIES
     refresh_seconds: float = DEFAULT_REFRESH_SECONDS
 
+    @property
+    def serve_all(self) -> bool:
+        """True when ``PEYTO_SERVE_SPECS=*``: every stored spec is served."""
+        return self.specs == (ALL_SPECS,)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ServeSettings:
-        """Read ``PEYTO_SERVE_DSN``, ``PEYTO_SERVE_SPECS``, ``PEYTO_SERVE_PRELOAD``,
-        ``PEYTO_SERVE_MAX_SERIES`` (default 100), ``PEYTO_SERVE_REFRESH_SECONDS`` (default 60)
+        """Read ``PEYTO_SERVE_DSN``, ``PEYTO_SERVE_SPECS`` (names, or ``*`` for all),
+        ``PEYTO_SERVE_PRELOAD``, ``PEYTO_SERVE_MAX_SERIES`` (default 100),
+        ``PEYTO_SERVE_REFRESH_SECONDS`` (default 60)
         and the shared registry variables.
 
         Raises:

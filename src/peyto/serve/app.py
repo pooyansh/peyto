@@ -40,6 +40,7 @@ from peyto.serve.models import (
     ServedSpec,
     UnknownSpec,
     VersionNotServed,
+    postgres_spec_lister,
     postgres_spec_loader,
 )
 from peyto.serve.requests_log import RequestLog, RequestRecord, postgres_request_log
@@ -126,9 +127,11 @@ def _out(result: OnlineForecast) -> ForecastOut:
     )
 
 
-def _check_served(settings: ServeSettings, name: str) -> None:
-    if name not in settings.specs:
-        exc = UnknownSpec(f"spec {name!r} is not served; served: {list(settings.specs)}")
+def _check_served(settings: ServeSettings, cache: ModelCache, name: str) -> None:
+    served = cache.serves(name) if settings.serve_all else name in settings.specs
+    if not served:
+        listing = "every stored spec" if settings.serve_all else str(list(settings.specs))
+        exc = UnknownSpec(f"spec {name!r} is not served; served: {listing}")
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
@@ -188,7 +191,7 @@ def post_forecast(
     if len(series) > settings.max_series:
         exc = TooManySeries(len(series), settings.max_series)
         raise HTTPException(status_code=HTTP_TOO_LARGE, detail=str(exc))
-    _check_served(settings, body.spec)
+    _check_served(settings, _state(request, "cache"), body.spec)
     served, model = _serving(_state(request, "cache"), body.spec, body.model_version)
     online: OnlineFeatureSource = _state(request, "online")
     try:
@@ -227,7 +230,7 @@ def get_features(
     _: Principal = Depends(require_role(VIEWER, resolver=get_principal)),
 ) -> FeaturesOut:
     """The raw online window of one series (as stored, NaN shown as null)."""
-    _check_served(_state(request, "settings"), spec)
+    _check_served(_state(request, "settings"), _state(request, "cache"), spec)
     online: OnlineFeatureSource = _state(request, "online")
     with _online_errors():
         window = online.raw_windows([series_id]).get(series_id)
@@ -310,7 +313,11 @@ def create_app(
         if owned_cache:
             registry = ReadOnlyRegistry(build_registry(cfg))
             app.state.cache = ModelCache(
-                registry, cfg.specs, postgres_spec_loader(pool), preload=cfg.preload
+                registry,
+                () if cfg.serve_all else cfg.specs,
+                postgres_spec_loader(pool),
+                preload=cfg.preload,
+                spec_lister=postgres_spec_lister(pool) if cfg.serve_all else None,
             )
             app.state.cache.start(cfg.refresh_seconds)
         try:
