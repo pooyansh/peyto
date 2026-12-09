@@ -5,7 +5,7 @@
 <h1 align="center">peyto</h1>
 
 <p align="center">
-  <b>A model-agnostic forecasting platform: any cadence, pluggable models, controlled runs.</b>
+  <b>A model-agnostic forecasting service that is always available and runs forecasts on a schedule or on demand.</b>
 </p>
 
 <p align="center">
