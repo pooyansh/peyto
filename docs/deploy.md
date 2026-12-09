@@ -10,11 +10,14 @@ differs.
 
 ## Migrations
 
-`peyto-migrate --dsn DSN --dir migrations|features|PATH` applies `*.sql` in sorted order, one
+`peyto-migrate [--dsn DSN] --dir migrations|features|PATH` applies `*.sql` in sorted order, one
 transaction per file, and records name and sha256 in `public.peyto_schema_migrations`. It is
 safe to re-run. If an already applied file was edited it exits 3 and applies nothing further:
 add a new migration instead. Exit codes: 0 ok, 1 a file failed, 2 bad config, 3 checksum changed.
 The `migrate` service uses a superuser DSN for both databases; run it before upgrading services.
+Without `--dsn`, `--dir migrations` reads `PEYTO_MIGRATE_APP_DSN` and `--dir features` reads
+`PEYTO_MIGRATE_FEATURES_DSN`, after secrets are resolved, so either can be given as `..._DSN_FILE`
+or `..._DSN_SECRET`. A `PATH` directory needs `--dsn`.
 
 ## One DSN per component (STO-3)
 

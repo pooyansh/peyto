@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,10 @@ EXIT_FAILED = 1
 EXIT_BAD_CONFIG = 2
 EXIT_CHECKSUM = 3
 ALIASES = ("migrations", "features")
+DSN_ENV_BY_ALIAS = {
+    "migrations": "PEYTO_MIGRATE_APP_DSN",
+    "features": "PEYTO_MIGRATE_FEATURES_DSN",
+}
 LOCK_KEY = 0x7065_7974  # advisory lock: concurrent migrators on one database serialize
 
 TRACKING_DDL = """
@@ -97,12 +102,17 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point; returns 0 ok, 1 failed file, 2 bad config, 3 checksum mismatch."""
     resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-migrate", description=__doc__)
-    parser.add_argument("--dsn", required=True)
+    parser.add_argument(
+        "--dsn", help="database DSN; default $PEYTO_MIGRATE_APP_DSN or $PEYTO_MIGRATE_FEATURES_DSN"
+    )
     parser.add_argument("--dir", required=True, dest="directory")
     args = parser.parse_args(argv)
+    dsn = args.dsn or os.environ.get(DSN_ENV_BY_ALIAS.get(args.directory, ""))
+    if not dsn:
+        parser.error("--dsn is required (or set the DSN variable for --dir migrations|features)")
     try:
         directory = resolve_dir(args.directory)
-        conn = psycopg.connect(args.dsn, autocommit=True)
+        conn = psycopg.connect(dsn, autocommit=True)
     except (FileNotFoundError, psycopg.OperationalError) as exc:
         print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
