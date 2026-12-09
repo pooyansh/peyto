@@ -102,8 +102,15 @@ def create_app(
     return app
 
 
+def _split_roles(text: str) -> list[str]:
+    return [r.strip() for r in text.split(",") if r.strip()]
+
+
 def _create_key(args: argparse.Namespace) -> None:
-    roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+    roles = _split_roles(args.roles)
+    if not roles:
+        print("peyto-api: --roles must not be empty", file=sys.stderr)
+        raise SystemExit(2)
     with connect(args.dsn) as conn:
         row = conn.execute("SELECT core.create_api_key(%s, %s)", (args.principal, roles)).fetchone()
         conn.commit()
@@ -135,17 +142,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     rk = sub.add_parser("rotate-key", help="issue a new key; the old ones expire after a grace")
     rk.add_argument("--principal", required=True)
     rk.add_argument("--grace", required=True, help="how long the old keys keep working, e.g. 24h")
+    rk.add_argument("--expires-in", help="lifetime of the new key (default: as the newest key)")
+    rk.add_argument("--roles", help="comma-separated roles of the new key (default: as the old)")
     rk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
     if args.command == "rotate-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")
-        print(rotate_key(args.dsn, args.principal, args.grace))
+        new_roles = None if args.roles is None else _split_roles(args.roles)
+        print(rotate_key(args.dsn, args.principal, args.grace, args.expires_in, new_roles))
         return
     if args.command == "bootstrap-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_BOOTSTRAP_DSN is required")
-        roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+        roles = _split_roles(args.roles)
         created = bootstrap_key(args.dsn, args.principal, roles)
         print(f"peyto-api: bootstrap key {'registered' if created else 'already registered'}")
         return

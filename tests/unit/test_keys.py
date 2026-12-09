@@ -120,3 +120,12 @@ def test_naive_origin() -> None:
 def test_version_must_be_positive(version: int) -> None:
     with pytest.raises(ValueError, match="version"):
         job_key(purpose="adhoc", spec="s", kind="predict", origin=ORIGIN, version=version)
+
+
+@pytest.mark.parametrize("command", ["create-key --principal p", "bootstrap-key"])
+def test_cli_rejects_empty_roles_before_connecting(command: str) -> None:
+    from peyto.api.app import main
+
+    with pytest.raises(SystemExit) as err:
+        main([*command.split(), "--roles", " , ", "--dsn", "postgresql://unreachable.invalid/x"])
+    assert err.value.code == 2

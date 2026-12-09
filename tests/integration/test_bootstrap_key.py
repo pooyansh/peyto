@@ -108,6 +108,41 @@ def test_a_revoked_key_is_not_registered_again(
     assert err.value.code == 2
 
 
+def test_an_expired_key_is_not_registered_again_and_the_message_says_so(
+    db: Db, super_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = _new_key()
+    monkeypatch.setenv("PEYTO_BOOTSTRAP_KEY", key)
+    _bootstrap(super_dsn)
+    db["super"].execute(
+        "UPDATE core.api_keys SET expires_at = now() - interval '1 second' WHERE key_sha256 = %s",
+        (hash_key(key),),
+    )
+    with pytest.raises(SystemExit) as err:
+        _bootstrap(super_dsn)
+    assert err.value.code == 2
+    msg = capsys.readouterr().err
+    assert "expired" in msg and "new bootstrap secret" in msg and key not in msg
+
+
+@pytest.mark.parametrize("roles", ["", " , "])
+def test_empty_roles_exit_2(
+    roles: str, super_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PEYTO_BOOTSTRAP_KEY", _new_key())
+    with pytest.raises(SystemExit) as err:
+        _bootstrap(super_dsn, "--roles", roles)
+    assert err.value.code == 2
+    assert "roles" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("roles", ["ARRAY[]::text[]", "NULL::text[]"])
+def test_register_api_key_rejects_empty_or_null_roles(db: Db, roles: str) -> None:
+    digest = hash_key(_new_key()).hex()
+    with pytest.raises(psycopg.errors.RaiseException):
+        db["super"].execute(f"SELECT core.register_api_key(%s, 'x', {roles})", (digest,))
+
+
 @pytest.mark.parametrize("bad", ["", "pk_short", "pk_" + "G" * 64, "x" * 67, "pk_" + "A" * 64])
 def test_a_malformed_key_exits_2_without_echoing_it(
     bad: str,

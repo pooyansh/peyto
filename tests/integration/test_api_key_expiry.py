@@ -144,3 +144,73 @@ def test_a_bad_grace_is_rejected(api_dsn: str) -> None:
     with pytest.raises(SystemExit) as err:
         main(["rotate-key", "--principal", "p", "--grace", "0h", "--dsn", api_dsn])
     assert err.value.code == 2
+
+
+def _roles_of(db: Db, key: str) -> list[str]:
+    row = (
+        db["super"]
+        .execute("SELECT roles FROM core.api_keys WHERE key_sha256 = %s", (hash_key(key),))
+        .fetchone()
+    )
+    assert row is not None
+    return sorted(row[0])
+
+
+def test_rotation_gives_the_new_key_the_lifetime_of_the_newest_active_key(
+    db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = make_key(db["api"], "rot3", ["viewer"])
+    _expire(db, old, datetime.now(UTC) + timedelta(days=30))
+    main(["rotate-key", "--principal", "rot3", "--grace", "1h", "--dsn", api_dsn])
+    new = capsys.readouterr().out.strip()
+    when = _expires_at(db, new)
+    assert when is not None
+    assert timedelta(days=29) < when - datetime.now(UTC) <= timedelta(days=30)
+
+
+def test_rotation_expires_in_overrides_the_inherited_lifetime(
+    db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_key(db["api"], "rot4", ["viewer"])
+    main(
+        ["rotate-key", "--principal", "rot4", "--grace", "1h", "--expires-in", "7d", "--dsn", api_dsn]
+    )
+    new = capsys.readouterr().out.strip()
+    when = _expires_at(db, new)
+    assert when is not None
+    assert timedelta(days=6) < when - datetime.now(UTC) <= timedelta(days=7)
+
+
+def test_rotation_with_different_role_sets_exits_2_naming_the_principal(
+    db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_key(db["api"], "rot5", ["viewer"])
+    make_key(db["api"], "rot5", ["admin"])
+    with pytest.raises(SystemExit) as err:
+        main(["rotate-key", "--principal", "rot5", "--grace", "1h", "--dsn", api_dsn])
+    assert err.value.code == 2
+    assert "rot5" in capsys.readouterr().err
+
+
+def test_rotation_with_explicit_roles_resolves_the_conflict(
+    db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_key(db["api"], "rot6", ["viewer"])
+    make_key(db["api"], "rot6", ["admin"])
+    main(["rotate-key", "--principal", "rot6", "--grace", "1h", "--roles", "admin", "--dsn", api_dsn])
+    assert _roles_of(db, capsys.readouterr().out.strip()) == ["admin"]
+
+
+def test_rotation_with_the_same_roles_in_another_order_is_not_a_conflict(
+    db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_key(db["api"], "rot7", ["viewer", "admin"])
+    make_key(db["api"], "rot7", ["admin", "viewer"])
+    main(["rotate-key", "--principal", "rot7", "--grace", "1h", "--dsn", api_dsn])
+    assert _roles_of(db, capsys.readouterr().out.strip()) == ["admin", "viewer"]
+
+
+@pytest.mark.parametrize("roles", ["ARRAY[]::text[]", "NULL::text[]"])
+def test_create_api_key_with_expiry_rejects_empty_or_null_roles(db: Db, roles: str) -> None:
+    with pytest.raises(psycopg.errors.RaiseException):
+        db["api"].execute(f"SELECT core.create_api_key('x', {roles}, NULL)")

@@ -410,7 +410,8 @@ lowercase hex digits (what `create-key` issues; `openssl rand -hex 32` makes the
 sha256 is stored. It connects with `--dsn`, `PEYTO_BOOTSTRAP_DSN` or `PEYTO_MIGRATE_APP_DSN`,
 which must be a superuser: `core.register_api_key` is executable by no login role, so the API's own
 role cannot register a key of its choosing. Running it again with the same key is a no-op. A key
-that is already stored with other roles or a different principal, or that was revoked, exits 2, as
+that is already stored with other roles or a different principal, or that was revoked or has
+expired, exits 2 (an expired key needs a new bootstrap secret or a rotation), as
 does a missing or malformed value. The key is never printed.
 
 ## Key expiry and rotation
@@ -420,11 +421,15 @@ unknown key (serve checks the expiry on every request, even for a principal it h
 `POST /v1/keys` takes an optional `expires_in` such as `"24h"` or `"30d"` (positive, same format as
 the other durations) and returns the `expires_at`; without it the key does not expire.
 
-`peyto-api rotate-key --principal P --grace 24h [--dsn DSN]` (DSN default `PEYTO_API_DSN`) creates
-a new key for `P` with the roles of its newest active key, prints it once on stdout, and sets every
+`peyto-api rotate-key --principal P --grace 24h [--expires-in 30d] [--roles R1,R2] [--dsn DSN]`
+(DSN default `PEYTO_API_DSN`) creates a new key for `P`, prints it once on stdout, and sets every
 other active key of `P` to expire after the grace period. An expiry that is already earlier is kept,
-so rotating twice never lengthens the old key's life. Both keys work during the grace period. A
-principal with no active key exits 2.
+so rotating twice never lengthens the old key's life. Both keys work during the grace period. The
+new key lives as long as the principal's newest active key was meant to (its `expires_at` minus
+`created_at`; no expiry if it had none) unless `--expires-in` sets another lifetime. Its roles are
+the ones shared by all active keys of `P`; if they differ, the command exits 2 naming the principal
+and you must pass `--roles` to say which roles the new key gets. A principal with no active key
+exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--roles`).
 
 ## Production
 

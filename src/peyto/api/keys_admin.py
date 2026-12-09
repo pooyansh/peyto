@@ -16,7 +16,7 @@ import psycopg
 from peyto.api.deps import connect, hash_key
 from peyto.timegrid import parse_duration
 
-__all__ = ["EXIT_BAD_CONFIG", "KEY_FORMAT", "bootstrap_key", "valid_key"]
+__all__ = ["EXIT_BAD_CONFIG", "KEY_FORMAT", "bootstrap_key", "rotate_key", "valid_key"]
 
 EXIT_BAD_CONFIG = 2
 KEY_ENV = "PEYTO_BOOTSTRAP_KEY"
@@ -43,6 +43,8 @@ def bootstrap_key(dsn: str, principal: str, roles: list[str]) -> bool:
         SystemExit: Code 2 for a missing or malformed key, a conflicting stored key, or a
             database that cannot be reached.
     """
+    if not roles:
+        raise _fail("roles must not be empty")
     key = os.environ.get(KEY_ENV, "")
     if not key:
         raise _fail(f"{KEY_ENV} is not set")
@@ -52,6 +54,11 @@ def bootstrap_key(dsn: str, principal: str, roles: list[str]) -> bool:
         with connect(dsn) as conn:
             created = _register(conn, hash_key(key).hex(), principal, roles)
     except psycopg.errors.UniqueViolation as exc:
+        if "expired" in (exc.diag.message_primary or ""):
+            raise _fail(
+                f"the key in {KEY_ENV} is already registered and has expired; "
+                "set a new bootstrap secret (or rotate the key) and run again"
+            ) from exc
         raise _fail(f"the key in {KEY_ENV} is already registered differently or revoked") from exc
     except psycopg.Error as exc:
         raise _fail(f"cannot register the key: {type(exc).__name__}") from exc
@@ -67,26 +74,47 @@ def _register(conn: psycopg.Connection[Any], digest: str, principal: str, roles:
     return bool(row[0])
 
 
-def rotate_key(dsn: str, principal: str, grace: str) -> str:
+def rotate_key(
+    dsn: str,
+    principal: str,
+    grace: str,
+    expires_in: str | None = None,
+    roles: list[str] | None = None,
+) -> str:
     """Issue a new key for ``principal`` and let its other active keys expire after ``grace``.
+
+    The new key keeps the lifetime of the principal's newest active key unless ``expires_in``
+    is given, and takes the roles shared by the principal's active keys unless ``roles`` is given.
 
     Returns:
         The new plaintext key (shown once by the caller).
 
     Raises:
-        SystemExit: Code 2 for a bad grace, a principal without an active key, or a database
-            that cannot be reached.
+        SystemExit: Code 2 for a bad grace or expiry, empty roles, a principal without an active
+            key, active keys with different roles (and no ``roles``), or an unreachable database.
     """
     try:
         delta = parse_duration(grace)
     except ValueError as exc:
         raise _fail(f"--grace: {exc}") from exc
     try:
+        lifetime = parse_duration(expires_in) if expires_in is not None else None
+    except ValueError as exc:
+        raise _fail(f"--expires-in: {exc}") from exc
+    if roles is not None and not roles:
+        raise _fail("--roles must not be empty")
+    try:
         with connect(dsn) as conn:
-            row = conn.execute("SELECT core.rotate_api_key(%s, %s)", (principal, delta)).fetchone()
+            row = conn.execute(
+                "SELECT core.rotate_api_key(%s, %s, %s, %s)", (principal, delta, lifetime, roles)
+            ).fetchone()
             conn.commit()
     except psycopg.errors.NoDataFound as exc:
         raise _fail(f"principal {principal!r} has no active key to rotate") from exc
+    except psycopg.errors.InvalidParameterValue as exc:
+        raise _fail(
+            f"the active keys of principal {principal!r} have different roles; pass --roles"
+        ) from exc
     except psycopg.Error as exc:
         raise _fail(f"cannot rotate the key: {type(exc).__name__}") from exc
     assert row is not None
