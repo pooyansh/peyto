@@ -17,3 +17,4 @@ wheels/
 .mypy_cache/
 .ruff_cache/
 .hypothesis/
+secrets/
