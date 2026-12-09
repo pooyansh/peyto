@@ -183,7 +183,7 @@ platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to 
 | `--api`, `PEYTO_SCHEDULER_API` | API URL (compose: `http://api:8000`) |
 | `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_FILE` | where the key comes from |
 | `--tick`, `PEYTO_SCHEDULER_TICK` | seconds between ticks (default `60s`) |
-| `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`) |
+| `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`); must be at least `--tick` |
 | `--state`, `PEYTO_SCHEDULER_STATE` | the last-fired JSON file (optional) |
 | `--once` | run one tick and exit (exit 1 if the API was unreachable) |
 | `--backfill SPEC --start T --end T [--rule NAME]` | one chain per grid period of `SPEC` in `[start, end)` through `/v1/specs/{name}/origins`; `--rule` picks the `on: period` rule when a spec has several |
@@ -215,7 +215,10 @@ collapses, but there is no reason to.
 
 **Prefect profile.** `docker compose --profile prefect up -d prefect-server prefect-scheduler`
 (Prefect 3.9.6, `prefecthq/prefect:3.9.6-python3.12` for the server; the UI is on
-http://localhost:4200). Stop the built-in `scheduler` first (`docker compose stop scheduler`).
+http://localhost:4200). Set `PEYTO_SCHEDULER_MODE=prefect` (in `.env` or the shell) before
+starting: the built-in `scheduler` then exits without firing anything and `prefect-scheduler`
+refuses to start without it, so the two never run together (otherwise every chain is fired twice).
+Outside Compose, do not run `peyto-scheduler` next to Prefect, or set the same variable.
 `prefect-scheduler` is the platform Dockerfile built with the `prefect` extra
 (`PEYTO_EXTRAS` build argument; the platform image has no Prefect and never imports it). It uses
 the same key as the built-in scheduler (`PEYTO_SCHEDULER_KEY` or the key file in the
@@ -245,11 +248,11 @@ attempt that ends without finishing (a deferral, a lost lease) emits `ABORT`. Th
 
 Marquez is always on in the compose stack: `marquez` (`marquezproject/marquez:${MARQUEZ_VERSION}`,
 default 0.51.1) on its own Postgres `marquez-db`, never the platform one. `api`, `worker-exp`,
-`worker-inf` and `monitor` wait for its healthcheck (the admin port, 5001, inside the network) and
-send events to `http://marquez:5000`. Open `http://localhost:5002/api/v1/namespaces` for the API;
-`docker compose --profile lineage-ui up -d` adds the UI on `http://localhost:3000`. Marquez names a
-job that has a `parent` facet `<parent job>.<job>`, so a train job appears as
-`<spec>.backtest.<spec>.train`.
+`worker-inf` and `monitor` start after Marquez has started, never after it is healthy (lineage never
+blocks startup; a failed delivery is counted and dropped), and send events to `http://marquez:5000`. Open `http://localhost:5002/api/v1/namespaces` for the API;
+`docker compose --profile lineage-ui up -d` adds the UI on `http://localhost:3000`. Events carry no
+`parent` facet (Marquez would rename the job after its parent), so every job is `<spec>.<kind>`;
+a train run reads the `forecast.backtests` dataset the backtest writes.
 
 Configuration is environment only:
 
