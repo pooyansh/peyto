@@ -185,7 +185,7 @@ def test_concurrent_get_sees_consistent_snapshot(env: Env) -> None:
     errors: list[str] = []
 
     def reader() -> None:
-        while not stop.is_set():
+        while not stop.wait(0.0005):  # yield the GIL: a bare spin starves the refreshing thread
             try:
                 champ = cache.get(SPEC)
                 again = cache.get(SPEC, champ.version)
