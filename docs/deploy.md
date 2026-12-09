@@ -345,6 +345,25 @@ up after that time or on the next start.
 Every `peyto-*` command resolves its secrets first. If one cannot be resolved it prints the
 variable name (never the value) to stderr and exits with code 2.
 
+## Role passwords
+
+`peyto-migrate ... --set-passwords ROLE [ROLE ...]` runs `ALTER ROLE ROLE PASSWORD ...` after the
+migrations, in one transaction, for each listed role. The password of `ROLE` comes from
+`PEYTO_ROLE_PASSWORD_<ROLE in upper case>`, so `PEYTO_ROLE_PASSWORD_API_ROLE_FILE=/run/secrets/x`
+works. A listed role without a variable, or a role that does not exist, exits 2 before anything
+changes; the message names the role and the variable and never a password. Run it once per
+cluster with that cluster's roles:
+
+- app database: `api_role exp_role inf_role monitor_role serve_role console_role mlflow_role`
+- features database: `feature_reader feature_loader feast feast_worker feast_serve`
+
+`mlflow_role` is the login MLflow uses on its own `mlflow` database (it owns that database; it has
+no access to the application database). Tables a stack created earlier as the superuser keep their
+owner.
+
+`POSTGRES_PASSWORD` and `POSTGRES_PASSWORD_FILE` only take effect on a fresh data volume, as does
+`deploy/postgres-init.sql`. On an existing volume change the superuser password with `ALTER ROLE`.
+
 ## Production
 
 The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.

@@ -9,11 +9,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg import sql
 
 from peyto.config.secrets import resolve_or_exit
 
@@ -27,6 +29,7 @@ DSN_ENV_BY_ALIAS = {
     "migrations": "PEYTO_MIGRATE_APP_DSN",
     "features": "PEYTO_MIGRATE_FEATURES_DSN",
 }
+ROLE_NAME = re.compile(r"[a-z_][a-z0-9_]*")
 LOCK_KEY = 0x7065_7974  # advisory lock: concurrent migrators on one database serialize
 
 TRACKING_DDL = """
@@ -98,6 +101,51 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
     return 0
 
 
+def password_var(role: str) -> str:
+    """Name of the variable holding the password of ``role``."""
+    return f"PEYTO_ROLE_PASSWORD_{role.upper()}"
+
+
+def read_passwords(roles: list[str]) -> dict[str, str]:
+    """The password of each role from its environment variable.
+
+    Raises:
+        ValueError: A role name is malformed or its variable is missing or empty. The message
+            names the role and the variable, never a value.
+    """
+    passwords: dict[str, str] = {}
+    for role in roles:
+        if not ROLE_NAME.fullmatch(role):
+            raise ValueError(f"invalid role name {role!r}")
+        value = os.environ.get(password_var(role))
+        if not value:
+            raise ValueError(f"no password for role {role}: set {password_var(role)}")
+        passwords[role] = value
+    return passwords
+
+
+def set_passwords(conn: psycopg.Connection[Any], passwords: dict[str, str]) -> int:
+    """``ALTER ROLE ... PASSWORD`` for every role in one transaction; returns an exit code.
+
+    Never prints a password. A role that does not exist exits 2 before anything changes.
+    """
+    found = conn.execute(
+        "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (list(passwords),)
+    ).fetchall()
+    missing = sorted(set(passwords) - {row[0] for row in found})
+    if missing:
+        print(f"peyto-migrate: bad config: no such role: {', '.join(missing)}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    with conn.transaction():
+        for role, password in passwords.items():
+            stmt = sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+            conn.execute(stmt)
+    print(f"peyto-migrate: set passwords for {', '.join(passwords)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point; returns 0 ok, 1 failed file, 2 bad config, 3 checksum mismatch."""
     resolve_or_exit()
@@ -106,10 +154,22 @@ def main(argv: list[str] | None = None) -> int:
         "--dsn", help="database DSN; default $PEYTO_MIGRATE_APP_DSN or $PEYTO_MIGRATE_FEATURES_DSN"
     )
     parser.add_argument("--dir", required=True, dest="directory")
+    parser.add_argument(
+        "--set-passwords",
+        nargs="+",
+        metavar="ROLE",
+        default=[],
+        help="after migrating, ALTER ROLE each ROLE from $PEYTO_ROLE_PASSWORD_<ROLE> (also _FILE)",
+    )
     args = parser.parse_args(argv)
     dsn = args.dsn or os.environ.get(DSN_ENV_BY_ALIAS.get(args.directory, ""))
     if not dsn:
         parser.error("--dsn is required (or set the DSN variable for --dir migrations|features)")
+    try:
+        passwords = read_passwords(args.set_passwords)
+    except ValueError as exc:
+        print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     try:
         directory = resolve_dir(args.directory)
         conn = psycopg.connect(dsn, autocommit=True)
@@ -118,7 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD_CONFIG
     try:
         with conn:
-            return apply_directory(conn, directory)
+            code = apply_directory(conn, directory)
+            return code if code or not passwords else set_passwords(conn, passwords)
     except psycopg.Error as exc:
         print(f"peyto-migrate: failed: {exc}", file=sys.stderr)
         return EXIT_FAILED
