@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
-from api_job_support import register_model, worker_ctx
+from api_job_support import lineage_events, register_model, worker_ctx
 from test_worker_handlers import (
     DATASET,
     ORIGIN,
@@ -40,19 +39,9 @@ def env(
     return _make_env(db, postgres_container, tmp_path, insert_job)
 
 
-@pytest.fixture
-def lineage_dir(tmp_path: Path) -> Path:
-    return tmp_path / "lineage"
-
-
 def _run(env: Env, queue: str, user: str, lineage_dir: Path) -> None:
     ctx = dataclasses.replace(env.ctx(user), lineage=FileEmitter(lineage_dir, "test-ns"))
     assert run_once(ctx, queue)
-
-
-def _events(lineage_dir: Path) -> list[dict[str, Any]]:
-    path = lineage_dir / EVENTS_FILE
-    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
 
 
 def _by_job(events: list[dict[str, Any]], job: str) -> dict[str, dict[str, Any]]:
@@ -74,7 +63,7 @@ def test_backtest_train_predict_each_emit_start_and_complete_under_their_run_id(
     _run(env, "inference", "inf_role", lineage_dir)
     assert env.row(predict)["state"] == "SUCCEEDED"
 
-    events = _events(lineage_dir)
+    events = lineage_events(lineage_dir)
     for job_id, kind in ((backtest, "backtest"), (train, "train"), (predict, "predict")):
         pair = _by_job(events, f"{env.spec}.{kind}")
         assert set(pair) == {"START", "COMPLETE"}, kind
@@ -94,7 +83,7 @@ def test_train_run_has_the_backtest_run_as_parent_and_outputs_the_model_version(
     env.job(kind="train", queue="experiment", depends_on=[backtest])
     _run(env, "experiment", "exp_role", lineage_dir)
 
-    train = _by_job(_events(lineage_dir), f"{env.spec}.train")
+    train = _by_job(lineage_events(lineage_dir), f"{env.spec}.train")
     parent = train["START"]["run"]["facets"]["parent"]
     assert parent["run"]["runId"] == _run_id(env, backtest)
     assert parent["job"]["name"] == f"{env.spec}.backtest"
@@ -113,7 +102,7 @@ def test_predict_names_the_forecasts_dataset_the_model_and_the_feature_views(
     env.job(kind="predict", queue="inference", model_version=1)
     _run(env, "inference", "inf_role", lineage_dir)
 
-    done = _by_job(_events(lineage_dir), f"{env.spec}.predict")["COMPLETE"]
+    done = _by_job(lineage_events(lineage_dir), f"{env.spec}.predict")["COMPLETE"]
     assert [(o["namespace"], o["name"]) for o in done["outputs"]] == [
         ("postgres://postgres:5432", "forecast_app.forecast.forecasts")
     ]
@@ -155,7 +144,7 @@ def test_a_failing_job_emits_fail_with_the_error(env: Env, lineage_dir: Path) ->
     job = env.job(kind="predict", queue="inference")  # no pin and no champion to resolve
     _run(env, "inference", "inf_role", lineage_dir)
 
-    events = _by_job(_events(lineage_dir), f"{env.spec}.predict")
+    events = _by_job(lineage_events(lineage_dir), f"{env.spec}.predict")
     assert set(events) == {"START", "FAIL"}
     assert events["FAIL"]["run"]["runId"] == _run_id(env, job)
     message = events["FAIL"]["run"]["facets"]["errorMessage"]["message"]
@@ -174,7 +163,7 @@ def test_a_deferred_attempt_is_aborted_and_the_retry_has_its_own_run_id(
     _run(env, "inference", "inf_role", lineage_dir)
     assert env.row(job)["state"] == "PENDING"
 
-    events = _events(lineage_dir)
+    events = lineage_events(lineage_dir)
     assert [e["eventType"] for e in events] == ["START", "ABORT"]
     assert events[1]["run"]["runId"] == events[0]["run"]["runId"] == _run_id(env, job)
 
@@ -191,7 +180,7 @@ def test_an_unfinished_handler_error_is_a_fail_event(
     env.job(kind="evaluate", queue="monitoring")
     _run(env, "monitoring", "monitor_role", lineage_dir)
 
-    events = _by_job(_events(lineage_dir), f"{env.spec}.evaluate")
+    events = _by_job(lineage_events(lineage_dir), f"{env.spec}.evaluate")
     assert set(events) == {"START", "FAIL"}
     assert "ValueError: bad input" in events["FAIL"]["run"]["facets"]["errorMessage"]["message"]
 
@@ -201,7 +190,7 @@ def test_materialize_without_a_spec_emits_under_the_platform_name(
 ) -> None:
     env.job(kind="materialize", queue="experiment", spec_name=None, spec_version=None, origin=None)
     _run(env, "experiment", "exp_role", lineage_dir)
-    events = _by_job(_events(lineage_dir), "platform.materialize")
+    events = _by_job(lineage_events(lineage_dir), "platform.materialize")
     assert set(events) == {"START", "COMPLETE"}
 
 
@@ -263,7 +252,7 @@ def test_mlflow_platform_run_id_tag_equals_core_runs_id_and_the_openlineage_run_
     client = registry._client  # type: ignore[attr-defined]
     mlflow_run = client.get_run(client.get_model_version(env.spec, "1").run_id)
     assert mlflow_run.data.tags["platform_run_id"] == core_run_id
-    start = _by_job(_events(lineage_dir), f"{env.spec}.train")["START"]
+    start = _by_job(lineage_events(lineage_dir), f"{env.spec}.train")["START"]
     assert start["run"]["runId"] == core_run_id
 
 
@@ -274,7 +263,7 @@ def test_unpinned_official_predict_reports_the_champion_it_resolved(
     env.job(kind="predict", queue="inference")  # no pin: the worker resolves @champion (I-25)
     _run(env, "inference", "inf_role", lineage_dir)
 
-    done = _by_job(_events(lineage_dir), f"{env.spec}.predict")["COMPLETE"]
+    done = _by_job(lineage_events(lineage_dir), f"{env.spec}.predict")["COMPLETE"]
     inputs = {(i["namespace"], i["name"]) for i in done["inputs"]}
     assert ("mlflow://mlflow:5000", f"models/{env.spec}/versions/{version}") in inputs
     facets = done["run"]["facets"]

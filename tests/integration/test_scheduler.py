@@ -9,17 +9,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings, make_key  # noqa: F401
-from api_job_support import spec_content
+from api_job_support import simulate_ticks, spec_content
 
 from peyto.scheduler import ApiClient, FireState
-from peyto.scheduler.plan import Schedule
+from peyto.scheduler.client import ScheduleSnapshot
 from peyto.scheduler.tick import BackfillError, TickReport, backfill, run_tick
 
 pytestmark = pytest.mark.integration
 
 Db = dict[str, psycopg.Connection[Any]]
 CATCH_UP = timedelta(hours=2)
-MINUTE = timedelta(minutes=1)
 # 10-minute grid, 1h lag: instants 13:10, 13:20, 13:30 map to origins 12:00, 12:10, 12:20.
 START = datetime(2026, 12, 7, 13, 5, tzinfo=UTC)
 END = START + timedelta(minutes=30)
@@ -30,8 +29,8 @@ class ScopedClient(ApiClient):
 
     spec: str = ""
 
-    def schedules(self) -> list[Schedule]:
-        return [s for s in super().schedules() if s.spec == self.spec]
+    def schedules(self, spec: str | None = None) -> ScheduleSnapshot:
+        return super().schedules(spec or self.spec)
 
 
 def _register(client: Any, runs: list[dict[str, Any]], retrain: Any = None) -> str:
@@ -75,17 +74,7 @@ def _chains(db: Db, spec: str) -> list[tuple[Any, ...]]:
 
 
 def _simulate(client: ApiClient, state: FireState, start: datetime, end: datetime) -> TickReport:
-    """Tick every simulated minute in (start, end]."""
-    total = TickReport()
-    now = start
-    while now < end:
-        now += MINUTE
-        report = run_tick(client, state, now, CATCH_UP)
-        total.created += report.created
-        total.collapsed += report.collapsed
-        total.rejected += report.rejected
-        total.superseded += report.superseded
-    return total
+    return simulate_ticks(client, state, start, end, CATCH_UP)
 
 
 def test_ten_minute_spec_over_thirty_simulated_minutes_gives_three_chains(

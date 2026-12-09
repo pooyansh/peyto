@@ -9,7 +9,6 @@ the promotion has its event.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +18,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings, make_key  # noqa: F401
-from api_job_support import AT
+from api_job_support import AT, lineage_events, simulate_ticks
 from test_e2e_slice import (
     CASES,
     DATASETS,
@@ -36,15 +35,14 @@ from testcontainers.community.postgres import PostgresContainer
 
 from peyto.features.postgres import PostgresFeatureSource
 from peyto.jobqueue.chains import create_chain
-from peyto.lineage.emitters import EVENTS_FILE, FileEmitter
+from peyto.lineage.emitters import FileEmitter
 from peyto.lineage.promotion import promotion_hook
 from peyto.promotion import service
 from peyto.promotion.evidence import assemble_evidence
 from peyto.promotion.gate import evaluate as gate_evaluate
 from peyto.registry import FilesystemRegistry
 from peyto.scheduler import ApiClient, FireState
-from peyto.scheduler.plan import Schedule
-from peyto.scheduler.tick import run_tick
+from peyto.scheduler.client import ScheduleSnapshot
 from peyto.specs.model import ForecastSpec
 from peyto.testing.calendars import MARKET_HOLIDAYS, weekdays
 from peyto.timegrid import last_complete
@@ -80,8 +78,8 @@ class ScopedClient(ApiClient):
 
     spec: str = ""
 
-    def schedules(self) -> list[Schedule]:
-        return [s for s in super().schedules() if s.spec == self.spec]
+    def schedules(self, spec: str | None = None) -> ScheduleSnapshot:
+        return super().schedules(spec or self.spec)
 
 
 @dataclass
@@ -101,8 +99,7 @@ class Run:
         return done
 
     def events(self) -> list[dict[str, Any]]:
-        path = self.lineage_dir / EVENTS_FILE
-        return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        return lineage_events(self.lineage_dir)
 
 
 @pytest.fixture(params=CASES, ids=lambda c: c.id)
@@ -182,15 +179,9 @@ def _simulate(run: Run) -> tuple[int, int]:
     start, end, step = run.window
     state = FireState()
     state.advance((run.sl.name, "tick"), start)
-    created = collapsed = 0
-    now = start
-    while now < end:
-        now += step
-        report = run_tick(run.scheduler, state, now, step * 2)
-        created += report.created
-        collapsed += report.collapsed
-        assert report.rejected == 0 and not report.unavailable
-    return created, collapsed
+    report = simulate_ticks(run.scheduler, state, start, end, step * 2, step)
+    assert report.rejected == 0 and not report.unavailable
+    return report.created, report.collapsed
 
 
 def test_scheduled_chains_run_to_published_with_complete_lineage(run: Run) -> None:
