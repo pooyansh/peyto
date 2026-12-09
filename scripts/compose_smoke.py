@@ -298,7 +298,9 @@ def load_observations(project: str, report: Report) -> str:
     return origin
 
 
-def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float) -> None:
+def run_flow(
+    project: str, report: Report, urls: dict[str, str], namespace: str, timeout: float
+) -> None:
     """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
     api = Api(urls["api"])
     tag = secrets.token_hex(3)
@@ -350,6 +352,9 @@ def run_flow(project: str, report: Report, urls: dict[str, str], timeout: float)
     report.record("api", True, f"published forecast read: {len(published)} rows at {origin}")
     check_serve(report, urls["serve"], viewer, published, origin, timeout)
     check_console(report, urls["console"])
+    # Before the scheduler fires its own chains: their refused (already published) predicts end
+    # ABORTED and would replace the smoke chain's COMPLETED run as the job's latest run.
+    check_lineage(report, urls["marquez"], namespace, timeout)
     check_scheduler(project, report, tag, timeout)
 
 
@@ -536,14 +541,14 @@ def main() -> int:
         check_http(report, probe, "mlflow", f"{urls['mlflow']}/health", expect="OK")
         check_http(report, probe, "marquez", f"{urls['marquez']}/api/v1/namespaces")
         for path in ("healthz", "readyz"):
-            wait_for(
-                lambda p=path: None if http_status(probe, f"{urls['api']}/{p}")[0] == 200 else p,
-                f"api /{path}",
-                timeout,
-            )
+            api_url = f"{urls['api']}/{path}"
+
+            def api_ready(url: str = api_url, name: str = path) -> str | None:
+                return None if http_status(probe, url)[0] == 200 else name
+
+            wait_for(api_ready, f"api /{path}", timeout)
             report.record("api", True, f"GET /{path} -> 200")
-        run_flow(project, report, urls, timeout)
-        check_lineage(report, urls["marquez"], namespace, timeout)
+        run_flow(project, report, urls, namespace, timeout)
     except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
         print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
         report.record("api", False, f"aborted: {exc}"[:300])

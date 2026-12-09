@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -127,7 +128,7 @@ def test_scheduler_only_talks_to_the_api_with_its_own_key(
     assert env["PEYTO_SCHEDULER_KEY"].startswith("${PEYTO_SCHEDULER_KEY")
     key_file = command[command.index("--key-file") + 1]
     assert any(str(v).endswith(key_file.rsplit("/", 1)[0]) for v in scheduler["volumes"])
-    assert scheduler["depends_on"]["api"]["condition"] == "service_started"
+    assert scheduler["depends_on"]["api"]["condition"] == "service_healthy"
 
 
 def test_only_serve_the_lineage_ui_and_prefect_are_opt_in_through_compose_profiles(
@@ -263,3 +264,65 @@ def test_marquez_config_reads_every_env_name_compose_sets() -> None:
         if name != "MARQUEZ_CONFIG":  # read by the image's entrypoint, not the config
             assert f"${{{name}:-" in config, name
     assert yaml.safe_load(config)["search"] == {"enabled": False}
+
+
+HEALTH_PATHS = {
+    "api": ("8000", "/healthz"),
+    "serve": ("8001", "/healthz"),
+    "console": ("8002", "/healthz"),
+    "mlflow": ("5000", "/health"),
+}
+
+
+@pytest.mark.parametrize(("name", "target"), sorted(HEALTH_PATHS.items()))
+def test_long_running_services_have_a_python_healthcheck_on_their_own_port(
+    services: dict[str, dict[str, Any]], name: str, target: tuple[str, str]
+) -> None:
+    test = services[name]["healthcheck"]["test"]
+    assert test[:3] == ["CMD", "python", "-c"]
+    assert f"localhost:{target[0]}{target[1]}" in test[3]
+
+
+@pytest.mark.parametrize("name", ["api", "worker-exp", "worker-inf", "monitor", "serve"])
+def test_services_that_use_the_registry_wait_for_a_healthy_mlflow(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    assert services[name]["depends_on"]["mlflow"]["condition"] == "service_healthy"
+
+
+def test_mlflow_is_built_from_its_own_dockerfile_and_installs_nothing_at_start(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    mlflow = services["mlflow"]
+    assert mlflow["build"]["context"] == "./deploy/mlflow"
+    assert "pip" not in " ".join(mlflow["command"])
+    dockerfile = (ROOT / "deploy" / "mlflow" / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG MLFLOW_VERSION=3.18.0" in dockerfile
+    assert "psycopg2-binary" in dockerfile and "boto3" in dockerfile
+    assert "peyto.localhost" in " ".join(mlflow["command"])
+
+
+def test_the_pinned_mlflow_server_matches_the_locked_client() -> None:
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert 'name = "mlflow"\nversion = "3.18.0"' in lock
+
+
+def test_serve_gives_up_after_a_bounded_number_of_restarts(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    assert services["serve"]["restart"] == "on-failure:5"
+
+
+def _interpolate(value: str) -> str:
+    """Resolve ``${NAME:-default}`` as compose does with nothing set in the shell or .env."""
+    return re.sub(r"\$\{[A-Za-z_0-9]+:?-([^}]*)\}", r"\1", value)
+
+
+@pytest.mark.parametrize("name", ["scheduler", "prefect-scheduler"])
+def test_scheduler_environment_passes_apply_secrets(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    from peyto.config.secrets import apply_secrets
+
+    env = {k: _interpolate(v) for k, v in _env(services[name]).items()}
+    apply_secrets(env)  # must not raise: no name is set both plainly and through _FILE/_SECRET

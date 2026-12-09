@@ -8,13 +8,27 @@ optional and starts only with `--profile serve` (see Online serving); the Marque
 (:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
 differs.
 
+`mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
+and `boto3`), so nothing is installed when the container starts; keep its `MLFLOW_VERSION` equal to
+the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
+MLflow's `/health`) that use the image's own Python, and the services that need MLflow or the API
+wait for them to be healthy. `serve` restarts at most five times on failure, so a missing
+`PEYTO_SERVE_SPECS` does not loop forever. Nothing in the peyto apps checks the `Host` header; only
+MLflow does (`--allowed-hosts`, which includes `peyto.localhost` for the reverse proxy).
+
+Worker work directories (`PEYTO_WORKDIR`) are scratch space only: handlers write nothing outside
+that directory and the model registry, so a worker container can be recreated at any time.
+
 ## Migrations
 
-`peyto-migrate --dsn DSN --dir migrations|features|PATH` applies `*.sql` in sorted order, one
+`peyto-migrate [--dsn DSN] --dir migrations|features|PATH` applies `*.sql` in sorted order, one
 transaction per file, and records name and sha256 in `public.peyto_schema_migrations`. It is
 safe to re-run. If an already applied file was edited it exits 3 and applies nothing further:
 add a new migration instead. Exit codes: 0 ok, 1 a file failed, 2 bad config, 3 checksum changed.
 The `migrate` service uses a superuser DSN for both databases; run it before upgrading services.
+Without `--dsn`, `--dir migrations` reads `PEYTO_MIGRATE_APP_DSN` and `--dir features` reads
+`PEYTO_MIGRATE_FEATURES_DSN`, after secrets are resolved, so either can be given as `..._DSN_FILE`
+or `..._DSN_SECRET`. A `PATH` directory needs `--dsn`.
 
 ## One DSN per component (STO-3)
 
@@ -55,6 +69,21 @@ before the end of the last run and re-upserts the latest value per key. A loader
 set `event_timestamp` no older than its commit time minus that overlap, or the row never reaches
 the online store.
 
+## Loading observations (peyto-load)
+
+`peyto-load --dataset D --file obs.parquet|obs.csv --loaded-at T [--target postgres|feast]` loads
+observations as `feature_loader` through `PEYTO_FEATURES_LOADER_DSN` (also `_FILE`/`_SECRET`). It
+wraps `load_observations` (target `postgres`, table `features.observations`, keyed by the dataset)
+and `load_feast_observations` (target `feast`, table `features.target_values`, which has no
+dataset: `--dataset` is ignored there). The target defaults to `PEYTO_FEATURE_SOURCE`, else
+`postgres`. The command exits 2 on a bad file or configuration; the load is one transaction.
+
+The ingestion contract: columns `series_id` (text), `ds` (the period start; timestamps without a
+zone are UTC) and `y` (numeric), none empty, and optionally `event_timestamp`, the time the value
+became known. Rows without one get `--loaded-at` (ISO-8601, naive means UTC). A series may not
+repeat a `ds` with the same knowledge time; a correction is a row with a later one. For the Feast
+target, keep the knowledge time within `PEYTO_MATERIALIZE_OVERLAP` of the commit time (see above).
+
 ## Online serving (serve, :8001)
 
 `peyto-serve` answers `POST /v1/online/forecast` with the registry's `@champion` and the
@@ -64,7 +93,7 @@ that sets `model_version` needs the `modeler` role). Settings:
 | Variable | Meaning |
 |---|---|
 | `PEYTO_SERVE_DSN` | platform Postgres as `serve_role` (reads keys, specs, calendars and forecasts; inserts `forecast.online_requests`, nothing else) |
-| `PEYTO_SERVE_SPECS` | comma-separated spec names to serve (required; the compose file passes it through from the environment) |
+| `PEYTO_SERVE_SPECS` | comma-separated spec names to serve, or `*` for every stored spec (required; the compose file passes it through from the environment) |
 | `PEYTO_SERVE_PRELOAD` | `spec=version` pairs to keep loaded besides the champion and the previous champion |
 | `PEYTO_SERVE_MAX_SERIES` | most series per request, default 100 (413 above it) |
 | `PEYTO_SERVE_REFRESH_SECONDS` | how often aliases are re-resolved and specs reloaded, default 60 |
@@ -77,6 +106,12 @@ atomically after a refresh, so a champion promoted while it runs is served withi
 every served spec has a champion loaded and the online store answers; `GET /healthz` is
 liveness. Online answers need a fresh `target_recent`: the `materialize` step rebuilds it every
 period, and a request whose history ends before the origin is 409 unless `allow_stale` is set.
+
+With `PEYTO_SERVE_SPECS=*` serve lists `core.specs` at every refresh and serves each stored spec.
+A spec stored after a refresh is unknown (404) until the next one, and a spec that has no
+champion yet answers 503 without making `/readyz` fail. In both modes a spec that is added or
+promoted shows up and `/readyz` reflects it with a lag of up to one `PEYTO_SERVE_REFRESH_SECONDS`
+(default 60 s).
 
 serve is under the compose profile `serve`: a plain `docker compose up` does not start it (it
 exits with status 2 without `PEYTO_SERVE_SPECS`). Start the stack with it using
@@ -104,7 +139,7 @@ ends the process (exit 1) so the supervisor restarts it; alert state lives in Po
 | `PEYTO_MONITOR_DSN` | platform Postgres as `monitor_role` (required) |
 | `PEYTO_MONITOR_API_DSN` | platform Postgres as `api_role`; creates decay retrain chains and promotes. Unset: decay retrain is off |
 | `PEYTO_AUTO_PROMOTION` | default `1`. `0`, `false`, `no` or `off` makes `promotion: auto` rules behave like `approve` |
-| `PEYTO_ALERT_WEBHOOK` | the webhook url `deploy/monitoring.yaml` posts to; empty: alerts are only recorded |
+| `PEYTO_ALERT_WEBHOOK` | the webhook url `deploy/monitoring.yaml` posts to; empty: alerts are only recorded. The url is a secret: use `PEYTO_ALERT_WEBHOOK_FILE` or `PEYTO_ALERT_WEBHOOK_SECRET` so it never shows in `docker compose config` |
 | `PEYTO_FEATURE_SOURCE`, `FEAST_PG_*` | the offline history for evaluate and the skew check (`feast_worker`) |
 | `PEYTO_MONITOR_ONLINE_USER` | Feast login for the skew check's online reads, default `feast_serve` (SELECT only); the check runs only with `PEYTO_FEATURE_SOURCE=feast` |
 | `PEYTO_REGISTRY`, `MLFLOW_TRACKING_URI` | the registry; auto-promotion moves its aliases |
@@ -175,13 +210,14 @@ docker compose exec api peyto-api create-key --principal scheduler --roles servi
 
 The file is re-read on every tick, so no restart is needed; until a key exists the scheduler
 stays up and idle. Alternatively set `PEYTO_SCHEDULER_KEY` (for example in `.env`), which takes
-precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_FILE` at a secret mounted by your
-platform. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
+precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_PATH` at a secret mounted by your
+platform. The variable is `_PATH`, not `_FILE`, on purpose: `NAME_FILE` variables are resolved once
+at start (see Secrets) and the scheduler needs to re-read this one. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
 
 | Variable or option | Meaning |
 |---|---|
 | `--api`, `PEYTO_SCHEDULER_API` | API URL (compose: `http://api:8000`) |
-| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_FILE` | where the key comes from |
+| `--key-env` (default `PEYTO_SCHEDULER_KEY`), `--key-file`, `PEYTO_SCHEDULER_KEY_PATH` | where the key comes from |
 | `--tick`, `PEYTO_SCHEDULER_TICK` | seconds between ticks (default `60s`) |
 | `--catch-up`, `PEYTO_SCHEDULER_CATCH_UP` | how far back a missed instant is still fired (default `1h`); must be at least `--tick` |
 | `--state`, `PEYTO_SCHEDULER_STATE` | the last-fired JSON file (optional) |
@@ -309,6 +345,10 @@ neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMO
 (`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
 ports.
 
+## Generating secrets
+
+`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key (`pk_` plus 64 hex characters), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
+
 ## Retrying a failed official predict
 
 Submitting the same official run again (`POST /v1/runs` with `kind: predict` and the same spec and
@@ -316,6 +356,80 @@ origin, as `service` or `admin`) resets the job when it is `FAILED` or `CANCELLE
 state back to `PENDING`, a fresh retry budget, and `"reset": true` in the response. A job that is
 `PENDING`, `RUNNING` or `SUCCEEDED` is returned unchanged with `"reset": false`. Resending the chain
 through `POST /v1/chains` does the same for every failed step of the chain.
+
+## Secrets
+
+Any `PEYTO_*` or `FEAST_*` variable `X` can be given as `X_FILE=/path` or `X_SECRET=ref` instead
+of a plain value. With `X_FILE` the service reads the file at start and strips one trailing
+newline. With `X_SECRET` it asks the backend chosen by `PEYTO_SECRETS` for `ref`. Setting `X`
+together with `X_FILE` or `X_SECRET`, or both suffixes, stops the service with an error that names
+`X`. Other variables ending in `_FILE`, such as `AWS_SHARED_CREDENTIALS_FILE`, are left alone;
+`PEYTO_SECRETS_PREFIXES` adds more prefixes.
+
+`PEYTO_SECRETS` is one of:
+
+- `env` (default): `ref` is the name of another environment variable.
+- `file`: `ref` is a file name under `PEYTO_SECRETS_DIR` (default `/run/secrets`).
+- `aws`: AWS Secrets Manager. Install `peyto[secrets-aws]`; the region comes from `AWS_REGION`.
+- `azure`: Azure Key Vault. Install `peyto[secrets-azure]` and set `PEYTO_SECRETS_AZURE_VAULT_URL`.
+- `gcp`: GCP Secret Manager, latest version. Install `peyto[secrets-gcp]` and set
+  `PEYTO_SECRETS_GCP_PROJECT`.
+
+For the cloud backends `ref#key` reads a JSON secret and returns the value of `key`. Secrets are
+resolved once, when the process starts, and are not refreshed afterwards (there is no cache and no
+TTL): a rotated secret takes effect when the service is restarted.
+
+Every `peyto-*` command resolves its secrets first. If one cannot be resolved it prints the
+variable name (never the value) to stderr and exits with code 2.
+
+## Role passwords
+
+`peyto-migrate ... --set-passwords ROLE [ROLE ...]` runs `ALTER ROLE ROLE PASSWORD ...` after the
+migrations, in one transaction, for each listed role. The password of `ROLE` comes from
+`PEYTO_ROLE_PASSWORD_<ROLE in upper case>`, so `PEYTO_ROLE_PASSWORD_API_ROLE_FILE=/run/secrets/x`
+works. A listed role without a variable, or a role that does not exist, exits 2 before anything
+changes; the message names the role and the variable and never a password. Run it once per
+cluster with that cluster's roles:
+
+- app database: `api_role exp_role inf_role monitor_role serve_role console_role mlflow_role`
+- features database: `feature_reader feature_loader feast feast_worker feast_serve`
+
+`mlflow_role` is the login MLflow uses on its own `mlflow` database (it owns that database; it has
+no access to the application database). Tables a stack created earlier as the superuser keep their
+owner.
+
+`POSTGRES_PASSWORD` and `POSTGRES_PASSWORD_FILE` only take effect on a fresh data volume, as does
+`deploy/postgres-init.sql`. On an existing volume change the superuser password with `ALTER ROLE`.
+
+## First admin key
+
+`peyto-api bootstrap-key` registers the key in `PEYTO_BOOTSTRAP_KEY` (so `PEYTO_BOOTSTRAP_KEY_FILE`
+works) as an API key for `PEYTO_BOOTSTRAP_PRINCIPAL` (default `admin`) with the `admin` role, so a
+deployment can start with a key that came from its secrets. The value must be `pk_` followed by 64
+lowercase hex digits (what `create-key` issues; `openssl rand -hex 32` makes the digits). Only the
+sha256 is stored. It connects with `--dsn`, `PEYTO_BOOTSTRAP_DSN` or `PEYTO_MIGRATE_APP_DSN`,
+which must be a superuser: `core.register_api_key` is executable by no login role, so the API's own
+role cannot register a key of its choosing. Running it again with the same key is a no-op. A key
+that is already stored with other roles or a different principal, or that was revoked or has
+expired, exits 2 (an expired key needs a new bootstrap secret or a rotation), as
+does a missing or malformed value. The key is never printed.
+
+## Key expiry and rotation
+
+A key can have an `expires_at`; from then on the API and serve answer 401 for it, as for an
+unknown key (serve checks the expiry on every request, even for a principal it has cached).
+`POST /v1/keys` takes an optional `expires_in` such as `"24h"` or `"30d"` (positive, same format as
+the other durations) and returns the `expires_at`; without it the key does not expire.
+
+`peyto-api rotate-key --principal P --grace 24h [--expires-in 30d] [--roles R1,R2] [--dsn DSN]`
+(DSN default `PEYTO_API_DSN`) creates a new key for `P`, prints it once on stdout, and sets every
+other active key of `P` to expire after the grace period. An expiry that is already earlier is kept,
+so rotating twice never lengthens the old key's life. Both keys work during the grace period. The
+new key lives as long as the principal's newest active key was meant to (its `expires_at` minus
+`created_at`; no expiry if it had none) unless `--expires-in` sets another lifetime. Its roles are
+the ones shared by all active keys of `P`; if they differ, the command exits 2 naming the principal
+and you must pass `--roles` to say which roles the new key gets. A principal with no active key
+exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--roles`).
 
 ## Production
 

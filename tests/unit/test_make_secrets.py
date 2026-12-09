@@ -1,0 +1,172 @@
+"""Unit tests for scripts/make_secrets.py (formats, modes, idempotence, certificates)."""
+
+from __future__ import annotations
+
+import base64
+import re
+import stat
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
+import make_secrets as ms
+
+KEY_RE = re.compile(r"^pk_[0-9a-f]{64}$")
+COMPOSE_SERVICES = ("postgres", "feast-db", "marquez-db")
+
+
+@pytest.fixture
+def out(tmp_path: Path) -> Path:
+    target = tmp_path / "secrets"
+    ms.make_secrets(target)
+    return target
+
+
+def _snapshot(directory: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+
+def test_bootstrap_key_matches_api_key_format(out: Path) -> None:
+    assert KEY_RE.match((out / "bootstrap_admin_key").read_text())
+
+
+def test_cookie_secret_decodes_to_32_bytes(out: Path) -> None:
+    raw = (out / "oauth2_proxy_cookie_secret").read_text()
+    assert len(base64.urlsafe_b64decode(raw)) == 32
+
+
+def test_every_role_has_a_password_file(out: Path) -> None:
+    roles = (*ms.APP_ROLES, *ms.FEATURE_ROLES, "marquez_role")
+    for role in roles:
+        assert (out / f"role_password_{role}").read_text()
+    for name in ("postgres_password", "feast_db_password", "marquez_db_password"):
+        assert (out / name).read_text()
+
+
+@pytest.mark.parametrize(
+    ("name", "user", "host", "database"),
+    [
+        ("dsn_api", "api_role", "postgres", "forecast_app"),
+        ("dsn_exp", "exp_role", "postgres", "forecast_app"),
+        ("dsn_serve", "serve_role", "postgres", "forecast_app"),
+        ("dsn_console", "console_role", "postgres", "forecast_app"),
+        ("dsn_migrate_app", "postgres", "postgres", "forecast_app"),
+        ("dsn_migrate_features", "postgres", "feast-db", "peyto_features"),
+        ("dsn_features_loader", "feature_loader", "feast-db", "peyto_features"),
+    ],
+)
+def test_dsn_names_user_host_database_and_requires_ssl(
+    out: Path, name: str, user: str, host: str, database: str
+) -> None:
+    parts = urlsplit((out / name).read_text())
+    assert parts.scheme == "postgresql"
+    assert unquote(parts.username or "") == user
+    assert parts.hostname == host
+    assert parts.path == f"/{database}"
+    assert parse_qs(parts.query) == {"sslmode": ["require"]}
+
+
+def test_dsn_password_is_the_stored_url_encoded_password(out: Path) -> None:
+    (out / "role_password_api_role").write_text("p@ss/w:rd#1")
+    ms.make_secrets(out)
+    parts = urlsplit((out / "dsn_api").read_text())
+    assert unquote(parts.password or "") == "p@ss/w:rd#1"
+    assert parts.hostname == "postgres"
+
+
+def test_mlflow_dsn_uses_the_psycopg2_driver(out: Path) -> None:
+    assert (out / "dsn_mlflow_backend").read_text().startswith("postgresql+psycopg2://mlflow_role:")
+
+
+def test_minio_aws_credentials_file_matches_minio_root(out: Path) -> None:
+    text = (out / "minio_aws_credentials").read_text()
+    assert text.startswith("[default]\n")
+    assert f"aws_access_key_id = {(out / 'minio_root_user').read_text()}\n" in text
+    assert f"aws_secret_access_key = {(out / 'minio_root_password').read_text()}\n" in text
+
+
+@pytest.mark.parametrize("service", COMPOSE_SERVICES)
+def test_server_certificate_verifies_against_ca_with_service_sans(out: Path, service: str) -> None:
+    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+    cert = x509.load_pem_x509_certificate((out / f"{service}.crt").read_bytes())
+    cert.verify_directly_issued_by(ca)
+    ca_public = ca.public_key()
+    assert isinstance(ca_public, ec.EllipticCurvePublicKey)
+    sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert {service, "localhost"} <= set(sans.get_values_for_type(x509.DNSName))
+    assert (out / f"{service}.key").read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
+
+
+def test_files_are_0600_and_directory_is_0700(out: Path) -> None:
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
+    for path in out.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+
+
+def test_second_run_changes_nothing(out: Path) -> None:
+    before = _snapshot(out)
+    mtimes = {p.name: p.stat().st_mtime_ns for p in out.iterdir()}
+    report = ms.make_secrets(out)
+    assert report == []
+    assert _snapshot(out) == before
+    assert {p.name: p.stat().st_mtime_ns for p in out.iterdir()} == mtimes
+
+
+def test_force_rotates_everything(out: Path) -> None:
+    before = _snapshot(out)
+    ms.make_secrets(out, force=True)
+    after = _snapshot(out)
+    assert after.keys() == before.keys()
+    for name in ("postgres_password", "bootstrap_admin_key", "dex_client_secret", "ca.crt"):
+        assert after[name] != before[name]
+    assert after["dsn_api"] != before["dsn_api"]
+
+
+def test_missing_password_is_filled_in_and_dsn_follows(out: Path) -> None:
+    before = _snapshot(out)
+    (out / "role_password_serve_role").unlink()
+    ms.make_secrets(out)
+    after = _snapshot(out)
+    assert after["role_password_serve_role"] != b""
+    assert after["dsn_serve"] != before["dsn_serve"]
+    assert after["dsn_api"] == before["dsn_api"]
+
+
+def test_missing_server_certificate_is_reissued_under_the_same_ca(out: Path) -> None:
+    before = _snapshot(out)
+    (out / "feast-db.crt").unlink()
+    ms.make_secrets(out)
+    after = _snapshot(out)
+    assert after["ca.crt"] == before["ca.crt"]
+    assert after["postgres.crt"] == before["postgres.crt"]
+    ca = x509.load_pem_x509_certificate(after["ca.crt"])
+    x509.load_pem_x509_certificate(after["feast-db.crt"]).verify_directly_issued_by(ca)
+
+
+def test_missing_ca_reissues_every_server_certificate(out: Path) -> None:
+    (out / "ca.key").unlink()
+    ms.make_secrets(out)
+    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+    for service in COMPOSE_SERVICES:
+        x509.load_pem_x509_certificate(
+            (out / f"{service}.crt").read_bytes()
+        ).verify_directly_issued_by(ca)
+
+
+def test_cli_prints_file_names_but_no_secret_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "s"
+    assert ms.main(["--out", str(target)]) == 0
+    shown = capsys.readouterr().out
+    assert "bootstrap_admin_key" in shown
+    for path in target.iterdir():
+        content = path.read_text().strip()
+        if path.suffix not in {".crt", ".key"}:
+            assert content not in shown

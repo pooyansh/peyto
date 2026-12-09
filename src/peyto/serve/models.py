@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -90,6 +90,20 @@ def postgres_spec_loader(pool: ConnectionPool[Any]) -> SpecLoader:
     return load
 
 
+SpecLister = Callable[[], Sequence[str]]
+"""Names of every stored spec; used when the served specs are not listed explicitly."""
+
+
+def postgres_spec_lister(pool: ConnectionPool[Any]) -> SpecLister:
+    """Lister of every stored spec name through the pool (serve_role)."""
+
+    def names() -> Sequence[str]:
+        with pool.connection() as conn:
+            return [r[0] for r in conn.execute("SELECT name FROM core.specs ORDER BY name")]
+
+    return names
+
+
 class UnknownSpec(LookupError):
     """The spec is not one of the served specs (the API answers 404)."""
 
@@ -150,16 +164,24 @@ class ModelCache:
         *,
         loader: ModelLoader | None = None,
         preload: Mapping[str, int] | None = None,
+        spec_lister: SpecLister | None = None,
     ) -> None:
         self._registry = registry
         self._specs = specs
+        self._spec_lister = spec_lister
         self._spec_loader = spec_loader
         self._loader = loader if loader is not None else registry_loader(registry)
         self._preload = dict(preload or {})
         self._snapshot: _Snapshot = MappingProxyType({})
+        self._refreshed = False
+        self._listed = False
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def serves(self, spec: str) -> bool:
+        """True when ``spec`` is among the served specs (with a lister: as of the last refresh)."""
+        return spec in self._specs
 
     def get(self, spec: str, version: int | None = None) -> LoadedModel:
         """The loaded model for ``spec``; ``version=None`` means the champion.
@@ -179,7 +201,7 @@ class ModelCache:
             UnknownSpec: If ``spec`` is not served by this process.
             VersionNotServed: If the version (or a champion) is not loaded.
         """
-        if spec not in self._specs:
+        if not self.serves(spec):
             raise UnknownSpec(f"spec {spec!r} is not served; served: {list(self._specs)}")
         state = self._snapshot.get(spec)
         if state is None:
@@ -200,7 +222,14 @@ class ModelCache:
         return tuple(sorted(state.models)) if state else ()
 
     def ready(self) -> bool:
-        """True when every served spec has a champion loaded."""
+        """True when every served spec has a champion loaded.
+
+        With a spec lister, a stored spec without a champion yet does not block readiness (its
+        requests answer 503); the cache is ready once a refresh has listed the specs successfully
+        at least once.
+        """
+        if self._spec_lister is not None:
+            return self._refreshed and self._listed
         snapshot = self._snapshot
         return all(
             (state := snapshot.get(spec)) is not None
@@ -215,6 +244,7 @@ class ModelCache:
         A spec whose refresh fails (its spec, or its champion) keeps its previously served state.
         """
         with self._refresh_lock:
+            self._discover()
             old = self._snapshot
             new: dict[str, _SpecState] = {}
             for spec in self._specs:
@@ -222,6 +252,17 @@ class ModelCache:
                 if state is not None:
                     new[spec] = state
             self._snapshot = MappingProxyType(new)
+            self._refreshed = True
+
+    def _discover(self) -> None:
+        """With a lister, the served specs are the stored ones; on failure keep the last list."""
+        if self._spec_lister is None:
+            return
+        try:
+            self._specs = tuple(self._spec_lister())
+            self._listed = True
+        except Exception:
+            logger.exception("cannot list the stored specs; keeping the previous list")
 
     def _refresh_spec(self, spec: str, old: _SpecState | None) -> _SpecState | None:
         loaded = old.models if old is not None else {}

@@ -353,6 +353,20 @@ def test_train_registers_v1_with_gate_tags_and_metrics(env: Env) -> None:
     assert {"skill_vs_snaive", "wape"} <= set(registry.metrics(env.spec, 1))
 
 
+def test_a_backtest_and_a_train_write_only_to_the_workdir_and_the_registry(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    monkeypatch.chdir(sandbox)
+    monkeypatch.setenv("HOME", str(sandbox))
+    monkeypatch.setenv("TMPDIR", str(sandbox))
+    env.backtest()
+    env.train()
+    assert list(sandbox.iterdir()) == []  # nothing in the cwd, HOME or TMPDIR
+    assert {p.name for p in tmp_path.iterdir()} <= {"sandbox", "reg", "work"}
+
+
 def test_train_version_passes_gate_backtest_exists_and_loadable(env: Env) -> None:
     env.backtest()
     env.train()

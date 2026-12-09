@@ -1,7 +1,8 @@
 """API-key authentication for serve: a pooled lookup and a short-lived principal cache.
 
 The key is looked up through the shared connection pool and the principal is kept for
-``PRINCIPAL_TTL_S`` seconds per key hash, so a revoked key still works for up to that long.
+``PRINCIPAL_TTL_S`` seconds per key hash, so a revoked key still works for up to that long. A
+key's expiry is checked on every hit, so an expired key stops working at once.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -33,13 +35,18 @@ class PrincipalCache:
     Args:
         ttl: Seconds a looked-up principal is reused.
         monotonic: Time source in seconds (injectable for tests).
+        wall_clock: Current time, to drop a principal whose key has expired meanwhile.
     """
 
     def __init__(
-        self, ttl: float = PRINCIPAL_TTL_S, monotonic: Callable[[], float] = time.monotonic
+        self,
+        ttl: float = PRINCIPAL_TTL_S,
+        monotonic: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._ttl = ttl
         self._monotonic = monotonic
+        self._wall_clock = wall_clock
         self._entries: dict[bytes, tuple[float, Principal]] = {}
         self._lock = threading.Lock()
 
@@ -49,7 +56,9 @@ class PrincipalCache:
             held = self._entries.get(digest)
             if held is None:
                 return None
-            if self._monotonic() - held[0] >= self._ttl:
+            expires = held[1].expires_at
+            expired = expires is not None and self._wall_clock() >= expires
+            if expired or self._monotonic() - held[0] >= self._ttl:
                 del self._entries[digest]
                 return None
             return held[1]

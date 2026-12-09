@@ -33,6 +33,7 @@ from typing import Any
 
 import psycopg
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.features.factory import FEATURE_SOURCE_ENV, build_feast_store, build_feature_source
 from peyto.features.online import FeastOnlineSource
 from peyto.features.port import FeatureSource
@@ -190,6 +191,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point; returns the exit code (0 ok, 1 database error, 2 bad config)."""
+    resolve_or_exit()
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:

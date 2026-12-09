@@ -6,6 +6,7 @@ import sys
 
 import psycopg
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.feast_repo import apply_repo
 from peyto.feast_repo.config import DsnParts, repo_config
 from peyto.feast_repo.grants import grant_worker_writes
@@ -21,6 +22,7 @@ def main() -> int:
     Safe to run on every ``docker compose up``: applying the same objects again changes
     nothing (never call ``FeatureStore.teardown`` first, it breaks the next apply).
     """
+    resolve_or_exit()
     from feast import FeatureStore
 
     try:

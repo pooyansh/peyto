@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from peyto.api.deps import ADMIN, Principal, get_conn, require_role
+from peyto.api.deps import ADMIN, Principal, get_conn, hash_key, require_role
+from peyto.timegrid import parse_duration
 
 __all__ = ["router"]
 
@@ -24,6 +26,14 @@ class KeyCreate(BaseModel):
 
     principal: Annotated[str, Field(min_length=1)]
     roles: Annotated[list[Role], Field(min_length=1)]
+    expires_in: str | None = Field(default=None, description="lifetime such as 24h or 30d")
+
+    @field_validator("expires_in")
+    @classmethod
+    def _positive_duration(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_duration(value)  # ValueError becomes a 422
+        return value
 
 
 class KeyCreated(BaseModel):
@@ -32,6 +42,7 @@ class KeyCreated(BaseModel):
     key: str
     principal: str
     roles: list[str]
+    expires_at: datetime | None = None
 
 
 @router.post("/keys", status_code=201, response_model=KeyCreated)
@@ -40,13 +51,25 @@ def create_key(
     _: Principal = Depends(require_role(ADMIN)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> KeyCreated:
-    """Create a key for a principal."""
+    """Create a key for a principal; ``expires_in`` limits its lifetime."""
+    lifetime: timedelta | None = (
+        None if body.expires_in is None else parse_duration(body.expires_in)
+    )
     row = conn.execute(
-        "SELECT core.create_api_key(%s, %s)", (body.principal, list(body.roles))
+        "SELECT core.create_api_key(%s, %s, %s)", (body.principal, list(body.roles), lifetime)
+    ).fetchone()
+    assert row is not None
+    key: str = row[0]
+    stored = conn.execute(
+        "SELECT expires_at FROM core.api_keys WHERE key_sha256 = %s", (hash_key(key),)
     ).fetchone()
     conn.commit()
-    assert row is not None
-    return KeyCreated(key=row[0], principal=body.principal, roles=list(body.roles))
+    return KeyCreated(
+        key=key,
+        principal=body.principal,
+        roles=list(body.roles),
+        expires_at=None if stored is None else stored[0],
+    )
 
 
 @router.delete("/keys/{key_sha256_hex}", status_code=204)

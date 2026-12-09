@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
+from peyto.api.keys_admin import bootstrap_key, rotate_key
 from peyto.api.routes import (
     chains,
     forecasts,
@@ -26,6 +27,7 @@ from peyto.api.routes import (
     specs,
 )
 from peyto.api.settings import ApiSettings
+from peyto.config.secrets import resolve_or_exit
 from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
@@ -100,8 +102,15 @@ def create_app(
     return app
 
 
+def _split_roles(text: str) -> list[str]:
+    return [r.strip() for r in text.split(",") if r.strip()]
+
+
 def _create_key(args: argparse.Namespace) -> None:
-    roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+    roles = _split_roles(args.roles)
+    if not roles:
+        print("peyto-api: --roles must not be empty", file=sys.stderr)
+        raise SystemExit(2)
     with connect(args.dsn) as conn:
         row = conn.execute("SELECT core.create_api_key(%s, %s)", (args.principal, roles)).fetchone()
         conn.commit()
@@ -111,6 +120,7 @@ def _create_key(args: argparse.Namespace) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``peyto-api``: serve with uvicorn, or ``create-key`` to bootstrap a key."""
+    resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-api", description="peyto control-plane API")
     parser.add_argument("--host", default=os.environ.get("PEYTO_API_HOST", DEFAULT_HOST))
     parser.add_argument(
@@ -121,7 +131,34 @@ def main(argv: Sequence[str] | None = None) -> None:
     ck.add_argument("--principal", required=True)
     ck.add_argument("--roles", required=True, help="comma-separated, e.g. admin")
     ck.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    bk = sub.add_parser("bootstrap-key", help="register $PEYTO_BOOTSTRAP_KEY as an API key")
+    bk.add_argument("--principal", default=os.environ.get("PEYTO_BOOTSTRAP_PRINCIPAL", "admin"))
+    bk.add_argument("--roles", default="admin", help="comma-separated")
+    bk.add_argument(
+        "--dsn",
+        default=os.environ.get("PEYTO_BOOTSTRAP_DSN") or os.environ.get("PEYTO_MIGRATE_APP_DSN"),
+        help="a superuser DSN ($PEYTO_BOOTSTRAP_DSN or $PEYTO_MIGRATE_APP_DSN)",
+    )
+    rk = sub.add_parser("rotate-key", help="issue a new key; the old ones expire after a grace")
+    rk.add_argument("--principal", required=True)
+    rk.add_argument("--grace", required=True, help="how long the old keys keep working, e.g. 24h")
+    rk.add_argument("--expires-in", help="lifetime of the new key (default: as the newest key)")
+    rk.add_argument("--roles", help="comma-separated roles of the new key (default: as the old)")
+    rk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
+    if args.command == "rotate-key":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        new_roles = None if args.roles is None else _split_roles(args.roles)
+        print(rotate_key(args.dsn, args.principal, args.grace, args.expires_in, new_roles))
+        return
+    if args.command == "bootstrap-key":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_BOOTSTRAP_DSN is required")
+        roles = _split_roles(args.roles)
+        created = bootstrap_key(args.dsn, args.principal, roles)
+        print(f"peyto-api: bootstrap key {'registered' if created else 'already registered'}")
+        return
     if args.command == "create-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")

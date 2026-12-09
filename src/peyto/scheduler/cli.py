@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from peyto.config.secrets import resolve_or_exit
 from peyto.scheduler.client import ApiClient, ApiError
 from peyto.scheduler.plan import GridCache
 from peyto.scheduler.state import FireState
@@ -60,7 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--key-env", default=DEFAULT_KEY_ENV, help="variable holding the API key")
     parser.add_argument(
         "--key-file",
-        default=env("PEYTO_SCHEDULER_KEY_FILE"),
+        default=env("PEYTO_SCHEDULER_KEY_PATH"),
         help="file holding the API key when the variable is unset",
     )
     parser.add_argument(
@@ -195,6 +196,7 @@ def _one_tick(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point of ``peyto-scheduler``; returns the process exit code."""
+    resolve_or_exit()
     parser = _parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

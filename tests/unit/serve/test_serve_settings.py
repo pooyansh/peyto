@@ -22,6 +22,22 @@ def test_defaults() -> None:
     assert s.registry == "filesystem" and s.registry_root == "/r"
 
 
+def test_a_star_serves_every_stored_spec() -> None:
+    s = ServeSettings.from_env({**BASE, "PEYTO_SERVE_SPECS": " * "})
+    assert s.serve_all and s.specs == ("*",)
+    assert not ServeSettings.from_env(BASE).serve_all
+
+
+def test_a_star_cannot_be_mixed_with_names() -> None:
+    with pytest.raises(ValueError, match=r"\*"):
+        ServeSettings.from_env({**BASE, "PEYTO_SERVE_SPECS": "a,*"})
+
+
+def test_preload_is_accepted_for_any_spec_when_serving_all() -> None:
+    s = ServeSettings.from_env({**BASE, "PEYTO_SERVE_SPECS": "*", "PEYTO_SERVE_PRELOAD": "x=2"})
+    assert s.preload == {"x": 2}
+
+
 def test_preload_and_overrides() -> None:
     env = {
         **BASE,
