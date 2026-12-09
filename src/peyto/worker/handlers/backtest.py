@@ -121,7 +121,7 @@ def handle_backtest(
     observation, so the read cannot be bounded sooner); each origin's window and the actuals
     are slices of that one table.
     """
-    spec, grid, spec_version = load_job_spec(conn, lease.job)
+    spec, grid, spec_version = load_job_spec(conn, lease.job, ctx.spec_cache)
     plugins = discover_plugins()
     cls = plugin_class(spec, plugins)
     champion, skipped = _load_champion(ctx, spec.metadata.name, plugins)

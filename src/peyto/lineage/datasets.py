@@ -74,10 +74,14 @@ def _feature_views(spec: ForecastSpec) -> list[str]:
     return list(dict.fromkeys(views))
 
 
+def _feast_namespace(spec: ForecastSpec) -> str:
+    return f"feast://{spec.data.features.feast_project}"
+
+
 def _feast_inputs(spec: ForecastSpec | None) -> tuple[DatasetRef, ...]:
     if spec is None:
         return ()
-    namespace = f"feast://{spec.data.features.feast_project}"
+    namespace = _feast_namespace(spec)
     return tuple(DatasetRef(namespace, view) for view in _feature_views(spec))
 
 
@@ -110,7 +114,7 @@ def job_datasets(
     """The datasets a job of ``kind`` reads and writes, as far as they are known up front.
 
     ``train`` outputs its new model version only once it exists (see
-    :func:`peyto.worker.lineage.finish_event`); ``spec`` may be None when the spec could not
+    :func:`peyto.worker.lineage.end_event`); ``spec`` may be None when the spec could not
     be loaded, in which case the feature views are left out.
 
     Returns:
@@ -126,8 +130,7 @@ def job_datasets(
     if kind == "evaluate":
         actuals: tuple[DatasetRef, ...] = ()
         if spec is not None:
-            feast_ns = f"feast://{spec.data.features.feast_project}"
-            actuals = (DatasetRef(feast_ns, spec.monitoring.actuals.feature_service),)
+            actuals = (DatasetRef(_feast_namespace(spec), spec.monitoring.actuals.feature_service),)
         return (ns.table("forecast", "forecasts"), *actuals, *model), (
             ns.table("monitoring", "accuracy"),
         )

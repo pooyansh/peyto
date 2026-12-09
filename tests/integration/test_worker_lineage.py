@@ -75,7 +75,7 @@ def test_backtest_train_predict_each_emit_start_and_complete_under_their_run_id(
     assert len({e["run"]["runId"] for e in events}) == 3  # one run id per attempt
 
 
-def test_train_run_has_the_backtest_run_as_parent_and_outputs_the_model_version(
+def test_train_reads_the_backtests_dataset_and_outputs_the_model_version(
     env: Env, lineage_dir: Path
 ) -> None:
     backtest = env.job(kind="backtest", queue="experiment")
@@ -83,13 +83,22 @@ def test_train_run_has_the_backtest_run_as_parent_and_outputs_the_model_version(
     env.job(kind="train", queue="experiment", depends_on=[backtest])
     _run(env, "experiment", "exp_role", lineage_dir)
 
-    train = _by_job(lineage_events(lineage_dir), f"{env.spec}.train")
-    parent = train["START"]["run"]["facets"]["parent"]
-    assert parent["run"]["runId"] == _run_id(env, backtest)
-    assert parent["job"]["name"] == f"{env.spec}.backtest"
+    events = lineage_events(lineage_dir)
+    train = _by_job(events, f"{env.spec}.train")
+    # no parent facet: Marquez would rename the train job after its parent
+    assert all("parent" not in e["run"]["facets"] for e in events)
+    inputs = [(i["namespace"], i["name"]) for i in train["COMPLETE"]["inputs"]]
+    assert ("postgres://postgres:5432", "forecast_app.forecast.backtests") in inputs
     outputs = [(o["namespace"], o["name"]) for o in train["COMPLETE"]["outputs"]]
     assert ("mlflow://mlflow:5000", f"models/{env.spec}/versions/1") in outputs
     assert train["COMPLETE"]["run"]["facets"]["forecastManifest"]["modelVersion"] == 1
+    manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", backtest)
+    assert manifest is not None
+    train_manifest = env.scalar(
+        "SELECT manifest -> 'train' ->> 'backtest_job_id' FROM core.runs r JOIN core.jobs j"
+        " ON j.id = r.job_id WHERE j.kind = 'train'"
+    )
+    assert train_manifest == str(backtest)
 
 
 def test_predict_names_the_forecasts_dataset_the_model_and_the_feature_views(
@@ -211,7 +220,7 @@ def test_an_emitter_that_always_fails_never_fails_the_job_and_is_counted_in_the_
     assert env.row(first)["state"] == "SUCCEEDED"
     assert env.row(second)["state"] == "SUCCEEDED"
     manifest = env.scalar("SELECT manifest FROM core.runs WHERE job_id = %s", second)
-    assert manifest["lineage_emit_failed"] >= 2  # first attempt's START and COMPLETE
+    assert manifest["lineage_emit_failed"] == 1  # this attempt's START only, not the history
     assert emitter.failures == 4
 
 

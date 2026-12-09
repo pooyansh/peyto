@@ -483,10 +483,10 @@ def marquez_jobs(client: httpx.Client, base: str, namespace: str) -> list[dict[s
 
 
 def check_lineage(report: Report, base: str, namespace: str, timeout: float) -> None:
-    """Marquez has a COMPLETED run for each of the smoke spec's lineage jobs.
+    """Marquez has a COMPLETED run for each of the smoke spec's lineage jobs, by exact name.
 
-    Marquez names a job that has a ``parent`` run facet ``<parent job>.<job>``, so the train
-    job is matched by suffix.
+    Events carry no ``parent`` run facet (Marquez would rename such a job), so each job is
+    ``<spec>.<kind>``.
     """
     client = httpx.Client(timeout=10)
     found: dict[str, str] = {}
@@ -497,7 +497,7 @@ def check_lineage(report: Report, base: str, namespace: str, timeout: float) -> 
             wanted = f"{SPEC_NAME}.{kind}"
             for job in jobs:
                 latest = job.get("latestRun") or {}
-                if job["name"].endswith(wanted) and latest.get("state") == "COMPLETED":
+                if job["name"] == wanted and latest.get("state") == "COMPLETED":
                     found[kind] = job["name"]
         missing = [k for k in LINEAGE_KINDS if k not in found]
         return None if not missing else f"no COMPLETED run yet for {missing}"

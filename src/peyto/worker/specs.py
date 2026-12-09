@@ -11,15 +11,32 @@ from packaging.specifiers import SpecifierSet
 from peyto.contracts import Forecaster, ForecastInputs
 from peyto.jobqueue.client import Job
 from peyto.plugins.discovery import discover_plugins
-from peyto.specs.loading import load_spec_with_grid
+from peyto.specs.loading import load_spec, spec_grid
 from peyto.specs.model import ForecastSpec
+from peyto.specs.store import SpecVersion
 from peyto.timegrid import TimeGrid
 
-__all__ = ["build_plugin", "fit_model", "load_job_spec", "plugin_class"]
+__all__ = [
+    "SpecCache",
+    "build_plugin",
+    "fit_model",
+    "load_cached_spec",
+    "load_job_spec",
+    "plugin_class",
+]
 
 
-def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec, TimeGrid, int]:
-    """The job's pinned spec version (latest if unpinned), its grid and the version used.
+SpecCache = dict[tuple[str, int], tuple[SpecVersion, ForecastSpec]]
+MAX_CACHED_SPECS = 64
+
+
+def load_cached_spec(
+    conn: psycopg.Connection[Any], job: Job, cache: SpecCache | None
+) -> tuple[SpecVersion, ForecastSpec]:
+    """The job's stored spec version and model; a pinned version is read once per ``cache``.
+
+    Only a pinned version is cached (stored versions are immutable); an unpinned job reads the
+    latest version every time.
 
     Raises:
         ValueError: If the job has no spec.
@@ -27,8 +44,28 @@ def load_job_spec(conn: psycopg.Connection[Any], job: Job) -> tuple[ForecastSpec
     """
     if job.spec_name is None:
         raise ValueError(f"{job.kind} job {job.id} has no spec_name")
-    stored, spec, grid = load_spec_with_grid(conn, job.spec_name, job.spec_version)
-    return spec, grid, stored.version
+    if cache is None or job.spec_version is None:
+        return load_spec(conn, job.spec_name, job.spec_version)
+    key = (job.spec_name, job.spec_version)
+    hit = cache.get(key)
+    if hit is None:
+        if len(cache) >= MAX_CACHED_SPECS:
+            cache.clear()
+        hit = cache[key] = load_spec(conn, job.spec_name, job.spec_version)
+    return hit
+
+
+def load_job_spec(
+    conn: psycopg.Connection[Any], job: Job, cache: SpecCache | None = None
+) -> tuple[ForecastSpec, TimeGrid, int]:
+    """The job's pinned spec version (latest if unpinned), its grid and the version used.
+
+    Raises:
+        ValueError: If the job has no spec.
+        SpecNotFound: If the spec or version does not exist.
+    """
+    stored, spec = load_cached_spec(conn, job, cache)
+    return spec, spec_grid(conn, spec), stored.version
 
 
 def plugin_class(

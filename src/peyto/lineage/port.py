@@ -19,7 +19,6 @@ __all__ = [
     "ForecastManifest",
     "LineageEmitter",
     "NoopEmitter",
-    "ParentRun",
     "RunEvent",
 ]
 
@@ -52,14 +51,6 @@ class DatasetRef:
 
 
 @dataclass(frozen=True)
-class ParentRun:
-    """The run this one descends from (a train run's backtest)."""
-
-    run_id: str
-    job_name: str
-
-
-@dataclass(frozen=True)
 class ForecastManifest:
     """Content of the ``forecastManifest`` run facet; unknown fields stay ``None``."""
 
@@ -87,7 +78,6 @@ class RunEvent:
         job_name: ``{spec}.{kind}``.
         job_type: The job kind, for the ``jobType`` facet.
         nominal_time: The forecast origin, when the job has one.
-        parent: The run this one descends from.
         inputs: Datasets read.
         outputs: Datasets written.
         manifest: The ``forecastManifest`` facet.
@@ -101,7 +91,6 @@ class RunEvent:
     job_name: str
     job_type: str
     nominal_time: datetime | None = None
-    parent: ParentRun | None = None
     inputs: tuple[DatasetRef, ...] = ()
     outputs: tuple[DatasetRef, ...] = ()
     manifest: ForecastManifest | None = None

@@ -19,7 +19,6 @@ from peyto.lineage.port import (
     ForecastManifest,
     LineageEmitter,
     NoopEmitter,
-    ParentRun,
     RunEvent,
 )
 
@@ -34,7 +33,6 @@ __all__ = [
     "ForecastManifest",
     "LineageEmitter",
     "NoopEmitter",
-    "ParentRun",
     "RunEvent",
     "emitter_from_env",
     "job_namespace",

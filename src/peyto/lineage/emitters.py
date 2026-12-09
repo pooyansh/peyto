@@ -127,25 +127,22 @@ class OpenLineageEmitter(_Counting):
         self._namespace = namespace
         self._transport = transport if transport is not None else _http_transport(url, timeout)
         self._queue: queue.Queue[RunEvent | None] = queue.Queue(maxsize=queue_size)
-        self._idle = threading.Condition()
-        self._pending = 0
         self._thread = threading.Thread(target=self._drain, name="lineage-emitter", daemon=True)
         self._thread.start()
 
     def emit(self, event: RunEvent) -> None:
         """Enqueue ``event``; drop and count it when the queue is full."""
-        with self._idle:
-            self._pending += 1
         try:
             self._queue.put_nowait(event)
         except queue.Full:
-            self._done()
             self._failed(event, RuntimeError("lineage queue full"))
 
     def flush(self, timeout: float = 5.0) -> None:
         """Wait up to ``timeout`` seconds until every queued event was delivered or failed."""
-        with self._idle:
-            self._idle.wait_for(lambda: self._pending == 0, timeout=timeout)
+        with self._queue.all_tasks_done:
+            self._queue.all_tasks_done.wait_for(
+                lambda: self._queue.unfinished_tasks == 0, timeout=timeout
+            )
 
     def close(self) -> None:
         """Flush (bounded), then stop the delivery thread."""
@@ -156,22 +153,18 @@ class OpenLineageEmitter(_Counting):
             return  # the daemon thread dies with the process
         self._thread.join(timeout=DEFAULT_TIMEOUT_S)
 
-    def _done(self) -> None:
-        with self._idle:
-            self._pending -= 1
-            self._idle.notify_all()
-
     def _drain(self) -> None:
         while True:
             event = self._queue.get()
-            if event is None:
-                return
             try:
+                if event is None:
+                    return
                 self._transport.emit(to_openlineage(event, self._namespace))
             except Exception as exc:  # network, HTTP status, serialization: all just counted
-                self._failed(event, exc)
+                if event is not None:
+                    self._failed(event, exc)
             finally:
-                self._done()
+                self._queue.task_done()
 
 
 def _http_transport(url: str, timeout: float) -> Any:

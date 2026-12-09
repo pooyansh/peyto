@@ -184,7 +184,7 @@ def handle_predict(
     if job.origin is None:
         QueueClient(conn).finish(lease, "FAILED", "predict job has no origin", strict=True)
         return
-    spec, grid, _ = load_job_spec(conn, job)
+    spec, grid, _ = load_job_spec(conn, job, ctx.spec_cache)
     resolved = _resolve_version(ctx, lease, spec)
     if isinstance(resolved, str):
         QueueClient(conn).finish(lease, "FAILED", resolved, strict=True)

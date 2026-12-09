@@ -19,9 +19,6 @@ from openlineage.client.generated.datasource_dataset import DatasourceDatasetFac
 from openlineage.client.generated.error_message_run import ErrorMessageRunFacet
 from openlineage.client.generated.job_type_job import JobTypeJobFacet
 from openlineage.client.generated.nominal_time_run import NominalTimeRunFacet
-from openlineage.client.generated.parent_run import Job as ParentJob
-from openlineage.client.generated.parent_run import ParentRunFacet
-from openlineage.client.generated.parent_run import Run as ParentRunRef
 from openlineage.client.serde import Serde
 
 from peyto.lineage.port import DatasetRef, ForecastManifest, RunEvent
@@ -112,15 +109,10 @@ def _manifest_facet(m: ForecastManifest) -> ForecastManifestRunFacet:
     )
 
 
-def _run_facets(event: RunEvent, namespace: str) -> dict[str, RunFacet]:
+def _run_facets(event: RunEvent) -> dict[str, RunFacet]:
     facets: dict[str, RunFacet] = {}
     if event.nominal_time is not None:
         facets["nominalTime"] = NominalTimeRunFacet(nominalStartTime=event.nominal_time.isoformat())
-    if event.parent is not None:
-        facets["parent"] = ParentRunFacet(
-            run=ParentRunRef(runId=event.parent.run_id),
-            job=ParentJob(namespace=namespace, name=event.parent.job_name),
-        )
     if event.manifest is not None:
         facets["forecastManifest"] = _manifest_facet(event.manifest)
     if event.model_selection is not None:
@@ -162,7 +154,7 @@ def to_openlineage(event: RunEvent, namespace: str) -> ol.RunEvent:
     return ol.RunEvent(
         eventType=ol.RunState(event.event_type.value),
         eventTime=event.event_time.isoformat(),
-        run=ol.Run(runId=event.run_id, facets=_run_facets(event, namespace)),
+        run=ol.Run(runId=event.run_id, facets=_run_facets(event)),
         job=ol.Job(
             namespace=namespace,
             name=event.job_name,
