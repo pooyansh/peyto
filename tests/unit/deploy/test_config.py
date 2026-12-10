@@ -148,3 +148,13 @@ def test_a_missing_file_and_a_non_mapping_are_config_errors(tmp_path: Path) -> N
     (tmp_path / "list.yaml").write_text("- 1\n")
     with pytest.raises(ConfigError, match="expected a mapping"):
         load_config(tmp_path / "list.yaml")
+
+
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLES = ROOT / "deploy" / "examples"
+
+
+@pytest.mark.parametrize("name", ["dev", "cloud", "aws"])
+def test_every_example_file_is_valid(name: str) -> None:
+    config = load_config(EXAMPLES / f"{name}.peyto.deploy.yaml")
+    assert config.target == {"dev": "compose", "cloud": "compose-cloud", "aws": "aws"}[name]
