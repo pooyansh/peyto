@@ -158,3 +158,42 @@ EXAMPLES = ROOT / "deploy" / "examples"
 def test_every_example_file_is_valid(name: str) -> None:
     config = load_config(EXAMPLES / f"{name}.peyto.deploy.yaml")
     assert config.target == {"dev": "compose", "cloud": "compose-cloud", "aws": "aws"}[name]
+
+
+def test_a_yaml_syntax_error_never_echoes_the_source_line(tmp_path: Path) -> None:
+    path = tmp_path / "peyto.deploy.yaml"
+    path.write_text("version: 1\ntoken: abc: sk-SECRETVALUE\n")
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    text = str(err.value)
+    assert "sk-SECRETVALUE" not in text
+    assert "not valid YAML" in text
+    assert "line 2" in text
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "bad"),
+    [
+        ("services", "serve", {"specs": "a\nPEYTO_X=1"}),
+        ("services", "serve", {"specs": "a#b"}),
+        ("front_door", None, {"bind": "127.0.0.1\r"}),
+        ("secrets", None, {"store": "file", "dir": "sec\x07rets"}),
+        ("secrets", None, {"store": "file", "dir": "secrets # x"}),
+    ],
+)
+def test_values_written_to_the_env_file_reject_control_characters_and_hashes(
+    tmp_path: Path, section: str, field: str | None, bad: dict[str, Any]
+) -> None:
+    import yaml
+
+    doc = {**CLOUD}
+    if field is None:
+        doc[section] = {**doc.get(section, {}), **bad}
+    else:
+        doc[section] = {**doc[section], field: {**doc[section][field], **bad}}
+    path = tmp_path / "peyto.deploy.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    assert "PEYTO_X" not in str(err.value)
+    assert "should match pattern" in str(err.value)

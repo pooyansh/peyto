@@ -45,6 +45,9 @@ FARGATE_MEMORY = {
     2048: (4096, 16384),
     4096: (8192, 30720),
 }
+# Values that land in peyto.env: one line, no control characters, no comment marker.
+ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
+EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
 SINGLE_PORT_UNITS = ("api", "serve", "console", "mlflow")  # the dev stack publishes one port each
 
 
@@ -64,7 +67,7 @@ class Image(_Model):
 
 class Secrets(_Model):
     store: Literal["none", "file", "keychain", "aws"]
-    dir: str = "secrets"  # file store: one file per secret
+    dir: EnvValue = "secrets"  # file store: one file per secret
     namespace: str | None = None  # keychain service name; default peyto/<name>
     prefix: str | None = None  # aws: Secrets Manager name prefix; default peyto/<name>/
 
@@ -77,7 +80,8 @@ class Unit(_Model):
 
 class Serve(Unit):
     enabled: bool = True
-    specs: str = "*"  # PEYTO_SERVE_SPECS: comma-separated spec names, or * for every stored spec
+    # PEYTO_SERVE_SPECS: comma-separated spec names, or * for every stored spec
+    specs: EnvValue = "*"
 
 
 class Services(_Model):
@@ -108,7 +112,7 @@ class FrontDoor(_Model):
     https_port: int = Field(
         default=8443, ge=1, le=65535
     )  # compose-cloud: Caddy's port, inside and out
-    bind: str = "127.0.0.1"  # compose-cloud: host address Caddy publishes on
+    bind: EnvValue = "127.0.0.1"  # compose-cloud: host address Caddy publishes on
 
 
 class Sso(_Model):
@@ -241,8 +245,14 @@ def load_config(path: Path) -> DeployConfig:
         raw = yaml.safe_load(path.read_text())
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc.strerror}") from None
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"{path} is not valid YAML: {exc}") from None
+    except yaml.MarkedYAMLError as exc:
+        # The default message quotes the source line, which could hold a value: report only the
+        # parser's short problem text and the position.
+        mark = exc.problem_mark
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"{path} is not valid YAML{where}: {exc.problem}") from None
+    except yaml.YAMLError:
+        raise ConfigError(f"{path} is not valid YAML") from None
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: expected a mapping at the top level")
     try:

@@ -100,3 +100,44 @@ def test_resolve_to_loopback_maps_only_the_public_name() -> None:
     with resolve_to_loopback("peyto.localhost"):
         addr = socket.getaddrinfo("peyto.localhost", 443)[0][4][0]
     assert addr == "127.0.0.1"
+
+
+def _dex(folder: Path, issuer: str) -> None:
+    import json
+
+    (folder / "dex_config").write_text(json.dumps({"issuer": issuer, "secret": "s3cr3t-x"}))
+
+
+def test_a_dex_issuer_with_the_wrong_port_names_both_ports_and_nothing_else(
+    tmp_path: Path,
+) -> None:
+    from peyto.deploy.check import dex_port_problem
+
+    _dex(tmp_path, "https://peyto.localhost:8443/dex")
+    problem = dex_port_problem(tmp_path, 9443)
+    assert problem is not None
+    assert "8443" in problem and "9443" in problem
+    assert "make_secrets --https-port 9443 --force" in problem
+    assert "s3cr3t-x" not in problem
+
+
+def test_a_dex_issuer_with_the_right_port_or_no_file_has_no_problem(tmp_path: Path) -> None:
+    from peyto.deploy.check import dex_port_problem
+
+    assert dex_port_problem(tmp_path, 8443) is None  # missing file: reported elsewhere
+    _dex(tmp_path, "https://peyto.localhost:8443/dex")
+    assert dex_port_problem(tmp_path, 8443) is None
+
+
+def test_an_unreadable_dex_config_is_a_problem_without_its_content(tmp_path: Path) -> None:
+    from peyto.deploy.check import dex_port_problem
+
+    (tmp_path / "dex_config").write_text("not json s3cr3t-x")
+    problem = dex_port_problem(tmp_path, 8443)
+    assert problem is not None and "s3cr3t-x" not in problem
+
+
+def test_resolve_to_loopback_can_map_to_another_address() -> None:
+    with resolve_to_loopback("peyto.localhost", "127.0.0.2"):
+        addr = socket.getaddrinfo("peyto.localhost", 443)[0][4][0]
+    assert addr == "127.0.0.2"

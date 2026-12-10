@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import ssl
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
+
 from peyto.deploy.check import (
     compose_secret_names,
+    dex_port_problem,
     missing_file_secrets,
     probes_for,
     resolve_to_loopback,
@@ -29,10 +33,12 @@ from peyto.deploy.config import COMPOSE_TARGETS, ConfigError, DeployConfig, load
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
 
-__all__ = ["main"]
+__all__ = ["main", "probe_address"]
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 DEFAULT_TIMEOUT = 10.0
+MIN_COMPOSE = (2, 24)  # several --env-file flags
+ALL_INTERFACES = ("0.0.0.0", "::")
 
 
 def _out(config: DeployConfig, root: Path, given: Path | None) -> tuple[Path, str]:
@@ -73,6 +79,9 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
         names = compose_secret_names(root)
         missing = missing_file_secrets(names, _secrets_folder(config, root))
         problems += [f"missing secret: {name}" for name in missing]
+        port_problem = dex_port_problem(_secrets_folder(config, root), config.front_door.https_port)
+        if port_problem:
+            problems.append(port_problem)
     for line in problems:
         print(line)
     if problems:
@@ -89,11 +98,17 @@ def _tls(config: DeployConfig, root: Path) -> ssl.SSLContext | bool:
     return ssl.create_default_context(cafile=str(ca))  # keychain store: Chunk 2 (cadata)
 
 
+def probe_address(config: DeployConfig) -> str:
+    """Where the public host name points for live probes: the bind address, else loopback."""
+    bind = config.front_door.bind
+    return "127.0.0.1" if bind in ALL_INTERFACES else bind
+
+
 def _live(config: DeployConfig, root: Path, timeout: float) -> int:
     import httpx  # only live probes need the HTTP client (deploy extra)
 
     with (
-        resolve_to_loopback(config.front_door.host),
+        resolve_to_loopback(config.front_door.host, probe_address(config)),
         httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
     ):
         results = run_probes(probes_for(config), client)
@@ -102,9 +117,30 @@ def _live(config: DeployConfig, root: Path, timeout: float) -> int:
     return EXIT_OK if all(r.ok for r in results) else EXIT_FAILED
 
 
+def _compose_version_problem() -> str | None:
+    """A message when Compose is too old; ``None`` when it is fine (or cannot be told)."""
+    done = subprocess.run(
+        ["docker", "compose", "version", "--short"], capture_output=True, text=True, check=False
+    )
+    match = re.search(r"(\d+)\.(\d+)", done.stdout or "")
+    if match is None:
+        print(
+            "peyto-deploy: could not read the docker compose version; continuing", file=sys.stderr
+        )
+        return None
+    if (int(match[1]), int(match[2])) < MIN_COMPOSE:
+        need = ".".join(map(str, MIN_COMPOSE))
+        return f"docker compose {match[0]} is too old: the rendered command needs {need} or newer"
+    return None
+
+
 def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]) -> int:
     if config.target not in COMPOSE_TARGETS:
         print(f"peyto-deploy: target {config.target!r} does not use compose", file=sys.stderr)
+        return EXIT_USAGE
+    too_old = _compose_version_problem()
+    if too_old:
+        print(f"peyto-deploy: {too_old}", file=sys.stderr)
         return EXIT_USAGE
     path, shown = _out(config, root, out)
     repo_env = _repo_env(root)
@@ -136,8 +172,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run ``peyto-deploy``; returns the process exit code."""
     ns = _parser().parse_args(argv)
     try:
-        config = load_config(ns.config)
         root = ns.root.resolve()
+        config = load_config(ns.config if ns.config.is_absolute() else root / ns.config)
         if ns.command == "render":
             return _render(config, root, ns.out)
         if ns.command == "check":
@@ -146,6 +182,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _compose(config, root, ns.out, args)
     except (ConfigError, RenderError) as exc:
         print(f"peyto-deploy: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except OSError as exc:
+        print(f"peyto-deploy: {exc.filename or 'file'}: {exc.strerror}", file=sys.stderr)
+        return EXIT_USAGE
+    except yaml.YAMLError:
+        print("peyto-deploy: compose.cloud.yaml is not valid YAML", file=sys.stderr)
         return EXIT_USAGE
 
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import socket
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -20,6 +22,7 @@ __all__ = [
     "Probe",
     "ProbeResult",
     "compose_secret_names",
+    "dex_port_problem",
     "missing_file_secrets",
     "probes_for",
     "resolve_to_loopback",
@@ -85,6 +88,30 @@ def missing_file_secrets(names: Sequence[str], folder: Path) -> list[str]:
     return [name for name in names if not (folder / name).is_file()]
 
 
+def dex_port_problem(folder: Path, https_port: int) -> str | None:
+    """Compare the port in the ``dex_config`` issuer with ``https_port``.
+
+    The Dex issuer and redirect URL embed Caddy's HTTPS port, so a changed port needs new secrets.
+    A missing file is not a problem here (it is reported as a missing secret). The message names
+    ports only, never the file's content.
+    """
+    path = folder / "dex_config"
+    if not path.is_file():
+        return None
+    try:
+        issuer = str(json.loads(path.read_text())["issuer"])
+        found = urlsplit(issuer).port
+    except (OSError, ValueError, KeyError, TypeError):
+        return "dex_config is not readable (expected JSON with an issuer URL)"
+    if found == https_port:
+        return None
+    return (
+        f"dex_config issuer uses port {found}, but front_door.https_port is {https_port}; "
+        f"regenerate with `make_secrets --https-port {https_port} --force` "
+        "(see the rotation caveat in docs/deploy.md)"
+    )
+
+
 def probes_for(config: DeployConfig) -> list[Probe]:
     """What a healthy deployment answers, per target.
 
@@ -134,12 +161,13 @@ def run_probes(probes: Sequence[Probe], client: httpx.Client) -> list[ProbeResul
 
 
 @contextlib.contextmanager
-def resolve_to_loopback(host: str) -> Iterator[None]:
-    """Make ``host`` resolve to 127.0.0.1 in this process (Caddy publishes on loopback)."""
+def resolve_to_loopback(host: str, address: str = "127.0.0.1") -> Iterator[None]:
+    """Make ``host`` resolve to ``address`` in this process (default: loopback, where Caddy
+    publishes unless the deployment binds elsewhere)."""
     real = socket.getaddrinfo
 
     def patched(name: Any, *args: Any, **kwargs: Any) -> Any:
-        return real("127.0.0.1" if name == host else name, *args, **kwargs)
+        return real(address if name == host else name, *args, **kwargs)
 
     socket.getaddrinfo = patched  # type: ignore[assignment]
     try:

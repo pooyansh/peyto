@@ -1,5 +1,4 @@
-# Cloud rehearsal (compose.yaml + compose.cloud.yaml) with secret files in ./secrets: the CI
-# variant. Developers use cloud-keychain.peyto.deploy.yaml (no secret file under the repo or secrets/).
+# Cloud rehearsal (compose.yaml + compose.cloud.yaml) with secret files in ./secrets.
 version: 1
 name: peyto-cloud
 target: compose-cloud

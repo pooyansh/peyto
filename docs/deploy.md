@@ -383,6 +383,11 @@ profiles of the rendered command, and refuses to run when the rendered files are
 Every compose command for a rendered deployment, `down` and `logs` included, should go through it
 so it sees the same project and files.
 
+`compose` needs Docker Compose 2.24 or newer, because the command can carry two `--env-file`
+flags, and it stops with a message on an older version. `check` also compares the port in the Dex
+issuer inside the `dex_config` secret with `front_door.https_port`, and fails with both ports if
+they differ (regenerate with `make_secrets --https-port N --force`, see the rotation notes below).
+
 A `.env` at the repository root still applies. Passing `--env-file` switches Compose's own lookup
 off, so the command names `.env` first and `peyto.env` second, and the rendered values win.
 
