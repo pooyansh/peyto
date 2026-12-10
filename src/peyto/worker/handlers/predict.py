@@ -24,10 +24,11 @@ from peyto.publish import (
 )
 from peyto.registry import (
     ALIAS_CHAMPION,
+    DependencyCheckFailed,
     DependencyMismatch,
     PluginNotInstalled,
     VersionNotFound,
-    check_dependencies,
+    load_checked,
     runnable,
 )
 from peyto.specs.model import ForecastSpec
@@ -141,11 +142,8 @@ def _forecast(
     """The forecast, or the reason this version cannot serve the request."""
     name = spec.metadata.name
     try:
-        loaded = ctx.registry.load(name, version, plugins=plugins)
-        check_dependencies(
-            ctx.registry, name, version, plugins[loaded.artifact.plugin], ctx.deps_policy
-        )
-    except (VersionNotFound, PluginNotInstalled, DependencyMismatch) as exc:
+        loaded = load_checked(ctx.registry, name, version, ctx.deps_policy, plugins=plugins)
+    except (VersionNotFound, PluginNotInstalled, DependencyMismatch, DependencyCheckFailed) as exc:
         return str(exc)
     problems = runnable(
         ctx.registry.get_version(name, version),

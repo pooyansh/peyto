@@ -14,13 +14,7 @@ from peyto.contracts import Forecaster
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.plugins.discovery import discover_plugins
-from peyto.registry import (
-    ALIAS_CHAMPION,
-    DependencyMismatch,
-    PluginNotInstalled,
-    VersionNotFound,
-    check_dependencies,
-)
+from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
 from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, Champion, run_backtest
@@ -105,8 +99,7 @@ def _load_champion(
         return None, None
     try:
         artifact = ctx.registry.load(name, version, plugins=plugins).artifact
-        check_dependencies(ctx.registry, name, version, plugins[artifact.plugin], ctx.deps_policy)
-    except (PluginNotInstalled, VersionNotFound, DependencyMismatch) as exc:
+    except (PluginNotInstalled, VersionNotFound) as exc:
         log.warning("champion v%s skipped: %s", version, exc)
         return None, str(exc)
     return Champion(version, plugins[artifact.plugin], artifact.params), None

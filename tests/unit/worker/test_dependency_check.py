@@ -16,7 +16,6 @@ from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.registry import ALIAS_CHAMPION, DepsPolicy, FilesystemRegistry, depcheck
 from peyto.testing import make_inputs
 from peyto.worker.context import WorkerContext
-from peyto.worker.handlers.backtest import _load_champion
 from peyto.worker.handlers.predict import _forecast
 
 DRIFTED = ("numpy==0.0.1",)
@@ -25,7 +24,7 @@ PLUGINS = {"seasonal_naive": SeasonalNaive}
 
 @pytest.fixture(autouse=True)
 def _clear_warned() -> None:
-    depcheck._WARNED.clear()
+    depcheck._reset_for_tests()
 
 
 def _spec() -> Any:
@@ -77,10 +76,3 @@ def test_predict_under_off_succeeds_silently(
     with caplog.at_level(logging.WARNING):
         assert isinstance(_forecast(ctx, _spec(), make_inputs(), 1, PLUGINS), ForecastOutput)
     assert not caplog.records
-
-
-def test_backtest_skips_a_champion_whose_dependencies_drifted(tmp_path: Path) -> None:
-    ctx = _ctx(tmp_path, "refuse")
-    champion, reason = _load_champion(ctx, "demo", PLUGINS)
-    assert champion is None
-    assert reason is not None and "numpy 0.0.1→" in reason

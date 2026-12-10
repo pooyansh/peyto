@@ -392,7 +392,7 @@ def test_registry_loader_under_refuse_rejects_a_drifted_version(env: Env) -> Non
     from peyto.registry import DependencyMismatch, depcheck
     from peyto.serve.models import registry_loader
 
-    depcheck._WARNED.clear()
+    depcheck._reset_for_tests()
     directory = env.tmp_path / "drifted"
     _, artifact = save_model(directory)
     manifest = dataclasses.replace(make_manifest(), requirements=("numpy==0.0.1",))
@@ -410,3 +410,31 @@ def test_registry_loader_under_refuse_rejects_a_drifted_version(env: Env) -> Non
     with pytest.raises(VersionNotServed):
         cache.get(SPEC)
     assert registry_loader(env.registry, "warn")(SPEC, version).version == version
+
+
+def test_refused_version_is_logged_once_without_traceback(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    import dataclasses
+    import logging
+
+    from peyto.registry import depcheck
+    from peyto.serve.models import registry_loader
+
+    depcheck._reset_for_tests()
+    directory = env.tmp_path / "drifted"
+    _, artifact = save_model(directory)
+    manifest = dataclasses.replace(make_manifest(), requirements=("numpy==0.0.1",))
+    version = env.registry.register(SPEC, str(directory), artifact, manifest, {})
+    env.promote(version)
+    cache = ModelCache(
+        env.registry,
+        (SPEC,),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        loader=registry_loader(env.registry, "refuse"),
+    )
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            cache.refresh()
+    assert [r for r in caplog.records if r.exc_info] == []
+    assert len([r for r in caplog.records if "numpy" in r.getMessage()]) == 1

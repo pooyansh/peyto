@@ -18,8 +18,7 @@ from peyto.conformance import run_conformance
 from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
-from peyto.plugins.discovery import discover_plugins
-from peyto.registry import ALIAS_CHAMPION, RegistrationManifest, check_dependencies
+from peyto.registry import ALIAS_CHAMPION, RegistrationManifest, load_checked
 from peyto.retrain import Strategy, StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
@@ -130,14 +129,7 @@ def _fit_incremental(
 ) -> Forecaster:
     """Continue the parent from the data since its training origin."""
     name = spec.metadata.name
-    loaded = ctx.registry.load(name, parent_version)
-    check_dependencies(
-        ctx.registry,
-        name,
-        parent_version,
-        discover_plugins()[loaded.artifact.plugin],
-        ctx.deps_policy,
-    )
+    loaded = load_checked(ctx.registry, name, parent_version, ctx.deps_policy)
     parent: Any = loaded.forecaster
     cutoff = ctx.registry.get_version(name, parent_version).tags.get("train_origin")
     if cutoff is not None:
