@@ -19,7 +19,6 @@ import json
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,7 +26,15 @@ from typing import Any
 
 import httpx
 import pyarrow.parquet as pq
-from cloud_check import FRONT_DOOR, HTTPS_PORT, Stack, _client, _login, _resolve_public_host
+from cloud_check import (
+    FRONT_DOOR,
+    HTTPS_PORT,
+    Stack,
+    _client,
+    _login,
+    _resolve_public_host,
+    scratch_dir,
+)
 from compose_smoke import (
     SERIES,
     SPEC_NAME,
@@ -321,9 +328,9 @@ def run_cloud(keep: bool = False, timeout: float = 300.0) -> int:
 
     report = Report(services=SERVICES)
     print(f"compose project {PROJECT} (cloud overlay)")
-    with tempfile.TemporaryDirectory(prefix="peyto-cloudsmoke-") as tmp:
-        secrets_dir = Path(tmp) / "secrets"
-        workdir = Path(tmp) / "obs"
+    with scratch_dir("peyto-cloudsmoke-", keep) as tmp:
+        secrets_dir = tmp / "secrets"
+        workdir = tmp / "obs"
         workdir.mkdir()
         make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
         stack = Stack(secrets_dir, PROJECT, {"PEYTO_SCHEDULER_TICK": "1h"})

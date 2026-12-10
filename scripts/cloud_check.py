@@ -606,6 +606,22 @@ def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) ->
         )
 
 
+@contextlib.contextmanager
+def scratch_dir(prefix: str, keep: bool) -> Iterator[Path]:
+    """A private working directory for the generated secrets.
+
+    Removed on exit, except with ``keep``: the stack stays up and still mounts its secret files,
+    so the directory (and the path, printed here) must survive.
+    """
+    if not keep:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            yield Path(tmp)
+        return
+    path = Path(tempfile.mkdtemp(prefix=prefix))  # mode 0700
+    print(f"--keep: the stack's secrets stay in {path} (delete it when you are done)")
+    yield path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the live check; returns 0 when every check passes."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
@@ -615,8 +631,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from make_secrets import make_secrets
 
     results: list[tuple[str, bool]] = []
-    with tempfile.TemporaryDirectory(prefix="peyto-cloudcheck-") as tmp:
-        secrets_dir = Path(tmp) / "secrets"
+    with scratch_dir("peyto-cloudcheck-", args.keep) as tmp:
+        secrets_dir = tmp / "secrets"
         make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
         stack = Stack(secrets_dir)
         try:
