@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
 from peyto.console.app import create_app
 from peyto.console.auth import (
@@ -21,9 +22,9 @@ GROUPS = "X-Auth-Request-Groups"
 DEFAULT = RoleGroups.from_env({})
 
 
-def _headers(user: str | None = "ada", groups: str | None = "peyto-viewer") -> dict[str, str]:
+def _headers(user: str | None = "ada", groups: str | None = "peyto-viewer") -> Headers:
     found = {USER: user, EMAIL: "ada@example.org", GROUPS: groups}
-    return {k: v for k, v in found.items() if v is not None}
+    return Headers({k: v for k, v in found.items() if v is not None})
 
 
 @pytest.mark.parametrize(
@@ -103,12 +104,16 @@ def test_proxy_mode_shows_the_email_and_role_of_the_signed_in_user(proxied: Test
 
 
 def test_proxy_mode_falls_back_to_the_user_name_without_an_email(proxied: TestClient) -> None:
-    headers = {k: v for k, v in _headers(user="grace").items() if k != EMAIL}
+    headers = {
+        k: v for k, v in _headers(user="grace").items() if k != EMAIL.lower()
+    }  # Headers lower-cases names
     assert "grace &middot; viewer" in proxied.get("/time", headers=headers).text
 
 
 def test_proxy_mode_escapes_the_user_name(proxied: TestClient) -> None:
-    headers = {k: v for k, v in _headers(user="<b>x</b>").items() if k != EMAIL}
+    headers = {
+        k: v for k, v in _headers(user="<b>x</b>").items() if k != EMAIL.lower()
+    }  # Headers lower-cases names
     r = proxied.get("/time", headers=headers)
     assert "<b>x</b>" not in r.text and "&lt;b&gt;x&lt;/b&gt;" in r.text
 

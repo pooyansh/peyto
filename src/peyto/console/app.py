@@ -191,12 +191,11 @@ def create_app(
     mode = auth_mode if auth_mode is not None else auth_mode_from_env(os.environ)
     groups_map = role_groups if role_groups is not None else RoleGroups.from_env(os.environ)
 
-    @app.middleware("http")
     async def sign_in(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         request.state.principal = None
-        if mode is AuthMode.NONE or request.url.path == HEALTHZ_PATH:
+        if request.url.path == HEALTHZ_PATH:
             return await call_next(request)
         try:
             request.state.principal = principal_from_headers(request.headers, groups_map)
@@ -207,6 +206,9 @@ def create_app(
             )  # fmt: skip
             return HTMLResponse(page, status_code=exc.status_code)
         return await call_next(request)
+
+    if mode is AuthMode.PROXY:  # in the default mode the headers are never read
+        app.middleware("http")(sign_in)
 
     def render(
         request: Request,
@@ -219,7 +221,7 @@ def create_app(
         refresh = REFRESH_SECONDS if live and _bool_param(request, "refresh") else 0
         html = env.get_template(template).render(
             request_path=request.url.path,
-            principal=request.state.principal,
+            principal=getattr(request.state, "principal", None),
             live=live,
             refresh=refresh,
             refresh_url=str(request.url.include_query_params(refresh=int(not refresh))),

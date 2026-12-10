@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 
+from starlette.datastructures import Headers
+
 __all__ = [
     "AUTH_ENV",
     "AuthMode",
@@ -135,14 +137,11 @@ class RoleGroups:
         return None
 
 
-def _header(headers: Mapping[str, str], name: str) -> str | None:
-    # Starlette headers are case-insensitive; a plain dict in tests is not.
-    lowered = {k.lower(): v for k, v in headers.items()}
-    value = lowered.get(name.lower(), "").strip()
-    return value or None
+def _header(headers: Headers, name: str) -> str | None:
+    return headers.get(name, "").strip() or None
 
 
-def principal_from_headers(headers: Mapping[str, str], mapping: RoleGroups) -> Principal:
+def principal_from_headers(headers: Headers, mapping: RoleGroups) -> Principal:
     """Build the signed-in principal from the proxy's headers.
 
     Raises:
@@ -150,10 +149,9 @@ def principal_from_headers(headers: Mapping[str, str], mapping: RoleGroups) -> P
             missing or none of the groups grants a role.
     """
     user = _header(headers, USER_HEADER)
-    raw_groups = _header(headers, GROUPS_HEADER)
     if user is None:
         raise AuthRejectedError(HTTP_UNAUTHORIZED, "sign-in required")
-    role = mapping.role_for(_split_groups(raw_groups or ""))
+    role = mapping.role_for(_split_groups(headers.get(GROUPS_HEADER, "")))
     if role is None:
         raise AuthRejectedError(HTTP_FORBIDDEN, "your account has no console role")
     return Principal(user=user, email=_header(headers, EMAIL_HEADER), role=role)
