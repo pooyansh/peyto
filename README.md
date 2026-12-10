@@ -125,7 +125,7 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 
 ## Status
 
-peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; a scheduler creates the runs and every run emits lineage; an MCP server is next.
+peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; a scheduler creates the runs and every run emits lineage. Cloud and Kubernetes deployment is in progress, and an MCP server follows.
 
 | | Milestone | |
 |---|---|---|
@@ -160,13 +160,24 @@ uv run ruff check . && uv run mypy src
 
 ### Run the stack
 
-The compose file starts Postgres, the feature-store Postgres, MLflow, the migrations, the API, an experiment worker, an inference worker and the console:
+A plain `docker compose up --build` starts the platform Postgres, the feature-store Postgres, MLflow and Marquez with its own Postgres. The `migrate` and `feast-apply` jobs then set up the schemas and the feature definitions and exit. The long-running services are the `api`, the experiment and inference workers (`worker-exp`, `worker-inf`), the `monitor`, the built-in `scheduler` and the `console`.
 
 ```bash
 docker compose up --build
 ```
 
-See [docs/deploy.md](docs/deploy.md) for migrations, the DSN each service uses and production notes.
+The services a user usually opens are on these host ports.
+
+| Service | Port |
+|---|---|
+| API | 8000 |
+| Console | 8002 |
+| MLflow UI | 5000 |
+| Marquez API | 5002 |
+
+Three groups sit behind compose profiles and are off by default. `--profile serve` adds the online `serve` service on port 8001, which needs `PEYTO_SERVE_SPECS` to name the specs to serve. `--profile lineage-ui` adds `marquez-web` on port 3000. `--profile prefect` adds `prefect-server` (port 4200) and `prefect-scheduler`, an alternative to the built-in `scheduler` that is selected with `PEYTO_SCHEDULER_MODE=prefect`.
+
+The scheduler calls the API with its own key and stays idle until one exists, either in `PEYTO_SCHEDULER_KEY` or in the file `PEYTO_SCHEDULER_KEY_PATH` points at. See [docs/deploy.md](docs/deploy.md) for how to create that key, the migrations, the DSN each service uses and production notes.
 
 ### Watch it work: the web console
 
@@ -176,6 +187,7 @@ A small read-only console shows the system live. Pages:
 - **Run attempts.**
 - **Publishing ledger**, with a forecast preview.
 - **Models:** champions and promotion history.
+- **Accuracy:** scored forecasts by horizon and by origin.
 - **Time playground:** try any grid and see the origin, targets and run times.
 
 ```bash
@@ -220,11 +232,34 @@ src/peyto/timegrid/     periods, grids, origin, run and lag rules
 src/peyto/contracts.py  the Forecaster protocol and its data types
 src/peyto/plugins/      seasonal_naive, ar_recursive, recursive base, discovery
 src/peyto/conformance.py  the registration gate
+src/peyto/specs/        ForecastSpec models, loading and layered validation
 src/peyto/jobqueue/     queue client, leases, chains
 src/peyto/publish.py    exactly-once publishing
+src/peyto/partitions.py rolling forecast partitions by spec grid
 src/peyto/registry/     model registry port and adapters
 src/peyto/promotion/    promotion gate and promote/rollback service
+src/peyto/features/     feature source port and adapters
+src/peyto/feast_repo/   Feast entities, sources, views and services
+src/peyto/worker/       queue workers for backtest, train, predict and materialize
+src/peyto/experiment/   notebook SDK for inputs, local backtests and registration
+src/peyto/metrics.py    forecast scoring metrics
+src/peyto/monitor/      accuracy scoring, data checks, alerts and decay
+src/peyto/retrain.py    incremental or full retrain selection
+src/peyto/scheduler/    fires chains through the API, built-in loop or Prefect
+src/peyto/schedules.py  wire format of the API's schedules endpoint
+src/peyto/lineage/      run lineage events, file and OpenLineage emitters
+src/peyto/api/          HTTP control-plane API
+src/peyto/serve/        online forecast serving
+src/peyto/console/      read-only web console
+src/peyto/config/       secret resolution for environment variables
+src/peyto/migrate.py    peyto-migrate, the SQL migration runner
+src/peyto/testing/      synthetic data and calendars for tests
 db/migrations/          Postgres schema, roles and fenced functions
+db/features/            feature-store Postgres schema and roles
+feature_repo/           Feast repository config for the feature store
+deploy/                 MLflow image, Marquez and monitoring config, Postgres init
+scripts/                compose smoke test and secrets generator
+notebooks/              example experiment notebook
 docs/                   design document, decisions log, architecture diagram
 ```
 
@@ -232,6 +267,9 @@ docs/                   design document, decisions log, architecture diagram
 
 - [Design document](docs/forecast_platform_v0.html): the full v0 design, requirements and rationale.
 - [Decisions log](docs/decisions.md): choices made on top of the design, with reasons.
+- [Deployment](docs/deploy.md): the compose stack, migrations, database roles, the scheduler key and production notes.
+- [Console](docs/console.md): the read-only web console, its pages and how to run it.
+- [Experiment SDK](docs/experiment.md): trying a model on production inputs from a notebook.
 
 ## License
 
