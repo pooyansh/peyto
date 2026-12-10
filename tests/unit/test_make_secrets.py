@@ -88,11 +88,13 @@ def test_mlflow_dsn_uses_the_psycopg2_driver(out: Path) -> None:
     assert (out / "dsn_mlflow_backend").read_text().startswith("postgresql+psycopg2://mlflow_role:")
 
 
-def test_minio_aws_credentials_file_matches_minio_root(out: Path) -> None:
+def test_minio_aws_credentials_file_holds_the_mlflow_login_not_the_root(out: Path) -> None:
     text = (out / "minio_aws_credentials").read_text()
     assert text.startswith("[default]\n")
-    assert f"aws_access_key_id = {(out / 'minio_root_user').read_text()}\n" in text
-    assert f"aws_secret_access_key = {(out / 'minio_root_password').read_text()}\n" in text
+    assert f"aws_access_key_id = {(out / 'minio_mlflow_user').read_text()}\n" in text
+    assert f"aws_secret_access_key = {(out / 'minio_mlflow_password').read_text()}\n" in text
+    assert (out / "minio_root_password").read_text() not in text
+    assert (out / "minio_mlflow_user").read_text() != (out / "minio_root_user").read_text()
 
 
 @pytest.mark.parametrize("service", COMPOSE_SERVICES)

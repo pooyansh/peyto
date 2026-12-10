@@ -7,13 +7,14 @@ Run from the repository root::
 One file per secret is written into the output directory (mode 0600, directory 0700):
 Postgres superuser and per-role passwords, one DSN per service login (``sslmode=require``), the
 bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, MinIO credentials
-(plus an AWS shared-credentials file for boto3), a local CA and a server certificate per
-database and for Caddy. For the SSO of the cloud rehearsal it also writes three demo users
-(viewer, approver, admin): plaintext passwords in ``demo_password_<user>`` (rehearsal only), their
-bcrypt hashes, and the complete Dex configuration ``dex_config``, whose issuer and redirect URL
-carry the public HTTPS port (``--https-port`` or ``PEYTO_HTTPS_PORT``, default 8443). Existing
-files are kept unless ``--force`` is given; missing files are filled in and the derived files are
-rebuilt from the stored values. Only file names are printed, never values.
+(the root login, plus a bucket-scoped login for MLflow in an AWS shared-credentials file), a
+local CA and a server certificate per database and for Caddy. For the SSO of the cloud rehearsal
+it also writes three demo users (viewer, approver, admin): plaintext passwords in
+``demo_password_<user>`` (rehearsal only), their bcrypt hashes, and the complete Dex
+configuration ``dex_config``, whose issuer and redirect URL carry the public HTTPS port
+(``--https-port`` or ``PEYTO_HTTPS_PORT``, default 8443). Existing files are kept unless
+``--force`` is given; missing files are filled in and the derived files are rebuilt from the
+stored values. Only file names are printed, never values.
 """
 
 from __future__ import annotations
@@ -105,6 +106,7 @@ CA_DAYS = 3650
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 MINIO_USER = "peyto-minio"
+MINIO_MLFLOW_USER = "peyto-mlflow"  # scoped to the mlflow bucket by minio-init
 
 # SSO of the cloud rehearsal: the public name Caddy serves, the Dex client, and the demo users
 # (name, identity-provider group). The group names are the defaults of the console's role mapping.
@@ -396,6 +398,8 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
         gen.secret(f"demo_password_{user}", secrets.token_urlsafe(DEMO_PASSWORD_BYTES))
     gen.secret("minio_root_user", MINIO_USER)
     gen.secret("minio_root_password", secrets.token_urlsafe(SECRET_BYTES))
+    gen.secret("minio_mlflow_user", MINIO_MLFLOW_USER)
+    gen.secret("minio_mlflow_password", secrets.token_urlsafe(SECRET_BYTES))
 
     for name, (user, host, password_file, database) in DSN_FILES.items():
         scheme = MLFLOW_DSN_SCHEME if name == "dsn_mlflow_backend" else "postgresql"
@@ -403,8 +407,8 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
     gen.derived(
         "minio_aws_credentials",
         "[default]\n"
-        f"aws_access_key_id = {gen.read('minio_root_user')}\n"
-        f"aws_secret_access_key = {gen.read('minio_root_password')}\n",
+        f"aws_access_key_id = {gen.read('minio_mlflow_user')}\n"
+        f"aws_secret_access_key = {gen.read('minio_mlflow_password')}\n",
     )
 
     gen.derived("dex_config", _dex_config(gen, https_port))

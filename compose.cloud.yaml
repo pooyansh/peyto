@@ -155,11 +155,40 @@ services:
     networks: [data]
     secrets: [role_password_feast]
 
+  # --- One-off tools (profile `tools`: never started by `up`) -------------------------------
+  # Run them with `docker compose run --rm --no-deps -T <service> ...`. Each holds one login.
+  # Loads observations as feature_loader: peyto-load --target feast|postgres --dataset D --file F
+  # --loaded-at T.
+  peyto-load:
+    <<: *peyto-image
+    profiles: [tools]
+    restart: "no"
+    entrypoint: ["peyto-load"]
+    command: []
+    environment:
+      PEYTO_FEATURES_LOADER_DSN_FILE: /run/secrets/dsn_features_loader
+    networks: [data]
+    secrets: [dsn_features_loader]
+
+  # A client on the data network with the read-only feature_reader login: the SDK's
+  # build_inputs / FeatureSource.history against the running stack (docs/deploy.md).
+  sdk-client:
+    <<: *peyto-image
+    profiles: [tools]
+    restart: "no"
+    entrypoint: ["python", "-"]
+    command: []
+    environment:
+      PEYTO_FEATURES_DSN_FILE: /run/secrets/dsn_features_reader
+    networks: [data]
+    secrets: [dsn_features_reader]
+
   # --- Tracking and lineage ----------------------------------------------------------------
   # Object storage for MLflow's artifacts, on the data network only (no host port). MinIO
   # reads its root login from the secret files itself (MINIO_ROOT_*_FILE).
   minio:
-    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z
+    # Pinned by digest (the tag alone can be re-pushed); the tag stays for readers.
+    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z@sha256:dacff8306a6e0a734518533992dbdcca26bc1ca47f77cf47cb9945725f92b29b
     restart: unless-stopped
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
@@ -176,10 +205,13 @@ services:
       retries: 30
       start_period: 10s
 
-  # Creates the `mlflow` bucket (idempotent). The shell builds mc's connection setting from the
-  # secret files, so no credential is an argument, a configured env value or echoed.
+  # Creates the `mlflow` bucket and the login MLflow uses: a MinIO user whose policy
+  # (deploy/minio/mlflow-policy.json) covers that bucket only, so MLflow never holds the root
+  # account. Idempotent. The shell builds mc's connection setting from the secret files, so the
+  # root credentials are not an argument or a configured env value; the new user's secret is an
+  # argument of `mc admin user add` for the life of this one-shot container.
   minio-init:
-    image: pgsty/mc:RELEASE.2026-12-07T07-00-00Z
+    image: pgsty/mc:RELEASE.2026-12-07T07-00-00Z@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9
     restart: "no"
     entrypoint:
       - sh
@@ -188,17 +220,23 @@ services:
         set -e;
         MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000";
         export MC_HOST_local;
-        mc mb --ignore-existing local/mlflow
+        mc mb --ignore-existing local/mlflow;
+        mc admin policy create local mlflow-bucket /etc/peyto/mlflow-policy.json;
+        mc admin user add local "$$(cat /run/secrets/minio_mlflow_user)" "$$(cat /run/secrets/minio_mlflow_password)";
+        mc admin policy attach local mlflow-bucket --user "$$(cat /run/secrets/minio_mlflow_user)"
+    volumes:
+      - ./deploy/minio/mlflow-policy.json:/etc/peyto/mlflow-policy.json:ro
     networks: [data]
-    secrets: [minio_root_user, minio_root_password]
+    secrets: [minio_root_user, minio_root_password, minio_mlflow_user, minio_mlflow_password]
     depends_on:
       minio: {condition: service_healthy}
 
   # Artifacts go to MinIO through the MLflow server (--serve-artifacts proxies uploads and
   # downloads), so the peyto services need no S3 credentials: only this container has them, in
-  # an AWS shared-credentials file. The image reads no *_FILE variable: the shell exports the
-  # backend URI from the secret (an env var, never an argument), then execs the server. The UI's
-  # POSTs carry the public Origin, which MLflow blocks unless it is listed.
+  # an AWS shared-credentials file for the bucket-scoped login (never the root account). The
+  # image reads no *_FILE variable: the shell exports the backend URI from the secret (an env
+  # var, never an argument), then execs the server. The UI's POSTs carry the public Origin,
+  # which MLflow blocks unless it is listed.
   mlflow:
     command: !override
       - sh
@@ -464,6 +502,10 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_console
   dsn_exp:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_exp
+  dsn_features_loader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_features_loader
+  dsn_features_reader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_features_reader
   dsn_inf:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_inf
   dsn_migrate_app:
@@ -492,6 +534,10 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez_db_password
   minio_aws_credentials:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_aws_credentials
+  minio_mlflow_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_mlflow_password
+  minio_mlflow_user:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_mlflow_user
   minio_root_password:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_root_password
   minio_root_user:

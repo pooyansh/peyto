@@ -31,6 +31,7 @@ PEYTO_DSN_SERVICES = {
     "bootstrap-key": "PEYTO_MIGRATE_APP_DSN_FILE",
 }
 SECRET_NAME_RE = re.compile(r"(DSN|PASSWORD|_PW|SECRET|WEBHOOK|_KEY)(_FILE)?$")
+WEBHOOK_URL = "https://hooks.example.test/services/T0000/B0000/abcdefghijklmnopqrstuvwx"
 FRONT_DOOR_PORTS = {8443}  # caddy: the apps and MLflow (HTTPS port is the same inside)
 REPLICATED = ("api", "serve")
 # Who may read which feature-store login, and nobody else.
@@ -74,12 +75,13 @@ def _render(secrets_dir: Path, *profiles: str) -> tuple[str, dict[str, Any]]:
 def secrets_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     target = tmp_path_factory.mktemp("cloud") / "secrets"
     ms.make_secrets(target)
+    (target / "alert_webhook").write_text(WEBHOOK_URL)  # make_secrets leaves an existing file
     return target
 
 
 @pytest.fixture(scope="module")
 def rendered(secrets_dir: Path) -> tuple[str, dict[str, Any]]:
-    return _render(secrets_dir, "prefect", "lineage-ui")
+    return _render(secrets_dir, "prefect", "lineage-ui", "tools")
 
 
 @pytest.fixture(scope="module")
@@ -113,6 +115,31 @@ def test_no_secret_value_appears_in_the_rendered_config(
             assert value not in text, path.name
 
 
+def test_the_webhook_url_is_a_secret_file_and_absent_from_the_rendered_config(
+    rendered: tuple[str, dict[str, Any]], services: dict[str, dict[str, Any]]
+) -> None:
+    assert WEBHOOK_URL not in rendered[0]
+    assert services["monitor"]["environment"]["PEYTO_ALERT_WEBHOOK_FILE"] == (
+        "/run/secrets/alert_webhook"
+    )
+    assert "PEYTO_ALERT_WEBHOOK" not in services["monitor"]["environment"]
+
+
+def test_tool_services_are_opt_in_one_offs_with_one_login_each(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    load, sdk = services["peyto-load"], services["sdk-client"]
+    assert load["profiles"] == sdk["profiles"] == ["tools"]
+    assert _secrets(load) == {"dsn_features_loader"}
+    assert _secrets(sdk) == {"dsn_features_reader"}
+    for service in (load, sdk):
+        assert set(service["networks"]) == {"data"}
+        assert not service.get("ports")
+        assert service["restart"] == "no"
+    assert load["entrypoint"] == ["peyto-load"]
+    assert sdk["environment"] == {"PEYTO_FEATURES_DSN_FILE": "/run/secrets/dsn_features_reader"}
+
+
 def test_secret_like_variables_are_only_ever_file_references(
     services: dict[str, dict[str, Any]],
 ) -> None:
@@ -141,7 +168,12 @@ def test_each_service_mounts_only_its_own_secrets(services: dict[str, dict[str, 
     assert _secrets(services["serve"]) == {"dsn_serve", "role_password_feast_serve"}
     assert _secrets(services["mlflow"]) == {"dsn_mlflow_backend", "minio_aws_credentials"}
     assert _secrets(services["minio"]) == {"minio_root_user", "minio_root_password"}
-    assert _secrets(services["minio-init"]) == {"minio_root_user", "minio_root_password"}
+    assert _secrets(services["minio-init"]) == {
+        "minio_root_user",
+        "minio_root_password",
+        "minio_mlflow_user",
+        "minio_mlflow_password",
+    }
     assert _secrets(services["marquez"]) == {"role_password_marquez_role"}
     assert _secrets(services["bootstrap-key"]) == {
         "dsn_migrate_app",
@@ -274,6 +306,7 @@ def test_only_services_that_need_a_database_join_the_data_network(
     assert on_data == {
         *DATABASES, "migrate", "bootstrap-key", "feast-apply", "mlflow", "marquez", "api",
         "worker-exp", "worker-inf", "monitor", "serve", "console", "minio", "minio-init",
+        "peyto-load", "sdk-client",
     }  # fmt: skip
     for name in ("scheduler", "marquez-web", "prefect-scheduler", "prefect-server"):
         assert set(services[name]["networks"]) == {"app"}, name
@@ -433,7 +466,7 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication
 
 
-PINNED_RE = re.compile(r":RELEASE\.\d{4}-\d{2}-\d{2}T[\d-]+Z$")
+PINNED_RE = re.compile(r":RELEASE\.\d{4}-\d{2}-\d{2}T[\d-]+Z@sha256:[0-9a-f]{64}$")
 
 
 def _command_text(service: dict[str, Any]) -> str:
@@ -456,7 +489,9 @@ def test_minio_is_pinned_private_and_reads_its_login_from_secret_files(
     assert PINNED_RE.search(init["image"])
     assert init["restart"] == "no"
     assert set(init["networks"]) == {"data"}
-    assert "mb --ignore-existing local/mlflow" in " ".join(init["entrypoint"])
+    script = " ".join(init["entrypoint"])
+    assert "mb --ignore-existing local/mlflow" in script
+    assert "admin policy create local mlflow-bucket" in script and "policy attach" in script
     assert init["depends_on"]["minio"]["condition"] == "service_healthy"
 
 
@@ -480,9 +515,17 @@ def test_mlflow_stores_artifacts_in_minio_and_exposes_no_secret_in_args_or_env(
 def test_only_mlflow_and_minio_hold_storage_credentials(
     services: dict[str, dict[str, Any]],
 ) -> None:
-    held = {"minio_root_user", "minio_root_password", "minio_aws_credentials"}
+    held = {
+        "minio_root_user",
+        "minio_root_password",
+        "minio_mlflow_user",
+        "minio_mlflow_password",
+        "minio_aws_credentials",
+    }
     holders = {name for name, service in services.items() if _secrets(service) & held}
     assert holders == {"minio", "minio-init", "mlflow"}
+    root = {"minio_root_user", "minio_root_password"}
+    assert _secrets(services["mlflow"]).isdisjoint(root)  # MLflow never holds the root login
     for name, service in services.items():
         env = service.get("environment", {})
         if name not in ("mlflow", "minio"):
