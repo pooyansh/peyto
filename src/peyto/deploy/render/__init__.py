@@ -37,12 +37,10 @@ def render(
         File name to file content.
 
     Raises:
-        RenderError: The target or secret store has no renderer yet.
+        RenderError: The target has no renderer yet.
     """
     out = out_rel or default_out(config)
     if config.target in COMPOSE_TARGETS:
-        if config.secrets.store == "keychain":  # removed by Task 11
-            raise RenderError("keychain store arrives with peyto-secrets")
         return render_compose(config, out, repo_env=repo_env)
     raise RenderError(f"no renderer for target {config.target!r} yet")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,8 @@ from typing import Any
 import pytest
 
 from peyto.deploy import cli
+from peyto.secrets_cli.catalog import ensure_local_secrets
+from peyto.secrets_cli.stores import KeychainStore
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = ROOT / "deploy" / "examples"
@@ -267,3 +270,142 @@ def test_check_fails_when_the_dex_issuer_port_differs_from_the_deployment(
     assert cli.main([*base, "check", "--out", str(out)]) == 1
     printed = capsys.readouterr().out
     assert "9999" in printed and "8443" in printed and "--https-port 8443" in printed
+
+
+# --- The keychain store ------------------------------------------------------------------------
+
+
+class MemoryKeyring:
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.items.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.items[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        del self.items[(service, username)]
+
+
+@pytest.fixture
+def keychain_cfg(tmp_path: Path) -> Path:
+    path = tmp_path / "peyto.deploy.yaml"
+    shutil.copy(EXAMPLES / "cloud-keychain.peyto.deploy.yaml", path)
+    return path
+
+
+@pytest.fixture
+def keyring_memory(monkeypatch: pytest.MonkeyPatch) -> MemoryKeyring:
+    backend = MemoryKeyring()
+    monkeypatch.setattr(cli, "open_keychain", lambda service: KeychainStore(service, backend))
+    return backend
+
+
+def _filled(backend: MemoryKeyring) -> None:
+    ensure_local_secrets(KeychainStore("peyto/peyto-cloud", backend), materialize=False)
+
+
+def test_compose_gives_the_child_the_keychain_secrets_and_leaves_os_environ_alone(
+    keychain_cfg: Path,
+    tmp_path: Path,
+    keyring_memory: MemoryKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _filled(keyring_memory)
+    calls: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> _Done:
+        if "version" in cmd:
+            return _Done(stdout="2.32.4\n")
+        calls.append({"cmd": cmd, **kwargs})
+        return _Done()
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    out = tmp_path / "out"
+    base = ["-c", str(keychain_cfg), "--root", str(ROOT)]
+    assert cli.main([*base, "render", "--out", str(out)]) == 0
+    assert cli.main([*base, "compose", "--out", str(out), "--", "ps"]) == 0
+    env = calls[0]["env"]
+    assert env["PEYTO_SECRET_DSN_API"] == keyring_memory.items[("peyto/peyto-cloud", "dsn_api")]
+    assert "peyto.localhost:8443/dex" in env["PEYTO_SECRET_DEX_CONFIG"]  # derived at use
+    assert calls[0]["cmd"][:2] == ["docker", "compose"]
+    assert "PEYTO_SECRET_DSN_API" not in os.environ
+
+
+def test_compose_stops_and_points_at_init_when_the_keychain_lacks_a_secret(
+    keychain_cfg: Path,
+    tmp_path: Path,
+    keyring_memory: MemoryKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _filled(keyring_memory)
+    del keyring_memory.items[("peyto/peyto-cloud", "dsn_api")]
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: _Done(stdout="2.32.4\n"))
+    out = tmp_path / "out"
+    base = ["-c", str(keychain_cfg), "--root", str(ROOT)]
+    cli.main([*base, "render", "--out", str(out)])
+    assert cli.main([*base, "compose", "--out", str(out), "--", "ps"]) == 1
+    err = capsys.readouterr().err
+    assert "dsn_api" in err and "peyto-secrets init" in err
+
+
+def test_check_names_a_secret_missing_from_the_keychain(
+    keychain_cfg: Path,
+    tmp_path: Path,
+    keyring_memory: MemoryKeyring,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _filled(keyring_memory)
+    del keyring_memory.items[("peyto/peyto-cloud", "dsn_api")]
+    out = tmp_path / "out"
+    base = ["-c", str(keychain_cfg), "--root", str(ROOT)]
+    cli.main([*base, "render", "--out", str(out)])
+    assert cli.main([*base, "check", "--out", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "missing secret: dsn_api" in printed
+    assert "missing secret: dex_config" not in printed  # derived at use
+
+
+def test_check_passes_when_the_keychain_holds_every_secret(
+    keychain_cfg: Path, tmp_path: Path, keyring_memory: MemoryKeyring
+) -> None:
+    _filled(keyring_memory)
+    out = tmp_path / "out"
+    base = ["-c", str(keychain_cfg), "--root", str(ROOT)]
+    cli.main([*base, "render", "--out", str(out)])
+    assert cli.main([*base, "check", "--out", str(out)]) == 0
+
+
+def test_the_live_tls_context_trusts_the_stored_ca_without_a_file(
+    keychain_cfg: Path, keyring_memory: MemoryKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _filled(keyring_memory)
+    seen: dict[str, Any] = {}
+
+    def spy(*args: Any, **kwargs: Any) -> object:
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(cli.ssl, "create_default_context", spy)
+    cli._tls(cli.load_config(keychain_cfg), ROOT)
+    assert seen == {"cadata": keyring_memory.items[("peyto/peyto-cloud", "ca.crt")]}
+
+
+def test_a_keychain_that_cannot_be_opened_exits_2_with_one_line(
+    keychain_cfg: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def broken(service: str) -> KeychainStore:
+        raise cli.StoreError("no OS keychain is available here (headless?); use --store file")
+
+    monkeypatch.setattr(cli, "open_keychain", broken)
+    out = tmp_path / "out"
+    base = ["-c", str(keychain_cfg), "--root", str(ROOT)]
+    cli.main([*base, "render", "--out", str(out)])
+    assert cli.main([*base, "check", "--out", str(out)]) == 2
+    assert "no OS keychain" in capsys.readouterr().err

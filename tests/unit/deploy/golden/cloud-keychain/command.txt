@@ -1,0 +1,1 @@
+peyto-secrets exec --store keychain --namespace peyto/peyto-cloud --https-port 8443 -- docker compose -p peyto-cloud --env-file build/deploy/peyto-cloud/peyto.env -f compose.yaml -f compose.cloud.yaml -f build/deploy/peyto-cloud/compose.peyto.yaml up -d --build
