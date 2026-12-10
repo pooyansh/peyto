@@ -678,8 +678,9 @@ console service. For a real identity provider, replace Dex's static users with a
 - **`--static-prefix /mlflow` is used.** MLflow 3.18 works under it: the UI (its script and CSS
   paths are relative), the REST API, `/mlflow/health` and the artifact proxy all answer under
   `/mlflow`, so Caddy forwards the path unchanged behind the same `import sso` as the console.
-  The separate `:5000` site, its host port, `PEYTO_MLFLOW_PORT` and the public host names in
-  `--allowed-hosts` are gone; Caddy sets `Host: mlflow:5000` on the proxied request.
+  The separate `:5000` site, its host port and `PEYTO_MLFLOW_PORT` are gone. Caddy passes the
+  real `Host` on, and `--allowed-hosts` lists `peyto.localhost:<PEYTO_HTTPS_PORT>` and
+  `peyto.localhost` next to the internal names.
   `/mlflow` redirects to `/mlflow/`.
 - **Browser origin:** MLflow rejects a request whose `Origin` header it does not know with
   `403 Cross-origin request blocked`, and the UI's POSTs carry the public origin. The command

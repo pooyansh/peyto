@@ -540,6 +540,10 @@ def test_mlflow_runs_under_the_prefix_and_every_client_uses_it(
     assert '--cors-allowed-origins "https://peyto.localhost:8443"' in _command_text(
         services["mlflow"]
     )  # the browser's Origin on the UI's POSTs
+    assert (
+        '"mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost:8443,peyto.localhost"'
+        in _command_text(services["mlflow"])
+    )  # Caddy passes the public Host on
     assert "/mlflow/health" in " ".join(services["mlflow"]["healthcheck"]["test"])
     clients = [n for n, s in services.items() if "MLFLOW_TRACKING_URI" in s.get("environment", {})]
     assert set(clients) == {"api", "worker-exp", "worker-inf", "monitor", "serve"}

@@ -248,7 +248,7 @@ services:
         --artifacts-destination s3://mlflow --serve-artifacts
         --static-prefix /mlflow
         --cors-allowed-origins "https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}"
-        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000"
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost:${PEYTO_HTTPS_PORT:-8443},peyto.localhost"
     environment:
       MLFLOW_BACKEND_DSN: !reset null
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000

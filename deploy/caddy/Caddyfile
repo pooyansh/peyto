@@ -83,15 +83,13 @@ peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 	}
 
 	# MLflow runs with --static-prefix /mlflow, so the path is forwarded as it is. The UI, the
-	# REST API and the artifact proxy all live under it. MLflow validates the Host header
-	# against its allow list; the public port varies, so the name it sees is fixed.
+	# REST API and the artifact proxy all live under it. The real Host is passed on: MLflow
+	# validates it against its --allowed-hosts list, which names the public host and port.
 	redir /mlflow /mlflow/ permanent
 
 	handle /mlflow/* {
 		import sso
-		reverse_proxy mlflow:5000 {
-			header_up Host mlflow:5000
-		}
+		reverse_proxy mlflow:5000
 	}
 
 	# Everything else is the console (single replica), behind the sign-in.
