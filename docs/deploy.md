@@ -607,6 +607,12 @@ keychain under the service `peyto/local`.
   from the same store.
 - **`--store file`** keeps the phase 1 layout (one file per secret in `./secrets`) for CI and
   headless machines.
+- **Paths and port.** A relative `secrets.dir` or `--dir` is relative to `--root` (default: the
+  current directory), the same rule `peyto-deploy` uses. Without `--https-port` or a deployment
+  file, the HTTPS port is `$PEYTO_HTTPS_PORT`, then 8443.
+- **What `exec` exports.** Only the secrets the compose overlay maps, never the CA key or the demo
+  passwords and hashes. An empty `alert_webhook` is passed as one newline, because Compose writes
+  no file for an empty value and the monitor reads the file; the newline reads back as no webhook.
 - **Item size.** A Windows Credential Manager item holds about 1280 characters (2560 bytes of
   UTF-16). `dex_config` does not fit, so it is never stored in the keychain: `exec` and
   `peyto-deploy compose` build it from `dex_client_secret`, the demo hashes and the deployment's
@@ -1038,6 +1044,7 @@ stop the dev stack's tests before it, and run only one of the live check and the
   expired needs a new `bootstrap_admin_key` or a rotation.
 - **`bootstrap-key` exits 2 with "already registered differently".** The stored key has other roles
   or a different principal, or was revoked. Use a new secret.
-- **Port 18443 or 8443 is taken.** Set `PEYTO_HTTPS_PORT` and regenerate `dex_config`.
+- **Port 18443 or 8443 is taken.** Set `PEYTO_HTTPS_PORT` and run `peyto-secrets init --store file` again to rewrite `dex_config`
+  (the keychain store derives it at use, so it follows `front_door.https_port` by itself).
 - **The smoke test cannot reach Docker bind mounts.** Make sure the temporary directory is shared
   with Docker Desktop.

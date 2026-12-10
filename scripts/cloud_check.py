@@ -75,6 +75,7 @@ SERVICES = (
     "minio-init",
     "mlflow",
     "worker-exp",
+    "monitor",
 )
 MIN_SECRET_LEN = 8
 SCAN_MIN_LEN = 16  # shorter values are too common in files to mean a leak
@@ -770,16 +771,42 @@ def _no_plaintext_checks(
     )
 
 
-def _store_and_stack(kind: str, work: str) -> tuple[SecretStore, Stack]:
-    """The throw-away store (files in ``work`` or a keychain service) and the stack that uses it."""
+def _open_store(kind: str, work: str) -> SecretStore:
+    """The throw-away store: files in ``work``, or an empty keychain service named for this run."""
     if kind == "keychain":
-        namespace = f"peyto/{PROJECT}-{os.getpid()}"
-        store: SecretStore = open_keychain(namespace)
-        ensure_local_secrets(store, https_port=int(HTTPS_PORT), materialize=False)
-        return store, keychain_stack(store, namespace, str(Path(work) / "rendered"))
-    store = FileStore(Path(work) / "secrets")
-    ensure_local_secrets(store, https_port=int(HTTPS_PORT))
-    return store, file_stack(store)
+        return open_keychain(f"peyto/{PROJECT}-{os.getpid()}")
+    return FileStore(Path(work) / "secrets")
+
+
+def _with_store(
+    store: SecretStore, kind: str, work: str, keep: bool, results: list[tuple[str, bool]]
+) -> None:
+    """Fill ``store``, start the stack on it, run the checks and clean up.
+
+    The keychain service is cleared however the run ends, unless ``keep`` leaves the stack (and
+    so its secrets) in place: then its name is printed so it can be cleared later.
+    """
+    try:
+        ensure_local_secrets(
+            store, https_port=int(HTTPS_PORT), materialize=isinstance(store, FileStore)
+        )
+        if isinstance(store, KeychainStore):
+            stack = keychain_stack(store, store.service, str(Path(work) / "rendered"))
+        elif isinstance(store, FileStore):
+            stack = file_stack(store)
+        else:
+            raise TypeError(f"no stack for {store.label}")
+        try:
+            _run_checks(stack, store, kind, results)
+        finally:
+            if not keep:
+                stack.run("down", "-v", "--remove-orphans")
+    finally:
+        if isinstance(store, KeychainStore):
+            if keep:
+                print(f"--keep: the keychain service {store.service} still holds the secrets")
+            else:
+                store.clear()  # the throw-away service never outlives the run
 
 
 def _run_checks(
@@ -814,14 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     results: list[tuple[str, bool]] = []
     with scratch_dir("peyto-cloudcheck-", args.keep) as tmp:
-        store, stack = _store_and_stack(args.store, str(tmp))
-        try:
-            _run_checks(stack, store, args.store, results)
-        finally:
-            if not args.keep:
-                stack.run("down", "-v", "--remove-orphans")
-            if isinstance(store, KeychainStore):
-                store.clear()  # the throw-away service never outlives the run
+        store = _open_store(args.store, str(tmp))
+        _with_store(store, args.store, str(tmp), args.keep, results)
     failed = [name for name, ok in results if not ok]
     print(f"{len(results) - len(failed)}/{len(results)} checks passed")
     return 1 if failed else 0

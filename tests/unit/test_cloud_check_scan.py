@@ -136,3 +136,52 @@ def test_the_repo_scan_state_notices_a_touched_secrets_folder(tmp_path: Path) ->
     (tmp_path / "secrets").mkdir()
     (tmp_path / "secrets" / "x").write_text("1")
     assert cloud_check.folder_state(tmp_path / "secrets") != before
+
+
+class MemoryKeyring:
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.items.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.items[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        del self.items[(service, username)]
+
+
+def _failing_fill(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fill(store: Any, **kwargs: Any) -> list[str]:
+        store.put("dsn_api", "partial-value-1234567890")
+        raise RuntimeError("fill died")
+
+    monkeypatch.setattr(cloud_check, "ensure_local_secrets", fill)
+
+
+def test_the_throwaway_keychain_is_cleared_when_filling_it_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from peyto.secrets_cli.stores import KeychainStore
+
+    backend = MemoryKeyring()
+    store = KeychainStore("peyto/x", backend)
+    _failing_fill(monkeypatch)
+    with pytest.raises(RuntimeError):
+        cloud_check._with_store(store, "keychain", str(tmp_path), False, [])
+    assert backend.items == {}
+
+
+def test_keep_leaves_the_keychain_and_prints_its_namespace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.secrets_cli.stores import KeychainStore
+
+    backend = MemoryKeyring()
+    store = KeychainStore("peyto/x", backend)
+    _failing_fill(monkeypatch)
+    with pytest.raises(RuntimeError):
+        cloud_check._with_store(store, "keychain", str(tmp_path), True, [])
+    assert backend.items
+    assert "peyto/x" in capsys.readouterr().out
