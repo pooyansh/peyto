@@ -96,15 +96,21 @@ def test_proxy_mode_with_an_unknown_group_answers_403(proxied: TestClient) -> No
     assert proxied.get("/time", headers=_headers(groups="strangers")).status_code == 403
 
 
-def test_proxy_mode_shows_the_signed_in_user_and_role(proxied: TestClient) -> None:
-    r = proxied.get("/time", headers=_headers(user="grace", groups="peyto-approver"))
+def test_proxy_mode_shows_the_email_and_role_of_the_signed_in_user(proxied: TestClient) -> None:
+    r = proxied.get("/time", headers=_headers(user="opaque-id", groups="peyto-approver"))
     assert r.status_code == 200
-    assert "grace" in r.text and "approver" in r.text
+    assert "ada@example.org &middot; approver" in r.text
+
+
+def test_proxy_mode_falls_back_to_the_user_name_without_an_email(proxied: TestClient) -> None:
+    headers = {k: v for k, v in _headers(user="grace").items() if k != EMAIL}
+    assert "grace &middot; viewer" in proxied.get("/time", headers=headers).text
 
 
 def test_proxy_mode_escapes_the_user_name(proxied: TestClient) -> None:
-    r = proxied.get("/time", headers=_headers(user="<b>x</b>"))
-    assert "<b>x</b>" not in r.text
+    headers = {k: v for k, v in _headers(user="<b>x</b>").items() if k != EMAIL}
+    r = proxied.get("/time", headers=headers)
+    assert "<b>x</b>" not in r.text and "&lt;b&gt;x&lt;/b&gt;" in r.text
 
 
 def test_proxy_mode_keeps_healthz_open_for_container_probes(proxied: TestClient) -> None:

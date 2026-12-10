@@ -72,6 +72,11 @@ class Principal:
     email: str | None
     role: Role
 
+    @property
+    def display_name(self) -> str:
+        """What the page shows: the email when known (the user may be an opaque id)."""
+        return self.email or self.user
+
 
 def auth_mode_from_env(env: Mapping[str, str]) -> AuthMode:
     """Read ``PEYTO_CONSOLE_AUTH`` (``none`` by default).
