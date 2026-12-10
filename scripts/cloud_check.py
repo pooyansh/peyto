@@ -25,7 +25,7 @@ network only, the MLflow UI and REST work behind the login, and no database or M
 appears in the command, environment, process list or logs of mlflow, minio and the peyto services;
 MLflow's MinIO login is a bucket-scoped user (it lists its bucket, cannot create buckets or
 administer) and the MLflow container has no MinIO root credential.
-Needs Docker, curl and Compose >= 2.24.4.
+Needs Docker and Compose >= 2.24.4.
 Exits 0 when every check passes. Passwords are never printed.
 """
 
@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from make_secrets import PUBLIC_HOST
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
@@ -71,7 +72,6 @@ PSQL_TARGET = "host=postgres dbname=forecast_app user=api_role"
 HTTPS_PORT = "18443"
 FRONT_DOOR = f"https://peyto.localhost:{HTTPS_PORT}"
 MLFLOW_DOOR = f"{FRONT_DOOR}/mlflow"
-PUBLIC_HOST = "peyto.localhost"
 SSO_SERVICES = ("dex", "oauth2-proxy")
 STORAGE_SERVICES = ("mlflow", "minio")
 MINIO_SECRETS = (
@@ -97,7 +97,6 @@ FORGED = {
 ROLE_RE = re.compile(r'class="who"[^>]*>([^<]*)<')
 FORM_ACTION_RE = re.compile(r'<form[^>]*action="([^"]*)"')
 SPREAD_WAIT_SECONDS = 60.0
-CURL_TIMEOUT = "10"
 
 __all__ = ["FRONT_DOOR", "HTTPS_PORT", "Stack", "main"]
 
@@ -173,9 +172,23 @@ def _record(results: list[tuple[str, bool]], name: str, ok: bool) -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}")
 
 
-def _secret_files(secrets_dir: Path) -> list[Path]:
-    """Secret files long enough that finding one in a log means a leak."""
-    return [p for p in secrets_dir.iterdir() if p.is_file() and p.stat().st_size > MIN_SECRET_LEN]
+def _docker(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``docker`` with ``args``; never raises on a non-zero exit."""
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+
+
+def _secret_values(secrets_dir: Path) -> dict[str, str]:
+    """Secret name -> value, for files long enough that finding one in a log means a leak."""
+    return {
+        p.name: p.read_text().strip()
+        for p in secrets_dir.iterdir()
+        if p.is_file() and p.stat().st_size > MIN_SECRET_LEN
+    }
+
+
+def _leaked(secrets_dir: Path, shown: str) -> list[str]:
+    """Names of the secrets whose value appears in ``shown``."""
+    return [name for name, value in _secret_values(secrets_dir).items() if value in shown]
 
 
 def _checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
@@ -233,52 +246,27 @@ def _checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) ->
     )
 
 
-def _curl(ca: Path, url: str, *extra: str) -> tuple[int, dict[str, str]]:
-    """Request ``url`` on this machine's published port; returns (status, lower-cased headers)."""
-    port = url.rsplit(":", 1)[1].split("/", 1)[0]
-    done = subprocess.run(
-        [
-            "curl",
-            "-sS",
-            "--max-time",
-            CURL_TIMEOUT,
-            "--cacert",
-            str(ca),
-            "--resolve",
-            f"peyto.localhost:{port}:127.0.0.1",
-            "-o",
-            os.devnull,
-            "-D",
-            "-",
-            "-w",
-            "\nstatus=%{http_code}",
-            *extra,
-            url,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    status = re.search(r"status=(\d+)\s*$", done.stdout)
-    headers = {
-        key.strip().lower(): value.strip()
-        for key, _, value in (line.partition(":") for line in done.stdout.splitlines())
-        if value
-    }
-    return (int(status.group(1)) if status else 0), headers
+def _get(client: httpx.Client, url: str) -> tuple[int, httpx.Headers]:
+    """GET ``url`` without following redirects; (0, no headers) when the request fails."""
+    try:
+        response = client.get(url)
+    except httpx.HTTPError:
+        return 0, httpx.Headers()
+    return response.status_code, response.headers
 
 
-def _instances(ca: Path, url: str, *extra: str) -> set[str]:
+def _instances(client: httpx.Client, url: str) -> set[str]:
     """The distinct ``X-Peyto-Instance`` values seen over repeated requests to ``url``."""
     seen: set[str] = set()
     deadline = time.monotonic() + SPREAD_WAIT_SECONDS
-    while time.monotonic() < deadline and len(seen) < REPLICAS:
+    while time.monotonic() < deadline:
         for _ in range(SPREAD_ROUNDS):
-            _, headers = _curl(ca, url, *extra)
+            _, headers = _get(client, url)
             if "x-peyto-instance" in headers:
                 seen.add(headers["x-peyto-instance"])
-        if len(seen) < REPLICAS:
-            time.sleep(POLL_SECONDS)
+            if len(seen) >= REPLICAS:
+                return seen
+        time.sleep(POLL_SECONDS)
     return seen
 
 
@@ -301,23 +289,26 @@ def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str,
         "(g2) only caddy publishes host ports, on 127.0.0.1",
         _published(stack) == {"caddy": {"127.0.0.1"}},
     )
-    for name, url, wanted in (
-        ("(h1) console through caddy, no login: redirect", f"{FRONT_DOOR}/", 302),
-        ("(h2) api /healthz through caddy, no SSO", f"{FRONT_DOOR}/healthz", 200),
-        ("(h3) mlflow through caddy, no login: redirect", f"{MLFLOW_DOOR}/health", 302),
-        ("(h4) serve through caddy (no key: 401)", f"{FRONT_DOOR}/v1/online/features", 401),
-    ):
-        status, _ = _curl(ca, url)
-        _record(results, f"{name} answers {wanted}", status == wanted)
-    api_ids = _instances(ca, f"{FRONT_DOOR}/healthz")
-    print(f"      api instances: {sorted(api_ids)}")
-    _record(results, f"(h5) api: {REPLICAS} distinct instances behind caddy", len(api_ids) == 2)
-    serve_ids = _instances(ca, f"{FRONT_DOOR}/v1/online/features")
-    print(f"      serve instances: {sorted(serve_ids)}")
-    _record(results, f"(h6) serve: {REPLICAS} distinct instances behind caddy", len(serve_ids) == 2)
-    _record(
-        results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
-    )
+    with _resolve_public_host(), _client(ca) as client:
+        for name, url, wanted in (
+            ("(h1) console through caddy, no login: redirect", f"{FRONT_DOOR}/", 302),
+            ("(h2) api /healthz through caddy, no SSO", f"{FRONT_DOOR}/healthz", 200),
+            ("(h3) mlflow through caddy, no login: redirect", f"{MLFLOW_DOOR}/health", 302),
+            ("(h4) serve through caddy (no key: 401)", f"{FRONT_DOOR}/v1/online/features", 401),
+        ):
+            status, _ = _get(client, url)
+            _record(results, f"{name} answers {wanted}", status == wanted)
+        api_ids = _instances(client, f"{FRONT_DOOR}/healthz")
+        print(f"      api instances: {sorted(api_ids)}")
+        _record(results, f"(h5) api: {REPLICAS} distinct instances behind caddy", len(api_ids) == 2)
+        serve_ids = _instances(client, f"{FRONT_DOOR}/v1/online/features")
+        print(f"      serve instances: {sorted(serve_ids)}")
+        _record(
+            results, f"(h6) serve: {REPLICAS} distinct instances behind caddy", len(serve_ids) == 2
+        )
+        _record(
+            results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
+        )
     _sso_checks(stack, secrets_dir, results)
     _artifact_checks(stack, secrets_dir, results)
     _failover_checks(stack, ca, results)
@@ -466,26 +457,18 @@ def _viewer_session_checks(session: httpx.Client, results: list[tuple[str, bool]
 
 def _sso_secret_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
     """(j9) No secret value in the SSO containers' command, environment or logs."""
-    ids = [i for s in SSO_SERVICES for i in stack.run("ps", "-q", s).stdout.split()]
-    inspected = subprocess.run(
-        ["docker", "inspect", *ids], capture_output=True, text=True, check=False
-    ).stdout
-    logs = stack.run("logs", "--no-color", *SSO_SERVICES)
-    shown = inspected + logs.stdout + logs.stderr
-    leaked = [p.name for p in _secret_files(secrets_dir) if p.read_text().strip() in shown]
+    count, shown = _inspect_text(stack, SSO_SERVICES)
     _record(
         results,
         "(j9) no secret value in the dex and oauth2-proxy command, environment or logs",
-        len(ids) == len(SSO_SERVICES) and not leaked,
+        count == len(SSO_SERVICES) and not _leaked(secrets_dir, shown),
     )
 
 
 def _inspect_text(stack: Stack, services: Sequence[str]) -> tuple[int, str]:
     """(containers found, ``docker inspect`` plus logs of every container of ``services``)."""
     ids = [i for s in services for i in stack.run("ps", "-a", "-q", s).stdout.split()]
-    inspected = subprocess.run(
-        ["docker", "inspect", *ids], capture_output=True, text=True, check=False
-    ).stdout
+    inspected = _docker("inspect", *ids).stdout
     logs = stack.run("logs", "--no-color", *services)
     return len(ids), inspected + logs.stdout + logs.stderr
 
@@ -519,30 +502,14 @@ def _artifact_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, b
         "/artifacts/model/MLmodel" in listing and "/artifacts/model/python_model.pkl" in listing,
     )
     minio_ids = stack.run("ps", "-q", "minio").stdout.split()
-    ports = subprocess.run(
-        [
-            "docker",
-            "inspect",
-            "-f",
-            "{{json .NetworkSettings.Ports}}|{{json .HostConfig.PortBindings}}",
-            *minio_ids,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
-    networks = subprocess.run(
-        [
-            "docker",
-            "inspect",
-            "-f",
-            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
-            *minio_ids,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.split()
+    ports = _docker(
+        "inspect", "-f",
+        "{{json .NetworkSettings.Ports}}|{{json .HostConfig.PortBindings}}", *minio_ids,
+    ).stdout.strip()  # fmt: skip
+    networks = _docker(
+        "inspect", "-f",
+        "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", *minio_ids,
+    ).stdout.split()  # fmt: skip
     _record(
         results,
         "(k3) minio has no host port and is only on the data network",
@@ -584,22 +551,20 @@ def _storage_scope_checks(stack: Stack, results: list[tuple[str, bool]]) -> None
 
 def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
     """(k4-k6) No secret file's value in the config, process list or logs where it must not be."""
-    secret_values = {p.name: p.read_text().strip() for p in _secret_files(secrets_dir)}
+    secret_values = _secret_values(secrets_dir)
     count, shown = _inspect_text(stack, STORAGE_SERVICES)
-    leaked = [name for name, value in secret_values.items() if value in shown]
     _record(
         results,
         "(k4) no secret value in the mlflow and minio command, environment or logs",
-        count == len(STORAGE_SERVICES) and not leaked,
+        count == len(STORAGE_SERVICES) and not _leaked(secrets_dir, shown),
     )
     processes = stack.run(
         "exec", "-T", "mlflow", "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"
     ).stdout
-    leaked = [name for name, value in secret_values.items() if value in processes]
     _record(
         results,
         "(k5) no secret value in the mlflow process list (ps)",
-        "mlflow server" in processes and not leaked,
+        "mlflow server" in processes and not _leaked(secrets_dir, processes),
     )
     count, shown = _inspect_text(stack, CLIENT_SERVICES)
     minio_values = [secret_values[name] for name in MINIO_SECRETS]
@@ -624,19 +589,15 @@ def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) ->
             _record(results, f"(i) {service}: replicas found to kill", False)
             continue
         victim, survivor = ids
-        survivor_host = subprocess.run(
-            ["docker", "inspect", "-f", "{{.Config.Hostname}}", survivor],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.strip()
-        subprocess.run(["docker", "kill", victim], capture_output=True, check=False)
+        survivor_host = _docker("inspect", "-f", "{{.Config.Hostname}}", survivor).stdout.strip()
+        _docker("kill", victim)
         seen: set[str] = set()
         statuses: list[int] = []
-        for _ in range(FAILOVER_REQUESTS):
-            status, headers = _curl(ca, f"{FRONT_DOOR}{path}")
-            statuses.append(status)
-            seen.add(headers.get("x-peyto-instance", "-"))
+        with _resolve_public_host(), _client(ca) as client:
+            for _ in range(FAILOVER_REQUESTS):
+                status, headers = _get(client, f"{FRONT_DOOR}{path}")
+                statuses.append(status)
+                seen.add(headers.get("x-peyto-instance", "-"))
         print(f"      {service} after the kill: {sorted(set(statuses))}, {sorted(seen)}")
         _record(
             results,
@@ -668,8 +629,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _front_door_checks(stack, secrets_dir, results)
             logs = stack.run("logs", "--no-color", "migrate", "bootstrap-key")
             shown = logs.stdout + logs.stderr
-            leaked = [p.name for p in _secret_files(secrets_dir) if p.read_text().strip() in shown]
-            _record(results, "no secret value appears in the one-shot logs", not leaked)
+            _record(
+                results,
+                "no secret value appears in the one-shot logs",
+                not _leaked(secrets_dir, shown),
+            )
         finally:
             if not args.keep:
                 stack.run("down", "-v", "--remove-orphans")
