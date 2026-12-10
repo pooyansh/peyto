@@ -326,7 +326,8 @@ The API, serve, the monitor and both workers read the registry location from the
 (required for `filesystem`), `MLFLOW_TRACKING_URI` (required for `mlflow`) and the optional
 `MLFLOW_REGISTRY_URI` and `PEYTO_MLFLOW_ARTIFACT_ROOT`. The inference worker wraps the registry
 read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
-`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf`.
+`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf` (the
+cloud overlay adds the `/mlflow` path).
 
 ## Smoke-test the stack
 
@@ -442,7 +443,7 @@ exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--
 `compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login
 has a password, Postgres only speaks TLS, no secret is an environment value, and the networks are
 private, Caddy is the only way in, and the console and MLflow need a single sign-on login. It is a
-rehearsal on one machine; MinIO is added by a later step.
+rehearsal on one machine. MLflow keeps its artifacts in MinIO (Artifact storage below).
 
 ```sh
 uv run python scripts/make_secrets.py            # writes ./secrets (see Generating secrets)
@@ -491,8 +492,9 @@ What the overlay changes:
   monitor's skew check reads the online store as `feast_worker` (it holds one `FEAST_PG_PW` per
   process, so it cannot also hold `feast_serve`). `PEYTO_ALERT_WEBHOOK_FILE` points at
   `secrets/alert_webhook`, an empty file until you put the webhook URL in it.
-- **Images that read no `*_FILE`:** `mlflow` exports its backend URI (`dsn_mlflow_backend`, login
-  `mlflow_role`) from the secret in its command; `marquez` exports `POSTGRES_PASSWORD` from
+- **Images that read no `*_FILE`:** `mlflow` exports `MLFLOW_BACKEND_STORE_URI` (from
+  `dsn_mlflow_backend`, login `mlflow_role`) in its entry shell and then `exec`s the server, so
+  the URI is in no argument (`ps`, `docker inspect`); `marquez` exports `POSTGRES_PASSWORD` from
   `role_password_marquez_role` in its entrypoint and logs in as `marquez_role` with
   `POSTGRES_URL_PARAMS=?sslmode=require` (appended to the JDBC url in `deploy/marquez.yml`).
   `marquez_role` is created by `deploy/postgres/marquez-init.sh` and owns the `marquez` database.
@@ -516,15 +518,14 @@ sits on `edge` and on `app`, where it also answers to the name `peyto.localhost`
 | `https://peyto.localhost:8443/oauth2/*` | `oauth2-proxy` (login flow) |
 | `https://peyto.localhost:8443/dex/*` | `dex` (identity provider) |
 | `https://peyto.localhost:8443/` (anything else), after login | `console` |
-| `https://peyto.localhost:5000/`, after login | `mlflow` |
+| `https://peyto.localhost:8443/mlflow/`, after login | `mlflow` (UI, REST and artifact proxy) |
 
 The routing is by path on one name, because the console already owns `/` and the API and serve
-paths do not overlap (`/v1/online` is serve's). MLflow has no path prefix of its own, so it gets a
-second port instead; whether to give it `--static-prefix` is decided with the MinIO step. The host
-ports are `PEYTO_HTTPS_PORT` (default 8443) and `PEYTO_MLFLOW_PORT` (default 5000), which collides
-with the dev stack's MLflow if both run; set another port then. Caddy listens on the same HTTPS
-number inside the network, so `https://peyto.localhost:<port>` also works from the containers,
-which is how oauth2-proxy reaches Dex.
+paths do not overlap (`/v1/online` is serve's). MLflow runs with `--static-prefix /mlflow` and
+sits under that path (Artifact storage below). The only host port is `PEYTO_HTTPS_PORT` (default
+8443). Caddy listens on the same HTTPS number inside the network, so
+`https://peyto.localhost:<port>` also works from the containers, which is how oauth2-proxy
+reaches Dex.
 
 - **Replicas:** `api` and `serve` have `deploy.replicas: 2`. Caddy resolves the service name
   through Docker DNS (`dynamic a`, refreshed every 5 s), rotates over the addresses
@@ -564,9 +565,9 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
   `oauth2-proxy:4180/oauth2/auth`, and copies the user, email and groups from its answer to the
   request for the console. The console trusts them because `PEYTO_CONSOLE_AUTH=proxy` is set in
   the overlay and nothing else can reach it (docs/console.md, Trusted proxy).
-- **One login for both sites:** the session cookie belongs to `peyto.localhost` and cookies ignore
-  ports, so a login at `:8443` also opens MLflow at `:5000`. MLflow redirects to the login on
-  `:8443` and comes back to its own port.
+- **One login for the whole site:** MLflow is a path on the same name, so the one session
+  cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
+  URL it asked for.
 
 Demo users (written by `make_secrets.py`; the passwords are in `secrets/demo_password_<user>`
 and are for the rehearsal only):
@@ -602,20 +603,59 @@ console service. For a real identity provider, replace Dex's static users with a
 (`oidc`, `ldap`, `github` and so on) or point `--oidc-issuer-url` at your provider and keep the
 `groups` claim.
 
+### Artifact storage (MinIO) and MLflow's URL
+
+- **Where artifacts live:** `minio` (`pgsty/minio`, a pinned release tag) keeps them in the volume
+  `miniodata`. It is on the `data` network only and publishes no port. Its root login is read by
+  MinIO from the secret files `minio_root_user` and `minio_root_password`
+  (`MINIO_ROOT_USER_FILE` and `MINIO_ROOT_PASSWORD_FILE`). The one-shot `minio-init` (`pgsty/mc`,
+  pinned) creates the `mlflow` bucket with `mc mb --ignore-existing`; its shell builds the `mc`
+  connection from the same files, so no credential is an argument or an environment value in the
+  Compose file. The official `minio/minio` images are no longer published, so the overlay uses
+  the maintained `pgsty` build of the same server; pin another image if you prefer one.
+- **Artifacts go through MLflow:** the server runs with `--artifacts-destination s3://mlflow` and
+  `--serve-artifacts`, so uploads and downloads are proxied by MLflow. Peyto's registry
+  (`MlflowRegistry`) logs runs and models with `MlflowClient` and creates its experiment without
+  an artifact location, so it uses the proxy: `api`, `serve`, the workers and the monitor need
+  only `MLFLOW_TRACKING_URI` and no S3 credentials. Only `mlflow` mounts
+  `minio_aws_credentials` (read through `AWS_SHARED_CREDENTIALS_FILE`) and sets
+  `MLFLOW_S3_ENDPOINT_URL=http://minio:9000`. The image has `boto3`. The dev stack is unchanged
+  and keeps a local artifact directory.
+- **`--static-prefix /mlflow` is used.** MLflow 3.18 works under it: the UI (its script and CSS
+  paths are relative), the REST API, `/mlflow/health` and the artifact proxy all answer under
+  `/mlflow`, so Caddy forwards the path unchanged behind the same `import sso` as the console.
+  The separate `:5000` site, its host port, `PEYTO_MLFLOW_PORT` and the public host names in
+  `--allowed-hosts` are gone; Caddy sets `Host: mlflow:5000` on the proxied request.
+  `/mlflow` redirects to `/mlflow/`.
+- **Browser origin:** MLflow rejects a request whose `Origin` header it does not know with
+  `403 Cross-origin request blocked`, and the UI's POSTs carry the public origin. The command
+  therefore lists `--cors-allowed-origins https://peyto.localhost:<PEYTO_HTTPS_PORT>`. Clients
+  inside the network send no `Origin` and are not affected.
+- **Internal clients:** `MLFLOW_TRACKING_URI=http://mlflow:5000/mlflow` on `api`, `serve`,
+  `worker-exp`, `worker-inf` and `monitor`, on the `app` network, without SSO. From a browser the
+  address is `https://peyto.localhost:8443/mlflow/`, after the login.
+
 ### Live check
 
 `uv run python scripts/cloud_check.py` starts the databases, `migrate`, `bootstrap-key`, `caddy`,
-`dex` and `oauth2-proxy` (with what they wait for) as project `peyto-cloudcheck` with throw-away
+`dex`, `oauth2-proxy`, `minio`, `minio-init`, `mlflow` and `worker-exp` (with what they wait for) as project `peyto-cloudcheck` with throw-away
 secrets and asserts that both one-shots exit 0, that a TCP login without TLS or without a password
 is rejected, that a TLS login with the right password works, and that the local socket needs a
-password. It then talks to Caddy only (ports 18443 and 15000, with `secrets/ca.crt` as the trust
+password. It then talks to Caddy only (port 18443, with `secrets/ca.crt` as the trust
 root). Only caddy publishes ports, and only on 127.0.0.1. The API and serve answer without SSO,
 and repeated requests to them each show two distinct `X-Peyto-Instance` values. An unauthenticated
 request to the console or MLflow is redirected to `/oauth2/start` and on to Dex. A scripted login
 (Dex's form, with a session that follows the redirects) reaches the console as the viewer, the
 approver and the admin, each with its own role. Forged `X-Auth-Request-*` headers change nothing,
-and the same login opens MLflow. No secret appears in the Dex and oauth2-proxy command,
-environment or logs. The script removes everything with `down -v`.
+and the same login opens MLflow under `/mlflow/`, where a REST POST with the browser's origin
+and the UI script both work. No secret appears in the Dex and oauth2-proxy command, environment
+or logs. For artifacts, `scripts/cloud_register_probe.py` runs inside `worker-exp` (no storage
+credentials there; it fails if it finds any) and registers a model through peyto's own MLflow
+registry and loads it back. The check then lists the `mlflow` bucket with `mc` in a one-off
+container and expects the model files. MinIO has no host port and is only on the `data` network.
+No database or MinIO secret value appears in the command, environment, process list or logs of
+`mlflow` and `minio`, and `api` and the worker hold no MinIO value or `AWS_*` variable. The script
+removes everything with `down -v`.
 `tests/unit/test_compose_cloud_file.py` checks the rendered config (no plaintext secrets, no
 database ports, internal networks, `_FILE` DSNs everywhere, the SSO flags) and
 `tests/unit/test_compose_port_binding.py` that every published port names a host address.
