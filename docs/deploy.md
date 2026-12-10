@@ -1,16 +1,42 @@
 # Deploying the stack
 
+## Overview
+
+The same image and the same services run in two shapes.
+
+- **The local dev stack** (`compose.yaml`) is for development and tests. Logins are trusted
+  without a password, every service publishes a port on `127.0.0.1`, and nothing is encrypted.
+- **The cloud rehearsal** (`compose.cloud.yaml`, used on top of the base file) rehearses the
+  production shape on one machine. Every login has a password, Postgres only speaks TLS, no
+  secret is an environment value, the networks are private, Caddy is the only way in, and the
+  console and MLflow need a single sign-on login. The API and serve stay on API keys.
+
+The sections follow that order: the dev stack and its services, what the overlay adds, secrets,
+database roles and TLS, API keys, the front door, single sign-on, artifacts, loading data, the
+checks that prove it all (a live check and a smoke test of the overlay), notes for production and
+troubleshooting. The design is in [forecast_platform_v0.html](forecast_platform_v0.html)
+(Components, Deployment) and the decisions behind it in [decisions.md](decisions.md).
+
+## Local dev stack
+
 `docker compose up --build` starts: `postgres` (platform, databases `forecast_app` and
-`mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot `feast-apply`, `mlflow`,
+`mlflow`), `feast-db` (feature store, own server and volume), a one-shot `migrate`, a one-shot
+`feast-apply`, `mlflow`,
 `api` (:8000), `worker-exp`, `worker-inf`, `monitor` and `console` (:8002), and the lineage backend
 `marquez` (API on host :5002) with its own Postgres `marquez-db` (see Lineage). `serve` (:8001) is
 optional and starts only with `--profile serve` (see Online serving); the Marquez UI `marquez-web`
 (:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
 differs.
 
+Every port that `compose.yaml` publishes is bound to the loopback address
+(`127.0.0.1:8002:8002` and so on), because the console, MLflow, Marquez and Prefect have no login
+and the api and serve are meant to sit behind a proxy. Nothing in the plain stack is reachable
+from the network. To reach it from another machine, put the cloud overlay's Caddy in front (see
+Cloud rehearsal) or change a mapping yourself and accept that the service is then open.
+
 `mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
-and `boto3`), so nothing is installed when the container starts; keep its `MLFLOW_VERSION` equal to
-the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
+and `boto3`), so nothing is installed when the container starts, in either stack. Keep its
+`MLFLOW_VERSION` equal to the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
 MLflow's `/health`) that use the image's own Python, and the services that need MLflow or the API
 wait for them to be healthy. `serve` restarts at most five times on failure, so a missing
 `PEYTO_SERVE_SPECS` does not loop forever. Nothing in the peyto apps checks the `Host` header; only
@@ -19,7 +45,7 @@ MLflow does (`--allowed-hosts`, which includes `peyto.localhost` for the reverse
 Worker work directories (`PEYTO_WORKDIR`) are scratch space only: handlers write nothing outside
 that directory and the model registry, so a worker container can be recreated at any time.
 
-## Migrations
+### Migrations
 
 `peyto-migrate [--dsn DSN] --dir migrations|features|PATH` applies `*.sql` in sorted order, one
 transaction per file, and records name and sha256 in `public.peyto_schema_migrations`. It is
@@ -30,7 +56,7 @@ Without `--dsn`, `--dir migrations` reads `PEYTO_MIGRATE_APP_DSN` and `--dir fea
 `PEYTO_MIGRATE_FEATURES_DSN`, after secrets are resolved, so either can be given as `..._DSN_FILE`
 or `..._DSN_SECRET`. A `PATH` directory needs `--dsn`.
 
-## One DSN per component (STO-3)
+### One DSN per component (STO-3)
 
 | Service | Variable | Login |
 |---|---|---|
@@ -46,7 +72,7 @@ or `..._DSN_SECRET`. A `PATH` directory needs `--dsn`.
 Workers never use `api_role`; the monitor holds it only for decay-triggered retrain. Loading observations needs `feature_loader` on the feature DB.
 The API gets no feature-store credentials.
 
-## Feature store (Feast)
+### Feature store (Feast)
 
 `feast-apply` runs `peyto-feast-apply` after `migrate`: it registers the entities, the
 `target_values` feature view and the `target_values_v1` feature service in the SQL registry on
@@ -69,22 +95,7 @@ before the end of the last run and re-upserts the latest value per key. A loader
 set `event_timestamp` no older than its commit time minus that overlap, or the row never reaches
 the online store.
 
-## Loading observations (peyto-load)
-
-`peyto-load --dataset D --file obs.parquet|obs.csv --loaded-at T [--target postgres|feast]` loads
-observations as `feature_loader` through `PEYTO_FEATURES_LOADER_DSN` (also `_FILE`/`_SECRET`). It
-wraps `load_observations` (target `postgres`, table `features.observations`, keyed by the dataset)
-and `load_feast_observations` (target `feast`, table `features.target_values`, which has no
-dataset: `--dataset` is ignored there). The target defaults to `PEYTO_FEATURE_SOURCE`, else
-`postgres`. The command exits 2 on a bad file or configuration; the load is one transaction.
-
-The ingestion contract: columns `series_id` (text), `ds` (the period start; timestamps without a
-zone are UTC) and `y` (numeric), none empty, and optionally `event_timestamp`, the time the value
-became known. Rows without one get `--loaded-at` (ISO-8601, naive means UTC). A series may not
-repeat a `ds` with the same knowledge time; a correction is a row with a later one. For the Feast
-target, keep the knowledge time within `PEYTO_MATERIALIZE_OVERLAP` of the commit time (see above).
-
-## Online serving (serve, :8001)
+### Online serving (serve, :8001)
 
 `peyto-serve` answers `POST /v1/online/forecast` with the registry's `@champion` and the
 online store. It needs the same API keys as the API (`X-API-Key`; any role may read, a request
@@ -123,8 +134,7 @@ The request log is written after the response is sent. Specs and their grids are
 the models every `PEYTO_SERVE_REFRESH_SECONDS`, so a response always pairs one spec version with
 its model. `overrides` in the request body are not supported yet and answer 422.
 
-
-## Monitoring (monitor)
+### Monitoring (monitor)
 
 `peyto-monitor --config monitoring.yaml` runs two loops in one process. The **checks loop**
 runs every `--interval` seconds (default 60, `PEYTO_MONITOR_INTERVAL`): the job-health,
@@ -184,7 +194,7 @@ that is already champion is recorded `promoted` without promoting again. Run
 `GET /v1/monitoring/{spec}/accuracy?by=h|origin|model_version` (any role) and the console's
 Accuracy page read the scored forecasts.
 
-## Scheduler
+### Scheduler
 
 `peyto-scheduler` is the built-in scheduler and runs as the `scheduler` service of the default
 stack. It reads `GET /v1/schedules` and creates chains through `POST /v1/chains`, and does nothing
@@ -212,7 +222,7 @@ The file is re-read on every tick, so no restart is needed; until a key exists t
 stays up and idle. Alternatively set `PEYTO_SCHEDULER_KEY` (for example in `.env`), which takes
 precedence, or point `--key-file` / `PEYTO_SCHEDULER_KEY_PATH` at a secret mounted by your
 platform. The variable is `_PATH`, not `_FILE`, on purpose: `NAME_FILE` variables are resolved once
-at start (see Secrets) and the scheduler needs to re-read this one. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
+at start (see Resolving secrets) and the scheduler needs to re-read this one. Revoke a key with `DELETE /v1/keys/{sha256}` and write the new one to the same file.
 
 | Variable or option | Meaning |
 |---|---|
@@ -272,7 +282,7 @@ rule of `GET /v1/schedules`, for example
 for an `on: period` rule (a minute tick; the API turns each tick into at most one chain per period)
 and the rule's own cron expression for a `cron` rule.
 
-## Lineage (OpenLineage, Marquez)
+### Lineage (OpenLineage, Marquez)
 
 Every job attempt emits OpenLineage events (`START` when a worker claims it, `COMPLETE` or `FAIL`
 when it ends, after the publish for predict), so any forecast traces back to its feature views,
@@ -313,43 +323,17 @@ variables of the 0.51 image: `POSTGRES_HOST`, `POSTGRES_PORT`, `MARQUEZ_PORT`,
 `MARQUEZ_ADMIN_PORT`. The UI reads `MARQUEZ_HOST` and `MARQUEZ_PORT`. Like the other databases,
 `marquez-db` trusts connections in dev; set a password there for production.
 
-## Registry settings
+### Registry settings
 
 The API, serve, the monitor and both workers read the registry location from the same variables:
 `PEYTO_REGISTRY` (`filesystem` or `mlflow`, default `filesystem`), `PEYTO_REGISTRY_ROOT`
 (required for `filesystem`), `MLFLOW_TRACKING_URI` (required for `mlflow`) and the optional
 `MLFLOW_REGISTRY_URI` and `PEYTO_MLFLOW_ARTIFACT_ROOT`. The inference worker wraps the registry
 read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
-`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf`.
+`MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf` (the
+cloud overlay adds the `/mlflow` path).
 
-## Smoke-test the stack
-
-Brings up every service in its own container, pushes one forecast through them (spec, observations
-in the feature store, backtest, train, promote, then a materialize and predict chain whose predict
-resolves the champion) and checks that the API, serve and the console agree, then that Marquez holds
-a completed run for the spec's backtest, train, predict and promote jobs. At the end it creates the
-scheduler's `service` key, writes it into the `scheduler` container and waits for the scheduler's
-first fired chain. It prints a PASS/FAIL line per service.
-
-```sh
-PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
-uv run python scripts/compose_smoke.py        # or: uv run pytest -m compose tests/smoke
-docker compose -p peyto-smoke --profile serve down -v
-```
-
-serve starts before the spec exists and loads the champion on its next refresh (at most
-`PEYTO_SERVE_REFRESH_SECONDS`, 60 s), so the test waits for `/readyz`. The first admin key comes
-from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
-observations are loaded by a script run in the `api` container as `feature_loader`, because
-neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL`
-(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
-ports.
-
-## Generating secrets
-
-`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key (`pk_` plus 64 hex characters), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
-
-## Retrying a failed official predict
+### Retrying a failed official predict
 
 Submitting the same official run again (`POST /v1/runs` with `kind: predict` and the same spec and
 origin, as `service` or `admin`) resets the job when it is `FAILED` or `CANCELLED`: same job id,
@@ -357,7 +341,78 @@ state back to `PENDING`, a fresh retry budget, and `"reset": true` in the respon
 `PENDING`, `RUNNING` or `SUCCEEDED` is returned unchanged with `"reset": false`. Resending the chain
 through `POST /v1/chains` does the same for every failed step of the chain.
 
-## Secrets
+## Cloud rehearsal (compose.cloud.yaml)
+
+`compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login
+has a password, Postgres only speaks TLS, no secret is an environment value, the networks are
+private, Caddy is the only way in, and the console and MLflow need a single sign-on login. It is a
+rehearsal on one machine. MLflow keeps its artifacts in MinIO (Artifacts).
+
+```sh
+uv run python scripts/make_secrets.py            # writes ./secrets (see Secrets and generating them)
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
+```
+
+- **Compose 2.24.4 or newer** is required: the overlay uses `!reset` and `!override` to remove the
+  base file's trust auth, plain DSNs and published database ports (`docker compose version`).
+- **Docker Engine 25 or newer** is required by the overlay: it sets `start_interval` on the
+  healthchecks (fast probes while a container starts), which older engines reject. The base file
+  does not use it, so the dev stack still runs on older engines (`docker version`).
+- **Use a fresh project and fresh volumes** (`-p peyto-cloud`; `docker compose -p peyto-cloud ...
+  down -v` to start over). `POSTGRES_PASSWORD_FILE`, the TLS settings and the Marquez role are
+  applied by the Postgres image only when it initialises an empty volume; the dev stack's volumes
+  (trust auth, no passwords) must not be reused. To keep the secrets elsewhere set
+  `PEYTO_SECRETS_HOST_DIR` (default `./secrets`) for every `docker compose` command.
+- **Bind address:** Caddy publishes on `${PEYTO_BIND_ADDR:-127.0.0.1}`, so the overlay is
+  reachable from this machine only. To let other machines in, set `PEYTO_BIND_ADDR=0.0.0.0` (or a
+  specific interface address) for every `docker compose` command, and make sure the names in the
+  certificate and in the Dex issuer (`peyto.localhost`) are what your users type. This is a
+  deliberate choice: the logins are demo passwords, so do not expose the rehearsal to an untrusted
+  network.
+- **The secret files are plaintext on the host**, which is fine for a local rehearsal only.
+  Keychain storage is planned (I-30). Compose mounts a secret with the host file's owner and mode,
+  and the peyto services (uid 10001), Dex, oauth2-proxy and Postgres do not run as your user. So
+  `make_secrets.py` makes the `secrets/` directory itself mode 0700 and owned by you, which keeps
+  other users of the host out, and writes the files the containers read as 0644 (DSNs, keys,
+  passwords, the alert webhook, certificates). Only the files no non-root container reads stay
+  0600: the TLS private keys (read by root), `ca.key` and the demo passwords and hashes. On a
+  Linux host this is the supported setup, but it has only been exercised on Docker Desktop. The
+  cloud secret managers (see Resolving secrets) are the way beyond a local rehearsal.
+
+What the overlay adds, with the section that has the details:
+
+- **Postgres:** password and TLS only, `hostssl ... scram-sha-256`, no trust line, no published port
+  (Database roles and TLS).
+- **Passwords:** `migrate` sets every login role's password after the migrations, and everything
+  that logs in waits for it (Database roles and TLS).
+- **Keys:** the one-shot `bootstrap-key` registers the admin key and the scheduler's `service` key
+  from secret files (API keys).
+- **DSNs:** each peyto service reads `<VAR>_FILE=/run/secrets/dsn_<name>` and mounts only its own
+  secrets (table under One DSN per component). Feast logins use `FEAST_PG_PW_FILE` with
+  `FEAST_PG_SSLMODE=require`. The monitor's skew check reads the online store as `feast_worker`,
+  because one process holds one `FEAST_PG_PW`. `PEYTO_ALERT_WEBHOOK_FILE` points at
+  `secrets/alert_webhook`, an empty file until you put the webhook URL in it, so the URL never
+  shows in `docker compose config`.
+- **Images that read no `*_FILE`:** `mlflow` exports `MLFLOW_BACKEND_STORE_URI` (from
+  `dsn_mlflow_backend`, login `mlflow_role`) in its entry shell and then `exec`s the server, so
+  the URI is in no argument (`ps`, `docker inspect`); `marquez` exports `POSTGRES_PASSWORD` from
+  `role_password_marquez_role` in its entrypoint and logs in as `marquez_role` with
+  `POSTGRES_URL_PARAMS=?sslmode=require` (appended to the JDBC url in `deploy/marquez.yml`).
+  `marquez_role` is created by `deploy/postgres/marquez-init.sh` and owns the `marquez` database.
+- **Networks:** `data` (internal) holds the three databases, MinIO and only the services that
+  connect to one; `app` (internal) holds the services and nothing else; `edge` holds `caddy` alone,
+  because an internal network cannot publish ports. The scheduler, `marquez-web` and the Prefect
+  services sit on `app` only (their ports are reset). `serve` is always on
+  (`PEYTO_SERVE_SPECS=*` unless you set it).
+- **Front door, single sign-on, artifacts:** Caddy, Dex with oauth2-proxy, and MinIO with MLflow
+  under `/mlflow` (their own sections).
+- **One-off tools:** the profile `tools` has `peyto-load` (loads observations as `feature_loader`)
+  and `sdk-client` (a client with the read-only `feature_reader` login). `up` never starts them
+  (Data loading).
+
+## Secrets and generating them
+
+### Resolving secrets
 
 Any `PEYTO_*` or `FEAST_*` variable `X` can be given as `X_FILE=/path` or `X_SECRET=ref` instead
 of a plain value. With `X_FILE` the service reads the file at start and strips one trailing
@@ -382,7 +437,76 @@ TTL): a rotated secret takes effect when the service is restarted.
 Every `peyto-*` command resolves its secrets first. If one cannot be resolved it prints the
 variable name (never the value) to stderr and exits with code 2.
 
-## Role passwords
+### Generating secrets
+
+`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/`. The
+directory is mode 0700 and git-ignored. The files are 0644, so that the containers' non-root users
+can read them (the directory is what protects them on the host), except the TLS private keys,
+`ca.key` and the demo passwords and hashes, which are 0600. It creates:
+
+- the superuser passwords of the app, `feast-db` and `marquez-db` servers, and a password for every
+  login role (including `feature_reader`, `feature_loader` and `mlflow_role`);
+- one DSN file per service with `sslmode=require` and the compose service name as host;
+- the bootstrap admin key and the scheduler's key (`pk_` plus 64 hex characters each), and an empty
+  `alert_webhook` file for the optional alert URL (never rotated);
+- the oauth2-proxy cookie secret and the Dex client secret;
+- the MinIO root login (`minio_root_user`, `minio_root_password`) and the login MLflow uses
+  (`minio_mlflow_user`, `minio_mlflow_password`, limited to the `mlflow` bucket by `minio-init`),
+  with `minio_aws_credentials`, the AWS shared-credentials file that holds only the second;
+- a local CA (`ca.crt`, `ca.key`) and a server certificate and key for `postgres`, `feast-db`,
+  `marquez-db` and `caddy` (the last also names `peyto.localhost`). The CA and every certificate
+  carry key identifiers and the key usages a strict verifier expects; an older CA without them is
+  replaced, with a message, and all server certificates are reissued under it while passwords stay;
+- for single sign-on, `demo_password_<user>` and `demo_hash_<user>` for the demo users `viewer`,
+  `approver` and `admin`, and `dex_config`, the complete Dex configuration (client secret, password
+  hashes, issuer).
+
+The Dex issuer contains the public HTTPS port, so run
+`PEYTO_HTTPS_PORT=9443 uv run python scripts/make_secrets.py` (or `--https-port 9443`) after
+changing `PEYTO_HTTPS_PORT`; only `dex_config` is rewritten. Existing files are kept, missing ones
+are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes
+nothing; `--force` regenerates every file (see below before using it on a stack that has data).
+It prints file names only, never values. The script needs the `cryptography` and `bcrypt`
+packages, which are in the dev dependency group.
+
+#### Rotating with `--force`
+
+`--force` writes new files, but a restart does not apply all of them. The role passwords of the
+application and feature logins are set by `migrate` on every start, and the certificates and the
+DSN files are read at start, so those follow a restart. The **database superuser passwords**
+(`postgres_password`, `feast_db_password`, `marquez_db_password`) and the **`marquez_role`
+password** are only applied when Postgres initialises an empty volume. After `--force` on a stack
+with data, the files and the databases disagree and `migrate`, and everything else, fail to log
+in. Either start from scratch, which deletes the data:
+
+```sh
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml down -v
+uv run python scripts/make_secrets.py --force
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
+```
+
+or, to keep the data, set the new passwords in the databases with the `postgres` OS user (the
+local socket uses peer authentication, so the old password is not needed) before restarting:
+
+```sh
+dc() { docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml "$@"; }
+dc exec -T -u postgres postgres psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/postgres_password)'"
+dc exec -T -u postgres feast-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/feast_db_password)'"
+dc exec -T -u postgres marquez-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/marquez_db_password)'"
+dc exec -T -u postgres marquez-db psql -c "ALTER ROLE marquez_role PASSWORD '$(cat secrets/role_password_marquez_role)'"
+dc up -d --force-recreate
+```
+
+The generated passwords use only letters, digits, `-` and `_`, so they are safe inside the quotes.
+Automatic rotation is not part of the rehearsal (planned for a later phase). `make_secrets.py
+--force` prints this warning too.
+
+The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain
+storage is planned (I-30).
+
+## Database roles and TLS
+
+### Role passwords
 
 `peyto-migrate ... --set-passwords ROLE [ROLE ...]` runs `ALTER ROLE ROLE PASSWORD ...` after the
 migrations, in one transaction, for each listed role. The password of `ROLE` comes from
@@ -401,7 +525,32 @@ owner.
 `POSTGRES_PASSWORD` and `POSTGRES_PASSWORD_FILE` only take effect on a fresh data volume, as does
 `deploy/postgres-init.sql`. On an existing volume change the superuser password with `ALTER ROLE`.
 
-## First admin key
+### TLS and authentication
+
+In the overlay `postgres`, `feast-db` and `marquez-db` run with `POSTGRES_PASSWORD_FILE`, no
+`POSTGRES_HOST_AUTH_METHOD`, `--auth-host=scram-sha-256` and TLS on, under
+`deploy/postgres/pg_hba.conf`: `hostssl ... scram-sha-256` only. A TCP connection without TLS is
+rejected, there is no trust line, and the postgres OS user uses `peer` on the local socket, which
+the image's init scripts need. The connection is encrypted but the server is not verified: clients
+use `sslmode=require`.
+
+Compose ignores `uid`, `gid` and `mode` on file secrets, and Postgres refuses a private key that is
+readable by others and not owned by its own user. `deploy/postgres/entrypoint.sh` therefore copies
+`<service>.key`, `.crt` and `ca.crt` to a private directory, gives them to the postgres user with
+mode 0600 and then starts the official entrypoint with `-c ssl=on -c ssl_cert_file=...`.
+
+`migrate` runs `peyto-migrate --set-passwords` for the roles of each cluster, reading
+`PEYTO_ROLE_PASSWORD_<ROLE>_FILE` and both superuser DSNs from `PEYTO_MIGRATE_APP_DSN_FILE` and
+`PEYTO_MIGRATE_FEATURES_DSN_FILE` (no shell expansion). Everything that logs in as one of those
+roles waits for `migrate` to complete.
+
+The live check proves the rejections: a TCP login without TLS, without a password and with a wrong
+password fails, a TLS login with the right password works, and the local socket needs a password
+(Live checks and the cloud smoke).
+
+## API keys
+
+### First admin key
 
 `peyto-api bootstrap-key` registers the key in `PEYTO_BOOTSTRAP_KEY` (so `PEYTO_BOOTSTRAP_KEY_FILE`
 works) as an API key for `PEYTO_BOOTSTRAP_PRINCIPAL` (default `admin`) with the `admin` role, so a
@@ -414,7 +563,7 @@ that is already stored with other roles or a different principal, or that was re
 expired, exits 2 (an expired key needs a new bootstrap secret or a rotation), as
 does a missing or malformed value. The key is never printed.
 
-## Key expiry and rotation
+### Expiry and rotation
 
 A key can have an `expires_at`; from then on the API and serve answer 401 for it, as for an
 unknown key (serve checks the expiry on every request, even for a principal it has cached).
@@ -431,11 +580,343 @@ the ones shared by all active keys of `P`; if they differ, the command exits 2 n
 and you must pass `--roles` to say which roles the new key gets. A principal with no active key
 exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--roles`).
 
-## Production
+### Keys in the overlay
 
-The dev stack sets `POSTGRES_HOST_AUTH_METHOD=trust`, so the role logins have no passwords.
-In production, remove that, set a password for every login role
-(`ALTER ROLE api_role PASSWORD ...`, likewise `exp_role`, `inf_role`, `console_role`,
-`feature_reader`, `feature_loader`, `feast`, `feast_worker`, `feast_serve`, `serve_role`), put it in that service's DSN, and keep the databases off
-public networks. The MLflow service installs `psycopg2-binary` at start for convenience; bake a
-pinned image for production.
+The one-shot `bootstrap-key` registers `bootstrap_admin_key` (role `admin`, principal `admin`) and
+`scheduler_api_key` (role `service`, principal `scheduler`) after `migrate`, as the superuser. The
+scheduler gets only the `service` key, through `PEYTO_SCHEDULER_KEY_FILE` (read once at start:
+after rotating it, restart the scheduler), never the admin key. Clients outside the stack call the
+API through Caddy with the admin key from the secret file and create further keys with
+`POST /v1/keys`. Rotate inside the stack with
+`docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml exec api peyto-api rotate-key
+--principal P --grace 24h`. The cloud smoke test exercises expiry and rotation with short times
+(Live checks and the cloud smoke).
+
+## Front door and replicas
+
+`caddy` (`caddy:2.10.2-alpine`, `deploy/caddy/Caddyfile`) is the only service with host ports; it
+sits on `edge` and on `app`, where it also answers to the name `peyto.localhost`. `api`, `serve`,
+`console` and `mlflow` publish nothing.
+
+| URL | Goes to |
+|---|---|
+| `https://peyto.localhost:8443/v1/online/*` | `serve` (2 replicas) |
+| `https://peyto.localhost:8443/v1/*`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` | `api` (2 replicas) |
+| `https://peyto.localhost:8443/oauth2/*` | `oauth2-proxy` (login flow) |
+| `https://peyto.localhost:8443/dex/*` | `dex` (identity provider) |
+| `https://peyto.localhost:8443/` (anything else), after login | `console` |
+| `https://peyto.localhost:8443/mlflow/`, after login | `mlflow` (UI, REST and artifact proxy) |
+
+The routing is by path on one name, because the console already owns `/` and the API and serve
+paths do not overlap (`/v1/online` is serve's). MLflow runs with `--static-prefix /mlflow` and
+sits under that path (Artifacts). The only host port is `PEYTO_HTTPS_PORT` (default
+8443). Caddy listens on the same HTTPS number inside the network, so
+`https://peyto.localhost:<port>` also works from the containers, which is how oauth2-proxy
+reaches Dex.
+
+- **Replicas:** `api` and `serve` have `deploy.replicas: 2`. Caddy resolves the service name
+  through Docker DNS (`dynamic a`, refreshed every 5 s), rotates over the addresses
+  (`lb_policy round_robin`) and probes `GET /healthz` every 3 s. The scheduler
+  reaches `api` by the same name and gets Docker's own rotation. Every response of both apps carries
+  `X-Peyto-Instance: <container hostname>`, so `curl -sI` a few times shows the spread. The
+  one-shot jobs, the workers, the monitor and the scheduler stay single.
+- **TLS:** Caddy serves a certificate for `peyto.localhost` that `make_secrets.py` signs with the
+  local CA (`secrets/ca.crt`, the same CA that signs the database certificates); browsers resolve
+  `*.localhost` to the loopback address. Trust the CA once, or pass it to curl:
+  `curl --cacert secrets/ca.crt https://peyto.localhost:8443/healthz`. oauth2-proxy gets the same
+  file as `--provider-ca-file`, because it fetches Dex's discovery document through Caddy.
+- **Sign-in:** the console and MLflow are behind oauth2-proxy (Single sign-on). The API and serve
+  are not: they keep their `X-API-Key` authentication and need no browser login.
+- **Checks:** `caddy validate` of the file is part of the step's verification
+  (`docker run --rm -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10.2-alpine
+  caddy validate --config /etc/caddy/Caddyfile`; the Caddyfile reads `PEYTO_HTTPS_PORT`, and the
+  certificate files must be mounted at `/run/secrets/caddy.crt` and `.key`).
+
+## Single sign-on (Dex and oauth2-proxy)
+
+The console and MLflow sit behind a login. Caddy's `forward_auth` asks `oauth2-proxy` about every
+request to them; on a 401 Caddy hands the request to `/oauth2/start` with the full original URL in `X-Auth-Request-Redirect`, so oauth2-proxy sends the browser to Dex and back to exactly that URL, query string included.
+
+- **Dex** (`ghcr.io/dexidp/dex:v2.46.1`) is the identity provider, with in-memory storage, one
+  static client (`peyto`) and static users. Since v2.46 a static password carries `groups`, which
+  Dex puts in the ID token when the client asks for the `groups` scope. The whole configuration is
+  the secret `dex_config`, written by `make_secrets.py`. Dex restarts with empty sessions, so
+  everyone signs in again after a restart.
+- **oauth2-proxy** (`quay.io/oauth2-proxy/oauth2-proxy:v7.15.6`) runs in auth-only mode with
+  `--reverse-proxy`, `--set-xauthrequest`, `--cookie-secure`, `--provider-ca-file` and the issuer
+  `https://peyto.localhost:<port>/dex`. `--approval-prompt=auto` replaces its default `force`, which
+  would make Dex ask for consent on every login. The client and cookie secrets are read from
+  `/run/secrets` by `--client-secret-file` and `--cookie-secret-file`; no secret is an environment
+  value or a command argument.
+- **Caddy** removes any `X-Auth-Request-*` header from the client request, calls
+  `oauth2-proxy:4180/oauth2/auth`, and copies the user, email and groups from its answer to the
+  request for the console, together with `X-Peyto-Proxy-Secret`, a secret only Caddy and the
+  console hold (`secrets/console_proxy_secret`; Caddy reads the file through its `{file.*}`
+  placeholder, the console through `PEYTO_CONSOLE_PROXY_TOKEN_FILE`). Caddy also removes any
+  client-supplied `X-Peyto-Proxy-Secret`. With `PEYTO_CONSOLE_AUTH=proxy` the console compares it
+  in constant time and answers 403 to a request without it, before it reads an identity header.
+  The console has no published port but every container on the `data` or `app` network can
+  reach it (it needs `data` for its database), so the network alone proves nothing; the secret
+  does (docs/console.md, Trusted proxy). `--force` rotates it; restart `caddy` and `console`.
+- **One login for the whole site:** MLflow is a path on the same name, so the one session
+  cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
+  URL it asked for.
+
+Demo users (written by `make_secrets.py`; the passwords are in `secrets/demo_password_<user>`
+and are for the rehearsal only):
+
+| User (email) | Group | Console role |
+| --- | --- | --- |
+| `viewer@peyto.localhost` | `peyto-viewer` | viewer |
+| `approver@peyto.localhost` | `peyto-approver` | approver |
+| `admin@peyto.localhost` | `peyto-admin` | admin |
+
+To log in, trust `secrets/ca.crt` in your browser (or accept the warning), open
+`https://peyto.localhost:8443/`, enter the email and the password from the file, for example
+`cat secrets/demo_password_admin`. The console header then shows the user and the role. To log out, open
+`https://peyto.localhost:8443/oauth2/sign_out`, which ends the oauth2-proxy session.
+
+To add a user, append an entry to `staticPasswords` in `secrets/dex_config` and restart Dex
+(`docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml restart dex`):
+
+```yaml
+  - email: "grace@peyto.localhost"
+    username: "grace"
+    userID: "peyto-demo-grace"
+    hash: "<bcrypt hash>"
+    groups: ["peyto-approver"]
+```
+
+Create the hash with `htpasswd -bnBC 10 "" 'the-password' | tr -d ':\n'` or with
+`uv run python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt(10)).decode())"`.
+Re-running `make_secrets.py` keeps the file unless the issuer port changes, and then rewrites it
+from the three demo users, so keep extra users in a copy. Group names that differ from the
+defaults need `PEYTO_CONSOLE_VIEWER_GROUPS`, `..._APPROVER_GROUPS` and `..._ADMIN_GROUPS` on the
+console service. For a real identity provider, replace Dex's static users with a connector
+(`oidc`, `ldap`, `github` and so on) or point `--oidc-issuer-url` at your provider and keep the
+`groups` claim.
+
+## Artifacts (MinIO and MLflow under /mlflow)
+
+- **Where artifacts live:** `minio` (`pgsty/minio`, a pinned release tag) keeps them in the volume
+  `miniodata`. It is on the `data` network only and publishes no port. Its root login is read by
+  MinIO from the secret files `minio_root_user` and `minio_root_password`
+  (`MINIO_ROOT_USER_FILE` and `MINIO_ROOT_PASSWORD_FILE`); only `minio` and `minio-init` hold them.
+  The official `minio/minio` images are no longer published, so the overlay uses the maintained
+  `pgsty` build of the same server. Both `pgsty/minio` and `pgsty/mc` are pinned by digest
+  (`image: name:tag@sha256:...`), so a re-pushed tag cannot change what runs; bump the tag and the
+  digest together (`docker buildx imagetools inspect <image>:<tag>`), or pin a vendor image you
+  prefer.
+- **A bucket-scoped login for MLflow:** the one-shot `minio-init` (`pgsty/mc`) creates the
+  `mlflow` bucket, then the MinIO user `minio_mlflow_user` with the policy
+  `deploy/minio/mlflow-policy.json` (list the bucket, read, write and delete its objects, nothing
+  else) and attaches it. It is idempotent. Its shell builds the `mc` connection from the root secret
+  files, so the root credentials are not an argument or a configured environment value; the new
+  user's secret is an argument of `mc admin user add` for the life of that one-shot container.
+  MLflow gets the new login only, through `minio_aws_credentials`, so it cannot create buckets or
+  administer MinIO and never holds the root account.
+- **Artifacts go through MLflow:** the server runs with `--artifacts-destination s3://mlflow` and
+  `--serve-artifacts`, so uploads and downloads are proxied by MLflow. Peyto's registry
+  (`MlflowRegistry`) logs runs and models with `MlflowClient` and creates its experiment without
+  an artifact location, so it uses the proxy: `api`, `serve`, the workers and the monitor need
+  only `MLFLOW_TRACKING_URI` and no S3 credentials. Only `mlflow` mounts
+  `minio_aws_credentials` (the bucket-scoped login) (read through `AWS_SHARED_CREDENTIALS_FILE`) and sets
+  `MLFLOW_S3_ENDPOINT_URL=http://minio:9000`. The image has `boto3`. The dev stack is unchanged
+  and keeps a local artifact directory.
+- **`--static-prefix /mlflow` is used.** MLflow 3.18 works under it: the UI (its script and CSS
+  paths are relative), the REST API, `/mlflow/health` and the artifact proxy all answer under
+  `/mlflow`, so Caddy forwards the path unchanged behind the same `import sso` as the console.
+  The separate `:5000` site, its host port and `PEYTO_MLFLOW_PORT` are gone. Caddy passes the
+  real `Host` on, and `--allowed-hosts` lists `peyto.localhost:<PEYTO_HTTPS_PORT>` and
+  `peyto.localhost` next to the internal names.
+  `/mlflow` redirects to `/mlflow/`.
+- **Browser origin:** MLflow rejects a request whose `Origin` header it does not know with
+  `403 Cross-origin request blocked`, and the UI's POSTs carry the public origin. The command
+  therefore lists `--cors-allowed-origins https://peyto.localhost:<PEYTO_HTTPS_PORT>`. Clients
+  inside the network send no `Origin` and are not affected.
+- **Internal clients:** `MLFLOW_TRACKING_URI=http://mlflow:5000/mlflow` on `api`, `serve`,
+  `worker-exp`, `worker-inf` and `monitor`, on the `app` network, without SSO. From a browser the
+  address is `https://peyto.localhost:8443/mlflow/`, after the login.
+
+## Data loading
+
+`peyto-load --dataset D --file obs.parquet|obs.csv --loaded-at T [--target postgres|feast]` loads
+observations as `feature_loader` through `PEYTO_FEATURES_LOADER_DSN` (also `_FILE`/`_SECRET`). It
+wraps `load_observations` (target `postgres`, table `features.observations`, keyed by the dataset)
+and `load_feast_observations` (target `feast`, table `features.target_values`, which has no
+dataset: `--dataset` is ignored there). The target defaults to `PEYTO_FEATURE_SOURCE`, else
+`postgres`. The command exits 2 on a bad file or configuration; the load is one transaction.
+
+The ingestion contract: columns `series_id` (text), `ds` (the period start; timestamps without a
+zone are UTC) and `y` (numeric), none empty, and optionally `event_timestamp`, the time the value
+became known. Rows without one get `--loaded-at` (ISO-8601, naive means UTC). A series may not
+repeat a `ds` with the same knowledge time; a correction is a row with a later one. For the Feast
+target, keep the knowledge time within `PEYTO_MATERIALIZE_OVERLAP` of the commit time (see Feature store).
+
+### In the overlay
+
+The databases are on the internal `data` network and publish no port, so loading is a one-off
+task on that network, not an `exec` into a running service:
+
+```sh
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml run --rm --no-deps -T \
+  -v "$PWD/data:/data:ro" peyto-load --target feast --dataset target_values \
+  --file /data/obs.parquet --loaded-at 2026-12-09T12:00:00Z
+```
+
+`peyto-load` is the overlay's `tools` profile service. It holds one secret, `dsn_features_loader`
+(login `feature_loader`, `sslmode=require`), and nothing else. The Feast target feeds the workers;
+the `postgres` target fills `features.observations`, which `PostgresFeatureSource` and the SDK read
+with `feature_reader`.
+
+### Reading with the SDK
+
+`sdk-client` is a second `tools` service for the read side. It has the image (and so the `peyto`
+package), sits on the `data` network and holds only `dsn_features_reader` (login `feature_reader`:
+read-only on the feature tables). Pipe a script into it, for example
+`scripts/cloud_history_probe.py`, which calls `peyto.experiment.build_inputs`:
+
+```sh
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml run --rm --no-deps -T \
+  sdk-client "$SPEC_YAML" 2026-12-09T11:50:00+00:00 2026-12-09T12:00:00+00:00 \
+  < scripts/cloud_history_probe.py
+```
+
+The cloud smoke test runs it for the smoke spec and compares its digest with the one `worker-exp`
+computes through Feast: the SDK sees the same history the worker trains on. This is a container
+on the data network, because the databases publish nothing to the host. Access from a workstation
+will come with I-31 (`peyto.connect(url, ...)`: feature history, specs and model registration
+through the API behind Caddy, with no database, registry or storage credential on the client).
+
+## Live checks and the cloud smoke
+
+### Dev smoke test
+
+Brings up every service in its own container, pushes one forecast through them (spec, observations
+in the feature store, backtest, train, promote, then a materialize and predict chain whose predict
+resolves the champion) and checks that the API, serve and the console agree, then that Marquez holds
+a completed run for the spec's backtest, train, predict and promote jobs. At the end it creates the
+scheduler's `service` key, writes it into the `scheduler` container and waits for the scheduler's
+first fired chain. It prints a PASS/FAIL line per service.
+
+```sh
+PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
+uv run python scripts/compose_smoke.py        # or: uv run pytest -m compose tests/smoke
+docker compose -p peyto-smoke --profile serve down -v
+```
+
+serve starts before the spec exists and loads the champion on its next refresh (at most
+`PEYTO_SERVE_REFRESH_SECONDS`, 60 s), so the test waits for `/readyz`. The first admin key comes
+from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
+observations are loaded by a script run in the `api` container as `feature_loader`, because
+neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL`
+(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://127.0.0.1:5002`) to test another project or host
+ports.
+
+### Cloud live check
+
+`uv run python scripts/cloud_check.py` starts the databases, `migrate`, `bootstrap-key`, `caddy`,
+`dex`, `oauth2-proxy`, `minio`, `minio-init`, `mlflow` and `worker-exp` (with what they wait for)
+as project `peyto-cloudcheck` on port 18443 with throw-away secrets and asserts that both one-shots exit 0, that a TCP login without TLS or without a password
+is rejected, that a TLS login with the right password works, and that the local socket needs a
+password. It then talks to Caddy only (port 18443, with `secrets/ca.crt` as the trust
+root). Only caddy publishes ports, and only on 127.0.0.1. The API and serve answer without SSO,
+and repeated requests to them each show two distinct `X-Peyto-Instance` values. An unauthenticated
+request to the console or MLflow is redirected to `/oauth2/start` and on to Dex. A scripted login
+(Dex's form, with a session that follows the redirects) reaches the console as the viewer, the
+approver and the admin, each with its own role. Forged `X-Auth-Request-*` headers change nothing, including headers sent straight to
+`console:8002` from the `api` container without the proxy secret (403), and the same login opens MLflow under `/mlflow/`, where a REST POST with the browser's origin
+and the UI script both work. No secret appears in the Dex and oauth2-proxy command, environment
+or logs. For artifacts, `scripts/cloud_register_probe.py` runs inside `worker-exp` (no storage
+credentials there; it fails if it finds any) and registers a model through peyto's own MLflow
+registry and loads it back. The check then lists the `mlflow` bucket with `mc` in a one-off
+container and expects the model files. MinIO has no host port and is only on the `data` network. The login MLflow uses for MinIO lists
+its bucket but cannot create a bucket or administer MinIO, and the `mlflow` container has no root
+credential. No database or MinIO secret value appears in the command, environment, process list or logs of
+`mlflow` and `minio`, and `api` and the worker hold no MinIO value or `AWS_*` variable. The script
+removes everything with `down -v`.
+`tests/unit/test_compose_cloud_file.py` checks the rendered config (no plaintext secrets, no
+database ports, internal networks, `_FILE` DSNs everywhere, the SSO flags) and
+`tests/unit/test_compose_port_binding.py` that every published port names a host address.
+
+### Cloud smoke test
+
+`uv run python scripts/compose_smoke.py --cloud` runs the pipeline of the dev smoke test against
+the overlay, as project `peyto-cloud` on port 18443 (so a dev stack does not clash), and removes
+everything with `down -v` at the end (`--keep` leaves it up). It generates throw-away secrets,
+starts the whole overlay and then, through Caddy only (`https://peyto.localhost:18443`, resolved
+to 127.0.0.1, certificate verified strictly against `ca.crt`):
+
+- uses the bootstrap secret as the admin key, creates the other keys with `POST /v1/keys`, and
+  checks that an unknown key gets 401;
+- registers the smoke spec and loads observations with `peyto-load` as one-off
+  `docker compose run --rm` tasks (Data loading);
+- compares the history `build_inputs` returns for the `feature_reader` login inside the
+  `sdk-client` container with the history `worker-exp` reads through Feast;
+- runs backtest, train, promote, then a materialize and predict chain, reads the published
+  forecast and checks that the online forecast through Caddy equals it;
+- checks a completed Marquez run for the backtest, train, predict and promote jobs (read from
+  inside the stack: Marquez publishes no port);
+- checks that a key created with `expires_in` works and then gets 401, and that `rotate-key` gives
+  a new key that works while the old one works for the grace period (15 s) and then gets 401;
+- logs in through Dex as the admin demo user and reads the console pages of the spec and
+  `/mlflow/health`;
+- runs a one-off tick in the running `scheduler` container, `exec scheduler peyto-scheduler --api
+  http://api:8000 --once` (the daemon's tick is one hour so it cannot race the flow; the one-off
+  call needs `--api` because the daemon gets it from its command line), and checks that it fired a
+  chain with the scheduler's own `service` key.
+
+It prints a PASS/FAIL line per service and exits non-zero on a failure. With
+`PEYTO_SMOKE_CLOUD=1`, `uv run pytest -m compose tests/smoke` runs it too. One stack at a time:
+stop the dev stack's tests before it, and run only one of the live check and the smoke test.
+
+## Production notes
+
+- **Passwords and TLS:** the dev stack trusts every login (`POSTGRES_HOST_AUTH_METHOD=trust`).
+  In production set a password for every login role (`peyto-migrate --set-passwords`, or your
+  platform's own mechanism), keep the databases on private networks, require TLS and, with a
+  managed database, `sslmode=verify-full` against the provider's CA.
+- **Secrets:** use the cloud secret managers (`PEYTO_SECRETS=aws|azure|gcp`, see Resolving
+  secrets), not files on a host. Secrets are resolved once at start, so a rotation needs a restart.
+- **Images:** pin everything by digest, as the overlay does for MinIO. The MLflow image is built
+  with its drivers (`psycopg2-binary`, `boto3`), so nothing is installed at start; keep
+  `MLFLOW_VERSION` equal to the locked client.
+- **The first key:** register it from a secret (`bootstrap-key`), give humans SSO and machines
+  keys with an `expires_in`, and rotate with `rotate-key`.
+- **Front door:** replace Dex's static users with your identity provider, publish only the front
+  door, and keep `PEYTO_BIND_ADDR` on loopback unless a load balancer in front needs more.
+- **Managed services:** a managed Postgres needs migrations run as a non-superuser admin, and S3
+  replaces MinIO; both are planned (the next phases).
+
+## Troubleshooting
+
+- **`docker compose` rejects `!reset` or `!override`.** The overlay needs Compose 2.24.4 or newer
+  (`docker compose version`).
+- **Postgres logins fail or TLS is refused after a change.** The passwords, certificates and the
+  Marquez role are applied only when a database initialises an empty volume. Start over with
+  `docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml down -v`. Never reuse the
+  dev stack's volumes.
+- **`password authentication failed` right after `up`.** Passwords are set by `migrate`; services
+  wait for it, so look at `docker compose logs migrate` (a missing `PEYTO_ROLE_PASSWORD_*` names
+  the role).
+- **A service exits with exit code 2 and names a variable.** A `_FILE` or `_SECRET` variable could
+  not be resolved, or a plain value was set next to it (Resolving secrets). The message never
+  prints a value.
+- **The browser warns about the certificate.** Trust `secrets/ca.crt`; `peyto.localhost` resolves
+  to the loopback address by itself. With another port, run `make_secrets.py` again with
+  `--https-port`, because the Dex issuer carries it.
+- **The login loops or Dex shows an error.** Dex keeps sessions in memory, so a restart signs
+  everyone out. The port in `PEYTO_HTTPS_PORT` must be the one in `secrets/dex_config`.
+- **`403 Cross-origin request blocked` from MLflow.** The request's `Origin` is not the public one;
+  the command lists `https://peyto.localhost:<PEYTO_HTTPS_PORT>`.
+- **MinIO or MLflow cannot start.** `minio-init` must complete first (`docker compose logs
+  minio-init`). An image that cannot be pulled by digest needs a mirror or a new pin.
+- **`serve` answers 503 for a new spec.** It loads a champion on its next refresh, at most
+  `PEYTO_SERVE_REFRESH_SECONDS` (60 s) after the spec has one.
+- **The API answers 401 to the admin key.** An expired key is rejected. A bootstrap key that
+  expired needs a new `bootstrap_admin_key` or a rotation.
+- **`bootstrap-key` exits 2 with "already registered differently".** The stored key has other roles
+  or a different principal, or was revoked. Use a new secret.
+- **Port 18443 or 8443 is taken.** Set `PEYTO_HTTPS_PORT` and regenerate `dex_config`.
+- **The smoke test cannot reach Docker bind mounts.** Make sure the temporary directory is shared
+  with Docker Desktop.

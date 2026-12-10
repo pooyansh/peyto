@@ -178,7 +178,9 @@ The services a user usually opens are on these host ports.
 
 Three groups sit behind compose profiles and are off by default. `--profile serve` adds the online `serve` service on port 8001, which needs `PEYTO_SERVE_SPECS` to name the specs to serve. `--profile lineage-ui` adds `marquez-web` on port 3000. `--profile prefect` adds `prefect-server` (port 4200) and `prefect-scheduler`, an alternative to the built-in `scheduler` that is selected with `PEYTO_SCHEDULER_MODE=prefect`.
 
-The scheduler calls the API with its own key and stays idle until one exists, either in `PEYTO_SCHEDULER_KEY` or in the file `PEYTO_SCHEDULER_KEY_PATH` points at. See [docs/deploy.md](docs/deploy.md) for how to create that key, the migrations, the DSN each service uses and production notes.
+The scheduler calls the API with its own key and stays idle until one exists, either in `PEYTO_SCHEDULER_KEY` or in the file `PEYTO_SCHEDULER_KEY_PATH` points at. See [docs/deploy.md](docs/deploy.md) for how to create that key.
+
+Every published port (api, serve, console, MLflow, Marquez, Prefect) is bound to `127.0.0.1` only, so the stack is not reachable from the network. [docs/deploy.md](docs/deploy.md) describes the cloud overlay, which puts Caddy and single sign-on in front of the console and MLflow, and covers migrations, the DSN each service uses and production notes.
 
 ### Watch it work: the web console
 
@@ -196,7 +198,7 @@ uv sync --extra console
 uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app   # http://127.0.0.1:8002
 ```
 
-The time playground works without a database. See [docs/console.md](docs/console.md).
+The time playground works without a database. The console has no login of its own; [docs/console.md](docs/console.md) explains how to run it and how the cloud overlay adds sign-in.
 
 ### Write a model plugin
 

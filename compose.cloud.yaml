@@ -1,0 +1,620 @@
+# Cloud rehearsal overlay (docs/deploy.md, "Cloud rehearsal"). Use it with the base file and a
+# fresh project, never on top of the dev stack's volumes:
+#
+#   uv run python scripts/make_secrets.py
+#   docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
+#
+# It needs Docker Compose >= 2.24.4 (`!reset` / `!override`). What changes compared to the dev
+# stack:
+#   * no trust auth: every login has a password (scram-sha-256), set at start by `migrate`
+#   * Postgres only accepts TLS (deploy/postgres/pg_hba.conf has no plain `host` line)
+#   * no DSN or password is an environment value: services read `<VAR>_FILE` from /run/secrets
+#   * networks: `data` and `app` are internal (no route out), databases are on `data` only
+#   * no database publishes a port
+#   * caddy (deploy/caddy/Caddyfile) is the only service with host ports; api and serve run two
+#     replicas each behind it
+#   * SSO: dex and oauth2-proxy sit behind caddy; the console and MLflow need a login
+#   * published ports bind to ${PEYTO_BIND_ADDR:-127.0.0.1}
+#   * MLflow keeps its artifacts in MinIO (data network only) and runs under /mlflow
+#
+# Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of make_secrets.py).
+
+# The peyto image, for the one-shot bootstrap-key service (anchors do not cross files).
+x-peyto-image: &peyto-image
+  image: peyto/platform:${PEYTO_VERSION:-local}
+  build: .
+
+# Feast logins now carry a password (FEAST_PG_PW_FILE per service) and the connection is TLS.
+x-mlflow-tracking-uri: &mlflow-tracking-uri http://mlflow:5000/mlflow  # the prefix is part of it
+
+# `start_interval` (fast probes while a container starts) needs Docker Engine >= 25, so it lives
+# here and not in the base file, which also runs on older engines. Each service below that has a
+# healthcheck in the base file merges it in.
+x-fast-start: &fast-start
+  start_interval: 1s
+
+x-feast-tls: &feast-tls
+  FEAST_PG_SSLMODE: require
+
+# Every database: password logins (scram-sha-256), and the shim and pg_hba.conf. The trust
+# auth of the base file is reset per service (a `!reset` inside a merged anchor is not applied).
+x-postgres-auth-env: &postgres-auth-env
+  POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+
+x-postgres-entrypoint-volume: &postgres-entrypoint-volume
+  ./deploy/postgres/entrypoint.sh:/usr/local/bin/peyto-pg-entrypoint.sh:ro
+
+x-postgres-hba-volume: &postgres-hba-volume ./deploy/postgres/pg_hba.conf:/etc/peyto/pg_hba.conf:ro
+
+x-postgres-server: &postgres-server
+  # The shim copies the TLS key to a postgres-owned 0600 file (Compose ignores secret modes).
+  entrypoint: ["sh", "/usr/local/bin/peyto-pg-entrypoint.sh"]
+  ports: !reset []
+  networks: [data]
+
+# The two schedulers (builtin and prefect) call the API with the same `service` key; each sets
+# its environment itself because a `!reset` inside a merged anchor is not applied.
+x-scheduler-twin: &scheduler-twin
+  networks: [app]
+  secrets: [scheduler_api_key]
+  depends_on:
+    bootstrap-key: {condition: service_completed_successfully}
+
+services:
+  # --- Databases ---------------------------------------------------------------------------
+  postgres:
+    <<: *postgres-server
+    environment:
+      <<: *postgres-auth-env
+      POSTGRES_HOST_AUTH_METHOD: !reset null
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PEYTO_PG_TLS_NAME: postgres
+    volumes:
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
+    secrets: [postgres_password, postgres.key, postgres.crt, ca.crt]
+    healthcheck: *fast-start
+
+  feast-db:
+    <<: *postgres-server
+    environment:
+      <<: *postgres-auth-env
+      POSTGRES_HOST_AUTH_METHOD: !reset null
+      POSTGRES_PASSWORD_FILE: /run/secrets/feast_db_password
+      PEYTO_PG_TLS_NAME: feast-db
+    volumes:
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
+    secrets: [feast_db_password, feast-db.key, feast-db.crt, ca.crt]
+    healthcheck: *fast-start
+
+  marquez-db:
+    <<: *postgres-server
+    environment:
+      <<: *postgres-auth-env
+      POSTGRES_HOST_AUTH_METHOD: !reset null
+      POSTGRES_USER: postgres  # the superuser; Marquez itself logs in as marquez_role
+      POSTGRES_PASSWORD_FILE: /run/secrets/marquez_db_password
+      PEYTO_PG_TLS_NAME: marquez-db
+    volumes:
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
+      - ./deploy/postgres/marquez-init.sh:/docker-entrypoint-initdb.d/01-marquez-role.sh:ro
+    healthcheck:
+      <<: *fast-start
+      test: ["CMD-SHELL", "pg_isready -U postgres -d marquez"]
+    secrets:
+      - marquez_db_password
+      - role_password_marquez_role
+      - marquez-db.key
+      - marquez-db.crt
+      - ca.crt
+
+  # --- One-shots ---------------------------------------------------------------------------
+  # Sets every login role's password (SCRAM verifiers) after the migrations. Everything that
+  # logs in as one of these roles waits for this service to complete.
+  migrate:
+    environment:
+      PEYTO_MIGRATE_APP_DSN: !reset null
+      PEYTO_MIGRATE_FEATURES_DSN: !reset null
+      PEYTO_MIGRATE_APP_DSN_FILE: /run/secrets/dsn_migrate_app
+      PEYTO_MIGRATE_FEATURES_DSN_FILE: /run/secrets/dsn_migrate_features
+      PEYTO_ROLE_PASSWORD_API_ROLE_FILE: /run/secrets/role_password_api_role
+      PEYTO_ROLE_PASSWORD_EXP_ROLE_FILE: /run/secrets/role_password_exp_role
+      PEYTO_ROLE_PASSWORD_INF_ROLE_FILE: /run/secrets/role_password_inf_role
+      PEYTO_ROLE_PASSWORD_MONITOR_ROLE_FILE: /run/secrets/role_password_monitor_role
+      PEYTO_ROLE_PASSWORD_SERVE_ROLE_FILE: /run/secrets/role_password_serve_role
+      PEYTO_ROLE_PASSWORD_CONSOLE_ROLE_FILE: /run/secrets/role_password_console_role
+      PEYTO_ROLE_PASSWORD_MLFLOW_ROLE_FILE: /run/secrets/role_password_mlflow_role
+      PEYTO_ROLE_PASSWORD_FEATURE_READER_FILE: /run/secrets/role_password_feature_reader
+      PEYTO_ROLE_PASSWORD_FEATURE_LOADER_FILE: /run/secrets/role_password_feature_loader
+      PEYTO_ROLE_PASSWORD_FEAST_FILE: /run/secrets/role_password_feast
+      PEYTO_ROLE_PASSWORD_FEAST_WORKER_FILE: /run/secrets/role_password_feast_worker
+      PEYTO_ROLE_PASSWORD_FEAST_SERVE_FILE: /run/secrets/role_password_feast_serve
+    command: !override
+      - sh
+      - -c
+      - >-
+        peyto-migrate --dir migrations --set-passwords
+        api_role exp_role inf_role monitor_role serve_role console_role mlflow_role &&
+        peyto-migrate --dir features --set-passwords
+        feature_reader feature_loader feast feast_worker feast_serve
+    networks: [data]
+    secrets:
+      - dsn_migrate_app
+      - dsn_migrate_features
+      - role_password_api_role
+      - role_password_exp_role
+      - role_password_inf_role
+      - role_password_monitor_role
+      - role_password_serve_role
+      - role_password_console_role
+      - role_password_mlflow_role
+      - role_password_feature_reader
+      - role_password_feature_loader
+      - role_password_feast
+      - role_password_feast_worker
+      - role_password_feast_serve
+
+  # Registers the admin key (admin role) and the scheduler's key (service role) from their
+  # secret files: the keys exist before anything calls the API, and are never printed.
+  bootstrap-key:
+    <<: *peyto-image
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - >-
+        peyto-api bootstrap-key &&
+        PEYTO_BOOTSTRAP_KEY_FILE=/run/secrets/scheduler_api_key
+        PEYTO_BOOTSTRAP_PRINCIPAL=scheduler
+        peyto-api bootstrap-key --roles service
+    environment:
+      PEYTO_MIGRATE_APP_DSN_FILE: /run/secrets/dsn_migrate_app
+      PEYTO_BOOTSTRAP_KEY_FILE: /run/secrets/bootstrap_admin_key
+    networks: [data]
+    secrets: [dsn_migrate_app, bootstrap_admin_key, scheduler_api_key]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  feast-apply:
+    environment:
+      <<: *feast-tls
+      FEAST_PG_PW_FILE: /run/secrets/role_password_feast
+    networks: [data]
+    secrets: [role_password_feast]
+
+  # --- One-off tools (profile `tools`: never started by `up`) -------------------------------
+  # Run them with `docker compose run --rm --no-deps -T <service> ...`. Each holds one login.
+  # Loads observations as feature_loader: peyto-load --target feast|postgres --dataset D --file F
+  # --loaded-at T.
+  peyto-load:
+    <<: *peyto-image
+    profiles: [tools]
+    restart: "no"
+    entrypoint: ["peyto-load"]
+    command: []
+    environment:
+      PEYTO_FEATURES_LOADER_DSN_FILE: /run/secrets/dsn_features_loader
+    networks: [data]
+    secrets: [dsn_features_loader]
+
+  # A client on the data network with the read-only feature_reader login: the SDK's
+  # build_inputs / FeatureSource.history against the running stack (docs/deploy.md).
+  sdk-client:
+    <<: *peyto-image
+    profiles: [tools]
+    restart: "no"
+    entrypoint: ["python", "-"]
+    command: []
+    environment:
+      PEYTO_FEATURES_DSN_FILE: /run/secrets/dsn_features_reader
+    networks: [data]
+    secrets: [dsn_features_reader]
+
+  # --- Tracking and lineage ----------------------------------------------------------------
+  # Object storage for MLflow's artifacts, on the data network only (no host port). MinIO
+  # reads its root login from the secret files itself (MINIO_ROOT_*_FILE).
+  minio:
+    # Pinned by digest (the tag alone can be re-pushed); the tag stays for readers.
+    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z@sha256:dacff8306a6e0a734518533992dbdcca26bc1ca47f77cf47cb9945725f92b29b
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+    volumes:
+      - miniodata:/data
+    networks: [data]
+    secrets: [minio_root_user, minio_root_password]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+      start_interval: 1s
+
+  # Creates the `mlflow` bucket and the login MLflow uses: a MinIO user whose policy
+  # (deploy/minio/mlflow-policy.json) covers that bucket only, so MLflow never holds the root
+  # account. Idempotent. The shell builds mc's connection setting from the secret files, so the
+  # root credentials are not an argument or a configured env value; the new user's secret is an
+  # argument of `mc admin user add` for the life of this one-shot container.
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-12-07T07-00-00Z@sha256:a06865b0188e26e91e710f38ade6025c71de209a90035607822f1518f949e6b9
+    restart: "no"
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        set -e;
+        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000";
+        export MC_HOST_local;
+        mc mb --ignore-existing local/mlflow;
+        mc admin policy create local mlflow-bucket /etc/peyto/mlflow-policy.json;
+        mc admin user add local "$$(cat /run/secrets/minio_mlflow_user)" "$$(cat /run/secrets/minio_mlflow_password)";
+        mc admin policy attach local mlflow-bucket --user "$$(cat /run/secrets/minio_mlflow_user)"
+    volumes:
+      - ./deploy/minio/mlflow-policy.json:/etc/peyto/mlflow-policy.json:ro
+    networks: [data]
+    secrets: [minio_root_user, minio_root_password, minio_mlflow_user, minio_mlflow_password]
+    depends_on:
+      minio: {condition: service_healthy}
+
+  # Artifacts go to MinIO through the MLflow server (--serve-artifacts proxies uploads and
+  # downloads), so the peyto services need no S3 credentials: only this container has them, in
+  # an AWS shared-credentials file for the bucket-scoped login (never the root account). The
+  # image reads no *_FILE variable: the shell exports the backend URI from the secret (an env
+  # var, never an argument), then execs the server. The UI's POSTs carry the public Origin,
+  # which MLflow blocks unless it is listed.
+  mlflow:
+    command: !override
+      - sh
+      - -c
+      - >-
+        MLFLOW_BACKEND_STORE_URI="$$(cat /run/secrets/dsn_mlflow_backend)" &&
+        export MLFLOW_BACKEND_STORE_URI &&
+        exec mlflow server --host 0.0.0.0 --port 5000
+        --artifacts-destination s3://mlflow --serve-artifacts
+        --static-prefix /mlflow
+        --cors-allowed-origins "https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}"
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost:${PEYTO_HTTPS_PORT:-8443},peyto.localhost"
+    environment:
+      MLFLOW_BACKEND_DSN: !reset null
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/minio_aws_credentials
+    volumes: !reset []
+    ports: !reset []
+    networks: [data, app]
+    secrets: [dsn_mlflow_backend, minio_aws_credentials]
+    healthcheck:  # --static-prefix moves /health under /mlflow
+      <<: *fast-start
+      test: !override
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://localhost:5000/mlflow/health')
+    depends_on:
+      migrate: {condition: service_completed_successfully}  # mlflow_role's password
+      minio-init: {condition: service_completed_successfully}
+
+  marquez:
+    # Marquez expands ${POSTGRES_*} in marquez.yml but reads no *_FILE: the shell exports the
+    # password from the secret, then runs the image's own entrypoint.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        POSTGRES_PASSWORD="$$(cat /run/secrets/role_password_marquez_role)" &&
+        export POSTGRES_PASSWORD &&
+        exec /usr/src/app/entrypoint.sh
+    environment:
+      POSTGRES_USER: marquez_role
+      POSTGRES_PASSWORD: !reset null
+      POSTGRES_URL_PARAMS: "?sslmode=require"
+    ports: !reset []
+    networks: [data, app]
+    secrets: [role_password_marquez_role]
+    healthcheck: *fast-start
+
+  marquez-web:
+    ports: !reset []
+    networks: [app]
+
+  # --- Peyto services ----------------------------------------------------------------------
+  api:
+    environment:
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
+      PEYTO_API_DSN: !reset null
+      PEYTO_API_DSN_FILE: /run/secrets/dsn_api
+    ports: !reset []
+    networks: [data, app]
+    deploy:
+      replicas: 2  # caddy balances over both (deploy/caddy/Caddyfile)
+    secrets: [dsn_api]
+    healthcheck: *fast-start
+
+  worker-exp:
+    environment:
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
+      <<: *feast-tls
+      PEYTO_APP_DSN: !reset null
+      PEYTO_APP_DSN_FILE: /run/secrets/dsn_exp
+      FEAST_PG_PW_FILE: /run/secrets/role_password_feast_worker
+    networks: [data, app]
+    secrets: [dsn_exp, role_password_feast_worker]
+
+  worker-inf:
+    environment:
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
+      <<: *feast-tls
+      PEYTO_APP_DSN: !reset null
+      PEYTO_APP_DSN_FILE: /run/secrets/dsn_inf
+      FEAST_PG_PW_FILE: /run/secrets/role_password_feast_worker
+    networks: [data, app]
+    secrets: [dsn_inf, role_password_feast_worker]
+
+  monitor:
+    environment:
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
+      <<: *feast-tls
+      PEYTO_MONITOR_DSN: !reset null
+      PEYTO_MONITOR_DSN_FILE: /run/secrets/dsn_monitor
+      PEYTO_MONITOR_API_DSN: !reset null
+      PEYTO_MONITOR_API_DSN_FILE: /run/secrets/dsn_monitor_api
+      PEYTO_ALERT_WEBHOOK: !reset null
+      PEYTO_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook
+      # One FEAST_PG_PW serves the whole process, so the skew check's online read uses the
+      # same login as evaluate (feast_worker can read the online schema) instead of feast_serve.
+      FEAST_PG_PW_FILE: /run/secrets/role_password_feast_worker
+      PEYTO_MONITOR_ONLINE_USER: feast_worker
+    networks: [data, app]
+    secrets: [dsn_monitor, dsn_monitor_api, alert_webhook, role_password_feast_worker]
+
+  serve:
+    profiles: !reset []  # always on in the overlay; PEYTO_SERVE_SPECS=* serves every stored spec
+    environment:
+      <<: *feast-tls
+      PEYTO_SERVE_DSN: !reset null
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
+      PEYTO_SERVE_DSN_FILE: /run/secrets/dsn_serve
+      PEYTO_SERVE_SPECS: ${PEYTO_SERVE_SPECS:-*}
+      FEAST_PG_PW_FILE: /run/secrets/role_password_feast_serve
+    ports: !reset []
+    networks: [data, app]
+    deploy:
+      replicas: 2
+    secrets: [dsn_serve, role_password_feast_serve]
+    healthcheck: *fast-start
+
+  console:
+    environment:
+      PEYTO_CONSOLE_DSN: !reset null
+      PEYTO_CONSOLE_DSN_FILE: /run/secrets/dsn_console
+      # Trust the identity headers Caddy sets from oauth2-proxy's answer, but only on a request
+      # that carries the shared secret Caddy adds (X-Peyto-Proxy-Secret, compared in constant
+      # time; anything else gets 403 before an identity header is read). The console has no
+      # published port, yet every container on `data` or `app` can reach it, so the secret
+      # (not the network) is what proves the request came through Caddy. The console needs
+      # `data` for its database, so a smaller network would not isolate it. Group names: the
+      # defaults peyto-viewer, peyto-approver, peyto-admin (PEYTO_CONSOLE_*_GROUPS,
+      # docs/console.md).
+      PEYTO_CONSOLE_AUTH: proxy
+      PEYTO_CONSOLE_PROXY_TOKEN_FILE: /run/secrets/console_proxy_secret
+    ports: !reset []
+    networks: [data, app]
+    secrets: [dsn_console, console_proxy_secret]
+    healthcheck: *fast-start
+
+  # The scheduler calls the API only: it holds a `service` key (registered by bootstrap-key
+  # from the scheduler_api_key secret), not the admin key, and no database login.
+  scheduler:
+    <<: *scheduler-twin
+    environment:
+      PEYTO_SCHEDULER_KEY: !reset null
+      PEYTO_SCHEDULER_KEY_FILE: /run/secrets/scheduler_api_key
+
+  # --- Front door --------------------------------------------------------------------------
+  # The only service with host ports. Routes and balancing: deploy/caddy/Caddyfile. The alias
+  # lets other containers (and oauth2-proxy and dex) reach it by the public name.
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    environment:
+      PEYTO_HTTPS_PORT: ${PEYTO_HTTPS_PORT:-8443}  # the site address in the Caddyfile
+    ports:
+      # Same number inside and out: oauth2-proxy reaches Dex's issuer URL through the alias.
+      # Loopback unless PEYTO_BIND_ADDR says otherwise (a deliberate choice, docs/deploy.md).
+      - "${PEYTO_BIND_ADDR:-127.0.0.1}:${PEYTO_HTTPS_PORT:-8443}:${PEYTO_HTTPS_PORT:-8443}"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data  # Caddy's own state (autosaved config, locks) survives a recreate
+    networks:
+      edge: {}
+      app:
+        aliases: [peyto.localhost]
+    secrets: [caddy.crt, caddy.key, console_proxy_secret]  # the secret is added toward the console
+    depends_on:
+      api: {condition: service_healthy}
+      serve: {condition: service_healthy}
+      console: {condition: service_healthy}
+      mlflow: {condition: service_healthy}
+
+  # --- Single sign-on ----------------------------------------------------------------------
+  # Dex is the identity provider (static users and one static client, memory storage), reached
+  # by browsers and by oauth2-proxy at the same URL, https://peyto.localhost:<port>/dex, through
+  # Caddy. Its whole configuration, with the client secret and the password hashes, is the
+  # secret `dex_config` (scripts/make_secrets.py). DEX_EXPAND_ENV=false keeps Dex from
+  # expanding the `$` in bcrypt hashes.
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1
+    restart: unless-stopped
+    entrypoint: ["dex"]
+    command: ["serve", "/run/secrets/dex_config"]
+    environment:
+      DEX_EXPAND_ENV: "false"
+    networks: [app]
+    secrets: [dex_config]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:5558/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+      start_interval: 1s
+
+  # Auth-only mode: Caddy asks /oauth2/auth for every console and MLflow request, and the
+  # browser is sent through /oauth2/start and /oauth2/callback. The client and cookie secrets are
+  # read from files by flag (never an env value or an argument). The provider CA file is the
+  # local CA that signed Caddy's certificate. No upstream: it only answers 202, 401 and redirects.
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+    restart: unless-stopped
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}/dex
+      - --provider-ca-file=/run/secrets/ca.crt
+      - --client-id=peyto
+      - --client-secret-file=/run/secrets/dex_client_secret
+      - --cookie-secret-file=/run/secrets/oauth2_proxy_cookie_secret
+      - --cookie-name=_peyto_sso
+      - --cookie-secure=true
+      - --redirect-url=https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}/oauth2/callback
+      - --whitelist-domain=peyto.localhost:*
+      - --scope=openid email profile groups
+      - --oidc-groups-claim=groups
+      - --email-domain=*
+      - --reverse-proxy=true
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --approval-prompt=auto  # the default `force` makes Dex ask for consent on every login
+      - --upstream=static://202
+      - --http-address=0.0.0.0:4180
+    networks: [app]
+    secrets: [ca.crt, dex_client_secret, oauth2_proxy_cookie_secret]
+    depends_on:
+      dex: {condition: service_healthy}
+      caddy: {condition: service_started}  # the issuer URL goes through Caddy
+
+  # --- Optional Prefect profile ------------------------------------------------------------
+  prefect-server:
+    ports: !reset []
+    networks: [app]
+    healthcheck: *fast-start
+
+  prefect-scheduler:
+    <<: *scheduler-twin
+    environment:
+      PEYTO_SCHEDULER_KEY: !reset null
+      PEYTO_SCHEDULER_KEY_FILE: /run/secrets/scheduler_api_key
+
+networks:
+  edge: {}  # caddy only: the one network that can publish host ports
+  app:
+    internal: true
+  data:
+    internal: true
+
+volumes:
+  caddy-data:
+  miniodata:
+
+secrets:
+  alert_webhook:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/alert_webhook
+  bootstrap_admin_key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/bootstrap_admin_key
+  ca.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/ca.crt
+  caddy.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.crt
+  caddy.key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.key
+  console_proxy_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/console_proxy_secret
+  dex_client_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dex_client_secret
+  dex_config:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dex_config
+  dsn_api:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_api
+  dsn_console:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_console
+  dsn_exp:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_exp
+  dsn_features_loader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_features_loader
+  dsn_features_reader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_features_reader
+  dsn_inf:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_inf
+  dsn_migrate_app:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_migrate_app
+  dsn_migrate_features:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_migrate_features
+  dsn_mlflow_backend:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_mlflow_backend
+  dsn_monitor:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_monitor
+  dsn_monitor_api:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_monitor_api
+  dsn_serve:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_serve
+  feast-db.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/feast-db.crt
+  feast-db.key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/feast-db.key
+  feast_db_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/feast_db_password
+  marquez-db.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.crt
+  marquez-db.key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.key
+  marquez_db_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez_db_password
+  minio_aws_credentials:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_aws_credentials
+  minio_mlflow_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_mlflow_password
+  minio_mlflow_user:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_mlflow_user
+  minio_root_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_root_password
+  minio_root_user:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_root_user
+  oauth2_proxy_cookie_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/oauth2_proxy_cookie_secret
+  postgres.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/postgres.crt
+  postgres.key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/postgres.key
+  postgres_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/postgres_password
+  role_password_api_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_api_role
+  role_password_console_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_console_role
+  role_password_exp_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_exp_role
+  role_password_feast:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_feast
+  role_password_feast_serve:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_feast_serve
+  role_password_feast_worker:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_feast_worker
+  role_password_feature_loader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_feature_loader
+  role_password_feature_reader:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_feature_reader
+  role_password_inf_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_inf_role
+  role_password_marquez_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_marquez_role
+  role_password_mlflow_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_mlflow_role
+  role_password_monitor_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_monitor_role
+  role_password_serve_role:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/role_password_serve_role
+  scheduler_api_key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/scheduler_api_key

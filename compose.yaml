@@ -58,6 +58,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
 
   # Marquez's own Postgres (STO-1: lineage never shares a server with the queue).
   marquez-db:
@@ -73,6 +74,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
 
   marquez:
     image: marquezproject/marquez:${MARQUEZ_VERSION:-0.51.1}
@@ -88,7 +90,7 @@ services:
       POSTGRES_PASSWORD: ${MARQUEZ_DB_PASSWORD:-marquez}  # unused while marquez-db trusts
     volumes:
       - ./deploy/marquez.yml:/etc/marquez/marquez.yml:ro
-    ports: ["5002:5000"]  # host 5002: MLflow already uses 5000
+    ports: ["127.0.0.1:5002:5000"]  # host 5002: MLflow already uses 5000
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:5001/healthcheck > /dev/null"]
       interval: 5s
@@ -106,7 +108,7 @@ services:
     environment:
       MARQUEZ_HOST: marquez
       MARQUEZ_PORT: "5000"
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     depends_on:
       marquez: {condition: service_healthy}
 
@@ -122,6 +124,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
 
   migrate:
     <<: *peyto
@@ -171,7 +174,7 @@ services:
       MLFLOW_BACKEND_DSN: postgresql+psycopg2://postgres@postgres:5432/mlflow
     volumes:
       - mlartifacts:/mlartifacts
-    ports: ["5000:5000"]
+    ports: ["127.0.0.1:5000:5000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:5000/health')"]
       interval: 5s
@@ -192,7 +195,7 @@ services:
     healthcheck:
       <<: *health-probe
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz')"]
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}
       mlflow: {condition: service_healthy}
@@ -283,7 +286,7 @@ services:
     healthcheck:
       <<: *health-probe
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/healthz')"]
-    ports: ["8001:8001"]
+    ports: ["127.0.0.1:8001:8001"]
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_healthy}
@@ -331,12 +334,13 @@ services:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
     volumes:
       - prefectdata:/root/.prefect
-    ports: ["4200:4200"]
+    ports: ["127.0.0.1:4200:4200"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4200/api/health')"]
       interval: 5s
       timeout: 3s
       retries: 30
+      start_period: 10s
 
   prefect-scheduler:
     # Same Dockerfile with the prefect extra: one deployment per schedule rule of the API,
@@ -372,7 +376,7 @@ services:
     healthcheck:
       <<: *health-probe
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8002/healthz')"]
-    ports: ["8002:8002"]
+    ports: ["127.0.0.1:8002:8002"]
     depends_on:
       migrate: {condition: service_completed_successfully}
 

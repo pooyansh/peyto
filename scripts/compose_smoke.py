@@ -5,15 +5,20 @@ into the feature store, backtest, train, promote, materialize and predict throug
 read the published forecast, ask serve for the same origin and look the spec up in the console.
 Prints a PASS/FAIL table per service and exits non-zero on any failure.
 
-Bring the stack up first (see docs/deploy.md, "Smoke-test the stack")::
+Bring the stack up first (see docs/deploy.md, "Live checks and the cloud smoke")::
 
     PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
     uv run python scripts/compose_smoke.py
 
+With ``--cloud`` the same pipeline runs against the cloud overlay, which the script starts and
+removes itself (``scripts/cloud_smoke.py``)::
+
+    uv run python scripts/compose_smoke.py --cloud [--keep]
+
 Environment (defaults match compose.yaml):
     PEYTO_SMOKE_PROJECT  compose project name (peyto-smoke)
     PEYTO_SMOKE_API_URL, PEYTO_SMOKE_SERVE_URL, PEYTO_SMOKE_CONSOLE_URL, PEYTO_SMOKE_MLFLOW_URL
-    PEYTO_SMOKE_MARQUEZ_URL  Marquez API on the host (http://localhost:5002)
+    PEYTO_SMOKE_MARQUEZ_URL  Marquez API on the host (http://127.0.0.1:5002)
     PEYTO_SMOKE_LINEAGE_NAMESPACE  OpenLineage job namespace (forecast-platform)
     PEYTO_SMOKE_TIMEOUT  seconds to wait for each job or readiness probe (240)
 
@@ -25,6 +30,7 @@ script run in the ``api`` container as the ``feature_loader`` login.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -32,10 +38,11 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -89,12 +96,18 @@ print(json.dumps({"origin": origin.start.isoformat(), "rows": n}))
 """
 
 
+def _display_state(info: dict[str, Any]) -> str:
+    state = str(info.get("State", "missing"))
+    return f"exited({info.get('ExitCode')})" if state == "exited" else state
+
+
 @dataclass
 class Report:
     """Per-service check results."""
 
     checks: dict[str, list[tuple[bool, str]]] = field(default_factory=dict)
-    containers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    containers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    services: tuple[str, ...] = ALL_SERVICES
 
     def record(self, service: str, ok: bool, detail: str) -> bool:
         """Store one check outcome and echo it."""
@@ -105,15 +118,15 @@ class Report:
     def table(self) -> bool:
         """Print the PASS/FAIL table; True when every service passed."""
         rows = []
-        for service in ALL_SERVICES:
+        for service in self.services:
             items = self.checks.get(service, [])
-            info = self.containers.get(service, {})
-            state = info.get("State", "missing")
-            if state == "exited":
-                state = f"exited({info.get('ExitCode')})"
+            infos = self.containers.get(service, [])
+            states = [_display_state(info) for info in infos]
+            state = ",".join(dict.fromkeys(states)) if states else "missing"
+            names = ", ".join(info.get("Name", "-") for info in infos) or "-"
             ok = bool(items) and all(good for good, _ in items)
             failures = "; ".join(text for good, text in items if not good)
-            rows.append((service, info.get("Name", "-"), state, ok, failures))
+            rows.append((service, names, state, ok, failures))
         width = max(len(r[1]) for r in rows)
         print(f"\n{'SERVICE':<12} {'CONTAINER':<{width}} {'STATE':<11} RESULT")
         for service, name, state, ok, failures in rows:
@@ -135,29 +148,57 @@ def compose(project: str, *args: str, stdin: str | None = None) -> subprocess.Co
     )
 
 
-def check_containers(project: str, report: Report) -> None:
+Runner = Callable[..., subprocess.CompletedProcess[str]]  # run("exec", "-T", ..., stdin=...)
+
+
+def check_containers(run: Runner, report: Report, one_shots: tuple[str, ...] = ONE_SHOTS) -> None:
     """Every expected service has its own container; long-running ones run, one-shots exit 0."""
-    done = compose(project, "ps", "-a", "--format", "json")
+    done = run("ps", "-a", "--format", "json")
     if done.returncode != 0:
         raise SmokeError(f"docker compose ps failed: {done.stderr.strip()}")
     text = done.stdout.strip()
     parsed = (
         json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines()]
     )
-    report.containers = {c["Service"]: c for c in parsed}
+    report.containers = group_by_service(parsed)
     ids = [c["ID"] for c in parsed]
     report.record("postgres", len(set(ids)) == len(ids), f"{len(ids)} distinct containers")
-    for service in ALL_SERVICES:
-        info = report.containers.get(service)
-        if info is None:
+    for service in report.services:
+        infos = report.containers.get(service)
+        if not infos:
             report.record(service, False, "no container")
-        elif service in ONE_SHOTS:
-            ok = info["State"] == "exited" and info["ExitCode"] == 0
-            report.record(service, ok, f"state={info['State']} exit={info['ExitCode']}")
-        else:
-            health = info.get("Health") or "none"
-            ok = info["State"] == "running" and health in ("healthy", "none")
-            report.record(service, ok, f"state={info['State']} health={health}")
+            continue
+        ok, detail = service_status(infos, one_shot=service in one_shots)
+        report.record(service, ok, detail)
+
+
+def group_by_service(containers: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Group ``docker compose ps`` entries by service (a replicated service has several)."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for info in containers:
+        grouped.setdefault(info["Service"], []).append(info)
+    return grouped
+
+
+def service_status(infos: list[dict[str, Any]], one_shot: bool) -> tuple[bool, str]:
+    """Judge every container of one service: one-shots exited 0, others running and healthy.
+
+    A service passes only when all of its replicas do; the detail names each failing one.
+    """
+    problems: list[str] = []
+    for info in infos:
+        if one_shot:
+            if not (info["State"] == "exited" and info["ExitCode"] == 0):
+                problems.append(
+                    f"{info.get('Name', '-')}: state={info['State']} exit={info['ExitCode']}"
+                )
+            continue
+        health = info.get("Health") or "none"
+        if not (info["State"] == "running" and health in ("healthy", "none")):
+            problems.append(f"{info.get('Name', '-')}: state={info['State']} health={health}")
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"{len(infos)} container(s) {'done' if one_shot else 'running'}"
 
 
 def wait_for(probe: Callable[[], str | None], what: str, timeout: float) -> None:
@@ -256,12 +297,13 @@ def spec_document() -> dict[str, Any]:
 class Api:
     """Thin authenticated client of the control-plane API."""
 
-    def __init__(self, base: str) -> None:
-        self.client = httpx.Client(base_url=base, timeout=30)
+    def __init__(self, base: str, client: httpx.Client | None = None) -> None:
+        self.base = base
+        self.client = client if client is not None else httpx.Client(timeout=30)
 
     def call(self, method: str, path: str, key: str, ok: tuple[int, ...], **kw: Any) -> Any:
         """One request; raises SmokeError with the body unless the status is in ``ok``."""
-        resp = self.client.request(method, path, headers={"X-API-Key": key}, **kw)
+        resp = self.client.request(method, f"{self.base}{path}", headers={"X-API-Key": key}, **kw)
         if resp.status_code not in ok:
             raise SmokeError(f"{method} {path} -> {resp.status_code}: {resp.text[:400]}")
         return resp.json() if resp.content else None
@@ -298,21 +340,17 @@ def load_observations(project: str, report: Report) -> str:
     return origin
 
 
-def run_flow(
-    project: str, report: Report, urls: dict[str, str], namespace: str, timeout: float
-) -> None:
-    """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
-    api = Api(urls["api"])
-    tag = secrets.token_hex(3)
-    admin = create_key(project, f"smoke-admin-{tag}", "admin")
-    modeler = create_key(project, f"smoke-modeler-{tag}", "modeler")
-    approver = create_key(project, f"smoke-approver-{tag}", "approver")
-    viewer = create_key(project, f"smoke-viewer-{tag}", "viewer")
-    report.record("api", True, "bootstrapped admin/modeler/approver/viewer keys (peyto-api)")
-
+def register_spec(api: Api, modeler: str, report: Report) -> None:
+    """Register the smoke spec (the modeler key)."""
     registered = api.call("POST", "/v1/specs", modeler, (200, 201), json=spec_document())
     report.record("api", True, f"spec {SPEC_NAME} v{registered['version']} registered")
-    origin = load_observations(project, report)
+
+
+def train_and_promote(
+    api: Api, keys: dict[str, str], origin: str, report: Report, timeout: float
+) -> None:
+    """Backtest and train at ``origin``, then promote the new version to champion."""
+    modeler, approver, viewer = keys["modeler"], keys["approver"], keys["viewer"]
 
     def submit(kind: str) -> str:
         body = {"spec": SPEC_NAME, "kind": kind, "origin": origin}
@@ -333,9 +371,15 @@ def run_flow(
     )  # fmt: skip
     report.record("mlflow", True, f"model v{version} registered and promoted to champion")
 
+
+def official_chain(
+    api: Api, keys: dict[str, str], origin: str, tag: str, report: Report, timeout: float
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Materialize and predict through a chain; returns the published rows read back."""
+    viewer = keys["viewer"]
     # An official predict step of a chain carries no pin: the worker resolves @champion (I-25).
     chain = api.call(
-        "POST", "/v1/chains", admin, (200, 201),
+        "POST", "/v1/chains", keys["admin"], (200, 201),
         json={
             "spec": SPEC_NAME,
             "steps": ["materialize", "predict"],
@@ -350,7 +394,28 @@ def run_flow(
     report.record("worker-inf", True, "materialize and champion-resolved predict chain SUCCEEDED")
     published = published_forecast(api, viewer, origin)
     report.record("api", True, f"published forecast read: {len(published)} rows at {origin}")
-    check_serve(report, urls["serve"], viewer, published, origin, timeout)
+    return published
+
+
+def run_flow(
+    project: str, report: Report, urls: dict[str, str], namespace: str, timeout: float
+) -> None:
+    """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
+    api = Api(urls["api"])
+    tag = secrets.token_hex(3)
+    keys = {
+        "admin": create_key(project, f"smoke-admin-{tag}", "admin"),
+        "modeler": create_key(project, f"smoke-modeler-{tag}", "modeler"),
+        "approver": create_key(project, f"smoke-approver-{tag}", "approver"),
+        "viewer": create_key(project, f"smoke-viewer-{tag}", "viewer"),
+    }
+    report.record("api", True, "bootstrapped admin/modeler/approver/viewer keys (peyto-api)")
+
+    register_spec(api, keys["modeler"], report)
+    origin = load_observations(project, report)
+    train_and_promote(api, keys, origin, report, timeout)
+    published = official_chain(api, keys, origin, tag, report, timeout)
+    check_serve(report, urls["serve"], keys["viewer"], published, origin, timeout)
     check_console(report, urls["console"])
     # Before the scheduler fires its own chains: their refused (already published) predicts end
     # ABORTED and would replace the smoke chain's COMPLETED run as the job's latest run.
@@ -429,13 +494,24 @@ def check_serve(
     # serve only loads the champion on its next refresh (PEYTO_SERVE_REFRESH_SECONDS, 60s).
     wait_for(ready, "serve /readyz", timeout)
     report.record("serve", True, "GET /readyz -> 200")
+    check_online_forecast(report, httpx.Client(timeout=30), base, viewer, published, origin)
+
+
+def check_online_forecast(
+    report: Report,
+    client: httpx.Client,
+    base: str,
+    viewer: str,
+    published: dict[tuple[str, int], dict[str, Any]],
+    origin: str,
+) -> None:
+    """``POST {base}/v1/online/forecast`` equals the published rows of the same origin."""
     body = {"spec": SPEC_NAME, "series": list(SERIES)}
     headers = {"X-API-Key": viewer}
-    resp = client.post("/v1/online/forecast", json=body, headers=headers)
+    url = f"{base}/v1/online/forecast"
+    resp = client.post(url, json=body, headers=headers)
     if resp.status_code == 409:  # the clock moved past the origin's history: still same origin
-        resp = client.post(
-            "/v1/online/forecast", json={**body, "allow_stale": True}, headers=headers
-        )
+        resp = client.post(url, json={**body, "allow_stale": True}, headers=headers)
     if resp.status_code != 200:
         raise SmokeError(f"serve forecast -> {resp.status_code}: {resp.text[:300]}")
     online = resp.json()
@@ -478,32 +554,54 @@ def check_console(report: Report, base: str) -> None:
 
 
 def marquez_jobs(client: httpx.Client, base: str, namespace: str) -> list[dict[str, Any]]:
-    """Every job Marquez holds in ``namespace`` (empty while the namespace does not exist)."""
+    """Every job Marquez holds in ``namespace`` (empty while the namespace does not exist).
+
+    Each job carries its runs under ``runs`` (newest first), so a caller can accept any
+    COMPLETED run rather than only the latest one.
+    """
     resp = client.get(f"{base}/api/v1/namespaces/{namespace}/jobs", params={"limit": 1000})
     if resp.status_code == 404:
         return []
     resp.raise_for_status()
     jobs: list[dict[str, Any]] = resp.json()["jobs"]
+    for job in jobs:
+        name = quote(job["name"], safe="")
+        runs = client.get(f"{base}/api/v1/namespaces/{namespace}/jobs/{name}/runs")
+        runs.raise_for_status()
+        job["runs"] = runs.json().get("runs", [])
     return jobs
 
 
-def check_lineage(report: Report, base: str, namespace: str, timeout: float) -> None:
+def has_completed_run(job: dict[str, Any]) -> bool:
+    """True when any run of ``job`` (see ``marquez_jobs``) is COMPLETED, not just the latest."""
+    runs = [*job.get("runs", []), job.get("latestRun") or {}]
+    return any(run.get("state") == "COMPLETED" for run in runs)
+
+
+def check_lineage(
+    report: Report,
+    base: str,
+    namespace: str,
+    timeout: float,
+    fetch: Callable[[], list[dict[str, Any]]] | None = None,
+) -> None:
     """Marquez has a COMPLETED run for each of the smoke spec's lineage jobs, by exact name.
 
     Events carry no ``parent`` run facet (Marquez would rename such a job), so each job is
-    ``<spec>.<kind>``.
+    ``<spec>.<kind>``. Any COMPLETED run counts: the scheduler's own chains may have started
+    a newer run, which would hide the smoke chain's from ``latestRun``. ``fetch`` replaces the
+    HTTP read of the jobs (with their ``runs``; the cloud overlay does not publish Marquez, so
+    its smoke asks from inside the stack).
     """
     client = httpx.Client(timeout=10)
     found: dict[str, str] = {}
 
     def probe() -> str | None:
-        jobs = marquez_jobs(client, base, namespace)
+        jobs = fetch() if fetch is not None else marquez_jobs(client, base, namespace)
         for kind in LINEAGE_KINDS:
             wanted = f"{SPEC_NAME}.{kind}"
-            for job in jobs:
-                latest = job.get("latestRun") or {}
-                if job["name"] == wanted and latest.get("state") == "COMPLETED":
-                    found[kind] = job["name"]
+            if any(job["name"] == wanted and has_completed_run(job) for job in jobs):
+                found[kind] = wanted
         missing = [k for k in LINEAGE_KINDS if k not in found]
         return None if not missing else f"no COMPLETED run yet for {missing}"
 
@@ -515,16 +613,28 @@ def check_lineage(report: Report, base: str, namespace: str, timeout: float) -> 
     report.record("marquez", True, f"jobs with a COMPLETED run: {sorted(found.values())}")
 
 
-def main() -> int:
-    """Run every check against the running stack; returns the process exit code."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run every check against the stack; returns the process exit code.
+
+    Without ``--cloud`` the dev stack must already be running. With ``--cloud`` the smoke test
+    generates secrets, starts the cloud overlay itself and removes it afterwards.
+    """
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("--cloud", action="store_true", help="run against the cloud overlay")
+    parser.add_argument("--keep", action="store_true", help="with --cloud: leave the stack up")
+    args = parser.parse_args(argv)
+    if args.cloud:
+        from cloud_smoke import run_cloud
+
+        return run_cloud(keep=args.keep)
     env = os.environ.get
     project = env("PEYTO_SMOKE_PROJECT", "peyto-smoke")
     urls = {
-        "api": env("PEYTO_SMOKE_API_URL", "http://localhost:8000"),
-        "serve": env("PEYTO_SMOKE_SERVE_URL", "http://localhost:8001"),
-        "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://localhost:8002"),
-        "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://localhost:5000"),
-        "marquez": env("PEYTO_SMOKE_MARQUEZ_URL", "http://localhost:5002"),
+        "api": env("PEYTO_SMOKE_API_URL", "http://127.0.0.1:8000"),
+        "serve": env("PEYTO_SMOKE_SERVE_URL", "http://127.0.0.1:8001"),
+        "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://127.0.0.1:8002"),
+        "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://127.0.0.1:5000"),
+        "marquez": env("PEYTO_SMOKE_MARQUEZ_URL", "http://127.0.0.1:5002"),
     }
     namespace = env("PEYTO_SMOKE_LINEAGE_NAMESPACE", "forecast-platform")
     timeout = float(env("PEYTO_SMOKE_TIMEOUT", "240"))
@@ -532,7 +642,7 @@ def main() -> int:
     probe = httpx.Client(timeout=10)
     print(f"compose project {project}")
     try:
-        check_containers(project, report)
+        check_containers(lambda *a, **k: compose(project, *a, **k), report)
         wait_for(
             lambda: None if http_status(probe, f"{urls['mlflow']}/health")[0] == 200 else "health",
             "mlflow /health",

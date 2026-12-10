@@ -1,0 +1,111 @@
+# Front door of the cloud rehearsal (compose.cloud.yaml). Caddy is the only service with host
+# ports; everything else sits on the internal `app` network.
+#
+#   https://peyto.localhost:8443   console (SSO), api (/v1/*, /healthz, /docs) and serve
+#                                  (/v1/online/*), both with X-API-Key auth and no SSO,
+#                                  plus /oauth2/* (oauth2-proxy) and /dex/* (Dex)
+#   https://peyto.localhost:8443/mlflow/   MLflow (SSO), started with --static-prefix /mlflow
+#
+# The HTTPS port is PEYTO_HTTPS_PORT (compose publishes it on the same number, so the name
+# peyto.localhost:<port> also works from inside the `app` network, where oauth2-proxy reaches
+# Dex's issuer URL). TLS uses a certificate for peyto.localhost that scripts/make_secrets.py signs
+# with the local CA (secrets/ca.crt): trust that file (docs/deploy.md).
+#
+# SSO: the console and MLflow sit behind oauth2-proxy (forward_auth). It answers 202 with the
+# user's identity or 401, and a 401 sends the browser to the login. The identity headers are
+# removed from the client's request first and are only ever set from the proxy's answer.
+#
+# The console trusts those headers only on a request that carries the shared secret in
+# X-Peyto-Proxy-Secret. Caddy adds it (from the file /run/secrets/console_proxy_secret, through
+# Caddy's {file.*} placeholder) on its way to the console and nowhere else, and removes any value
+# a client sends, so another container on the network cannot forge an identity.
+
+# One service name, many replicas. The `a` lookup resolves every replica's address (refreshed
+# every 5 s) and requests rotate over them. Active `health_*` probes do not apply to dynamic
+# upstreams, so failover relies on passive checks and retries: a replica that refuses the
+# connection is marked down for 30 s after one failure, and the request is retried on another
+# replica for up to 5 s. Status codes are never a health signal: a business 500/503 (for example
+# serve's "no champion yet") must not eject a replica. A killed replica also disappears from the
+# lookup within the refresh interval.
+(replicas) {
+	reverse_proxy {
+		dynamic a {args[0]} {args[1]} {
+			refresh 5s
+		}
+		lb_policy round_robin
+		lb_retries 2
+		lb_try_duration 5s
+		fail_duration 30s
+		max_fails 1
+	}
+}
+
+# Sign-in gate for the console and MLflow. On a 401 the request itself goes to oauth2-proxy's
+# /oauth2/start, with the full original URL (query string included) in X-Auth-Request-Redirect,
+# so no URL has to be escaped here. The trailing `?` of the rewrite drops the client's own query
+# string, so a client `rd` parameter cannot override the return URL. oauth2-proxy answers with the redirect to Dex and the CSRF
+# cookie. The session cookie is host-only, so one login serves the whole site.
+(sso) {
+	route {
+		request_header -X-Auth-Request-User
+		request_header -X-Auth-Request-Email
+		request_header -X-Auth-Request-Groups
+		forward_auth oauth2-proxy:4180 {
+			uri /oauth2/auth
+			copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				rewrite * /oauth2/start?
+				reverse_proxy oauth2-proxy:4180 {
+					header_up X-Auth-Request-Redirect {scheme}://{http.request.hostport}{http.request.orig_uri}
+				}
+			}
+		}
+	}
+}
+
+peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
+	tls /run/secrets/caddy.crt /run/secrets/caddy.key
+
+	# Never forward a client's own proxy secret to any upstream.
+	request_header -X-Peyto-Proxy-Secret
+
+	handle /oauth2/* {
+		reverse_proxy oauth2-proxy:4180
+	}
+
+	handle /dex/* {
+		reverse_proxy dex:5556
+	}
+
+	handle /v1/online/* {
+		import replicas serve 8001
+	}
+
+	handle /v1/* {
+		import replicas api 8000
+	}
+
+	@api path /healthz /docs /redoc /openapi.json
+	handle @api {
+		import replicas api 8000
+	}
+
+	# MLflow runs with --static-prefix /mlflow, so the path is forwarded as it is. The UI, the
+	# REST API and the artifact proxy all live under it. The real Host is passed on: MLflow
+	# validates it against its --allowed-hosts list, which names the public host and port.
+	redir /mlflow /mlflow/ permanent
+
+	handle /mlflow/* {
+		import sso
+		reverse_proxy mlflow:5000
+	}
+
+	# Everything else is the console (single replica), behind the sign-in.
+	handle {
+		import sso
+		reverse_proxy console:8002 {
+			header_up X-Peyto-Proxy-Secret {file./run/secrets/console_proxy_secret}
+		}
+	}
+}

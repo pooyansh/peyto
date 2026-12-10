@@ -1,6 +1,7 @@
 # Marquez 0.51 server config for the compose stack. It is the image's marquez.dev.yml with the
 # database name, user and password read from the environment (the dev file hard-codes them) and
-# OpenSearch left out. Env names are the ones that release substitutes (${NAME:-default}).
+# OpenSearch left out. POSTGRES_URL_PARAMS (e.g. ?sslmode=require) is appended to the JDBC url.
+# Env names are the ones that release substitutes (${NAME:-default}).
 server:
   applicationConnectors:
   - type: http
@@ -12,7 +13,7 @@ server:
 
 db:
   driverClass: org.postgresql.Driver
-  url: jdbc:postgresql://${POSTGRES_HOST:-localhost}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-marquez}
+  url: jdbc:postgresql://${POSTGRES_HOST:-localhost}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-marquez}${POSTGRES_URL_PARAMS:-}
   user: ${POSTGRES_USER:-marquez}
   password: ${POSTGRES_PASSWORD:-marquez}
 
