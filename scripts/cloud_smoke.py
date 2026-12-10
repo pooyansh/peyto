@@ -61,6 +61,8 @@ EXPIRY_SECONDS = 6
 GRACE_SECONDS = 15
 KEY_MARGIN_SECONDS = 2.0
 PROBE_PERIODS = 200
+SERVE_REPLICAS = 2  # compose.cloud.yaml
+SERVE_PROBES = 12  # round robin: enough requests to reach every replica
 LINEAGE_JOBS = (
     "import json, sys, urllib.error, urllib.parse, urllib.request\n"
     "base = f'http://marquez:5000/api/v1/namespaces/{sys.argv[1]}/jobs'\n"
@@ -103,17 +105,21 @@ def _status(client: httpx.Client, key: str) -> int:
     return client.get(f"{FRONT_DOOR}/v1/specs", headers={"X-API-Key": key}).status_code
 
 
+def _sleep_until(deadline: float) -> None:
+    time.sleep(max(0.0, deadline - time.monotonic()))
+
+
 def check_key_lifecycle(
     report: Report, client: httpx.Client, api: Api, admin: str, stack: Stack, tag: str
 ) -> None:
-    """An expired key gets 401; rotation keeps the old key valid for the grace period only."""
+    """An expired key gets 401; rotation keeps the old key valid for the grace period only.
+
+    Both waits run on one timeline: the expiring key and the rotated one are set up together,
+    so the checks wait for the expiry and then for the end of the grace period, not for the sum.
+    """
     short = _create_key(api, admin, f"smoke-expiring-{tag}", ["viewer"], expires_in="6s")
+    started = time.monotonic()
     before = _status(client, short)
-    time.sleep(EXPIRY_SECONDS + KEY_MARGIN_SECONDS)
-    after = _status(client, short)
-    report.record(
-        "api", before == 200 and after == 401, f"expiring key: {before} before, {after} after"
-    )
 
     principal = f"smoke-rotated-{tag}"
     old = _create_key(api, admin, principal, ["viewer"])
@@ -121,11 +127,18 @@ def check_key_lifecycle(
         "exec", "-T", "api", "peyto-api", "rotate-key",
         "--principal", principal, "--grace", f"{GRACE_SECONDS}s",
     )  # fmt: skip
+    graced = time.monotonic()
     new = done.stdout.strip()
     if done.returncode != 0 or not new.startswith("pk_"):
         raise SmokeError(f"rotate-key failed: {done.stderr.strip()[-300:]}")
     during = (_status(client, new), _status(client, old))
-    time.sleep(GRACE_SECONDS + KEY_MARGIN_SECONDS)
+
+    _sleep_until(started + EXPIRY_SECONDS + KEY_MARGIN_SECONDS)
+    after = _status(client, short)
+    report.record(
+        "api", before == 200 and after == 401, f"expiring key: {before} before, {after} after"
+    )
+    _sleep_until(graced + GRACE_SECONDS + KEY_MARGIN_SECONDS)
     after_grace = (_status(client, new), _status(client, old))
     ok = during == (200, 200) and after_grace == (200, 401)
     report.record(
@@ -271,7 +284,9 @@ def run_flow(
         train_and_promote(api, keys, origin, report, timeout)
         published = official_chain(api, keys, origin, tag, report, timeout)
         wait_for(
-            lambda: _serve_ready(client, keys["viewer"]), "serve to load the champion", timeout
+            lambda: _serve_ready(client, keys["viewer"]),
+            "every serve replica to load the champion",
+            timeout,
         )
         check_online_forecast(report, client, FRONT_DOOR, keys["viewer"], published, origin)
         check_lineage(report, "", NAMESPACE, timeout, fetch=lambda: _marquez_jobs(stack, NAMESPACE))
@@ -281,9 +296,21 @@ def run_flow(
 
 
 def _serve_ready(client: httpx.Client, key: str) -> str | None:
+    """None once every serve replica has answered a forecast with 200 through Caddy."""
     body = {"spec": SPEC_NAME, "series": list(SERIES), "allow_stale": True}
-    resp = client.post(f"{FRONT_DOOR}/v1/online/forecast", json=body, headers={"X-API-Key": key})
-    return None if resp.status_code == 200 else f"{resp.status_code} {resp.text[:120]}"
+    ready: set[str] = set()
+    last = "no answer"
+    for _ in range(SERVE_PROBES):
+        resp = client.post(
+            f"{FRONT_DOOR}/v1/online/forecast", json=body, headers={"X-API-Key": key}
+        )
+        if resp.status_code == 200:
+            ready.add(resp.headers.get("x-peyto-instance", "-"))
+        else:
+            last = f"{resp.status_code} {resp.text[:120]}"
+        if len(ready) >= SERVE_REPLICAS:
+            return None
+    return f"{len(ready)}/{SERVE_REPLICAS} serve replicas ready (last failure: {last})"
 
 
 def run_cloud(keep: bool = False, timeout: float = 300.0) -> int:
