@@ -274,8 +274,8 @@ services:
       - sh
       - -c
       - >-
-        POSTGRES_PASSWORD="$$(cat /run/secrets/role_password_marquez_role)";
-        export POSTGRES_PASSWORD;
+        POSTGRES_PASSWORD="$$(cat /run/secrets/role_password_marquez_role)" &&
+        export POSTGRES_PASSWORD &&
         exec /usr/src/app/entrypoint.sh
     environment:
       POSTGRES_USER: marquez_role

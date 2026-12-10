@@ -547,3 +547,11 @@ def test_mlflow_runs_under_the_prefix_and_every_client_uses_it(
         assert services[name]["environment"]["MLFLOW_TRACKING_URI"] == "http://mlflow:5000/mlflow"
     text = (ROOT / "deploy/caddy/Caddyfile").read_text()
     assert "handle /mlflow/*" in text and "peyto.localhost:5000" not in text
+
+
+def test_marquez_startup_stops_when_its_secret_cannot_be_read(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    script = " ".join(services["marquez"]["entrypoint"])
+    assert ";" not in script  # every step is chained with &&, so a failed read stops the start
+    assert script.index("cat /run/secrets/role_password_marquez_role") < script.index("exec ")
