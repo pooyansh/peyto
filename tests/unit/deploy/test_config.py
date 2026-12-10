@@ -1,0 +1,150 @@
+"""The deployment file model: defaults, rules per target, and error messages without values."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from peyto.deploy.config import ConfigError, DeployConfig, load_config
+
+CLOUD: dict[str, Any] = {
+    "version": 1,
+    "name": "peyto-cloud",
+    "target": "compose-cloud",
+    "secrets": {"store": "file"},
+    "sso": {"provider": "dex"},
+    "services": {"api": {"replicas": 2}, "serve": {"replicas": 2}},
+}
+DEV: dict[str, Any] = {
+    "version": 1,
+    "name": "peyto",
+    "target": "compose",
+    "secrets": {"store": "none"},
+    "sso": {"provider": "none"},
+}
+AWS: dict[str, Any] = {
+    "version": 1,
+    "name": "prod",
+    "target": "aws",
+    "secrets": {"store": "aws"},
+    "sso": {"provider": "cognito"},
+    "lineage": False,
+    "front_door": {"host": "peyto.example.com"},
+    "aws": {
+        "region": "eu-central-1",
+        "certificate_arn": "arn:aws:acm:eu-central-1:123456789012:certificate/abc",
+    },
+}
+
+
+def _with(base: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    return {**base, **changes}
+
+
+def test_a_minimal_cloud_file_gets_the_defaults() -> None:
+    config = DeployConfig.model_validate(CLOUD)
+    assert config.services.api.replicas == 2
+    assert config.services.console.replicas == 1
+    assert config.services.serve.specs == "*"
+    assert config.front_door.https_port == 8443
+    assert config.image.tag == "local"
+    assert config.secret_namespace == "peyto/peyto-cloud"
+    assert config.secret_prefix == "peyto/peyto-cloud/"
+
+
+def test_units_are_listed_under_their_compose_names() -> None:
+    units = DeployConfig.model_validate(CLOUD).services.units()
+    assert list(units) == [
+        "api",
+        "serve",
+        "console",
+        "worker-exp",
+        "worker-inf",
+        "monitor",
+        "mlflow",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("base", "changes", "message"),
+    [
+        (
+            CLOUD,
+            {"secrets": {"store": "aws"}},
+            "secrets.store 'aws' does not work with target 'compose-cloud'",
+        ),
+        (
+            CLOUD,
+            {"sso": {"provider": "none"}},
+            "sso.provider 'none' does not work with target 'compose-cloud'",
+        ),
+        (
+            CLOUD,
+            {"front_door": {"host": "peyto.example.com"}},
+            "front_door.host must be peyto.localhost",
+        ),
+        (CLOUD, {"aws": AWS["aws"]}, "the aws section only applies to target aws"),
+        (
+            CLOUD,
+            {"services": {"serve": {"enabled": False}}},
+            "the cloud overlay always runs serve",
+        ),
+        (CLOUD, {"services": {"monitor": {"replicas": 2}}}, "the monitor is a singleton"),
+        (CLOUD, {"lineage": False}, "compose targets always run Marquez"),
+        (
+            DEV,
+            {"services": {"api": {"replicas": 2}}},
+            "services.api.replicas > 1 needs target compose-cloud or aws",
+        ),
+        (AWS, {"aws": None}, "target aws needs an aws section"),
+        (AWS, {"lineage": True}, "lineage is not deployed on aws yet"),
+        (
+            AWS,
+            {"services": {"scheduler": "prefect"}},
+            "the prefect scheduler is not deployed on aws",
+        ),
+        (
+            AWS,
+            {"front_door": {"host": "peyto.localhost"}},
+            "front_door.host must be a public name",
+        ),
+        (
+            AWS,
+            {"services": {"api": {"cpu": 256, "memory": 4096}}},
+            "services.api: Fargate cpu 256 takes 512 to 2048 MiB",
+        ),
+    ],
+)
+def test_settings_that_do_not_fit_the_target_are_rejected(
+    base: dict[str, Any], changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        DeployConfig.model_validate(_with(base, **changes))
+
+
+def test_a_bad_name_is_rejected() -> None:
+    with pytest.raises(ValueError, match="name"):
+        DeployConfig.model_validate(_with(CLOUD, name="Peyto_Cloud"))
+
+
+def test_unknown_keys_are_rejected_and_the_error_never_echoes_values(tmp_path: Path) -> None:
+    path = tmp_path / "peyto.deploy.yaml"
+    path.write_text(
+        "version: 1\nname: x1\ntarget: compose\nsecrets: {store: none}\n"
+        "sso: {provider: none}\npassword: hunter2\n"
+    )
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    assert "password: Extra inputs are not permitted" in str(err.value)
+    assert "hunter2" not in str(err.value)
+
+
+def test_a_missing_file_and_a_non_mapping_are_config_errors(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="cannot read"):
+        load_config(tmp_path / "absent.yaml")
+    (tmp_path / "list.yaml").write_text("- 1\n")
+    with pytest.raises(ConfigError, match="expected a mapping"):
+        load_config(tmp_path / "list.yaml")
