@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from peyto.deploy.config import ConfigError, load_config
+from peyto.deploy.config import ConfigError, load_config, resolve_dir
 from peyto.secrets_cli.catalog import (
     COMPOSE_SECRETS,
     DEFAULT_HTTPS_PORT,
@@ -38,6 +38,8 @@ __all__ = ["Settings", "main", "open_store", "secret_env"]
 
 EXIT_OK, EXIT_INCOMPLETE, EXIT_USAGE, EXIT_NOT_FOUND, EXIT_INTERRUPTED = 0, 1, 2, 127, 130
 DEFAULT_NAMESPACE = "peyto/local"
+HTTPS_PORT_ENV = "PEYTO_HTTPS_PORT"
+EMPTY_VALUE = "\n"  # Compose writes no file for an empty value; the readers strip one newline
 
 
 @dataclass(frozen=True)
@@ -51,15 +53,18 @@ class Settings:
 
 
 def _settings(ns: argparse.Namespace) -> Settings:
-    config = load_config(ns.config) if ns.config.exists() else None
+    root: Path = ns.root.resolve()
+    config_path = resolve_dir(ns.config, root)
+    config = load_config(config_path) if config_path.exists() else None
     if config is not None and config.secrets.store == "none":
         raise ConfigError(f"deployment {config.name!r} needs no secrets (secrets.store: none)")
     return Settings(
         store=ns.store or (config.secrets.store if config else "keychain"),
-        folder=ns.dir or Path(config.secrets.dir if config else "secrets"),
+        folder=resolve_dir(ns.dir or (config.secrets.dir if config else "secrets"), root),
         namespace=ns.namespace or (config.secret_namespace if config else DEFAULT_NAMESPACE),
         https_port=ns.https_port
-        or (config.front_door.https_port if config else DEFAULT_HTTPS_PORT),
+        or (config.front_door.https_port if config else None)
+        or int(os.environ.get(HTTPS_PORT_ENV) or DEFAULT_HTTPS_PORT),
     )
 
 
@@ -73,28 +78,28 @@ def open_store(settings: Settings) -> SecretStore:
 
 
 def secret_env(store: SecretStore, *, https_port: int) -> dict[str, str]:
-    """``PEYTO_SECRET_<NAME>`` -> value for every secret in ``store``, plus the derived-at-use ones.
+    """``PEYTO_SECRET_<NAME>`` -> value for the secrets the compose overlay maps.
 
-    An empty store gives an empty mapping (the caller reports it).
+    Only ``COMPOSE_SECRETS`` are exported (never the CA key or the demo passwords and hashes),
+    each read with ``store.get`` rather than taken from the store's listing. ``dex_config`` is
+    always derived afresh for ``https_port``. An empty store gives an empty mapping (the caller
+    reports it).
 
     Raises:
         StoreError: A derived secret lacks an input; the message names it, never a value.
     """
-    stored = store.names()
     env: dict[str, str] = {}
-    for name in stored:
-        value = store.get(name)
+    for name in COMPOSE_SECRETS:
+        value = None if name in DERIVED_AT_USE else store.get(name)
         if value is not None:
-            env[env_var_for(name)] = value
+            env[env_var_for(name)] = value if value else EMPTY_VALUE
     if not env:
         return env
     try:
         derived = derived_at_use(store, https_port=https_port)
     except KeyError as exc:
         raise StoreError(f"{store.label} lacks {exc.args[0]}; run peyto-secrets init") from None
-    for name, value in derived.items():
-        if name not in stored:  # the file store keeps its own copy
-            env[env_var_for(name)] = value
+    env.update({env_var_for(name): value for name, value in derived.items()})
     return env
 
 
@@ -114,7 +119,7 @@ def _init(store: SecretStore, settings: Settings, force: bool) -> int:
 
 
 def _list(store: SecretStore) -> int:
-    present = set(store.names())
+    present = {name for name in COMPOSE_SECRETS if store.get(name) is not None}
     for name in COMPOSE_SECRETS:
         state = "present" if name in present else "derived" if name in DERIVED_AT_USE else "missing"
         print(f"{state}  {name}")
@@ -142,6 +147,7 @@ def _parser() -> argparse.ArgumentParser:
     summary = (__doc__ or "").splitlines()[0]
     parser = argparse.ArgumentParser(prog="peyto-secrets", description=summary)
     parser.add_argument("-c", "--config", type=Path, default=Path("peyto.deploy.yaml"))
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--store", choices=["keychain", "file"])
     common.add_argument("--dir", type=Path)

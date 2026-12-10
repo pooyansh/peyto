@@ -29,7 +29,13 @@ from peyto.deploy.check import (
     run_probes,
     stale_files,
 )
-from peyto.deploy.config import COMPOSE_TARGETS, ConfigError, DeployConfig, load_config
+from peyto.deploy.config import (
+    COMPOSE_TARGETS,
+    ConfigError,
+    DeployConfig,
+    load_config,
+    resolve_dir,
+)
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
 from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE
@@ -60,8 +66,7 @@ def _repo_env(root: Path) -> bool:
 
 
 def _secrets_folder(config: DeployConfig, root: Path) -> Path:
-    folder = Path(config.secrets.dir)
-    return folder if folder.is_absolute() else root / folder
+    return resolve_dir(config.secrets.dir, root)
 
 
 def _render(config: DeployConfig, root: Path, out: Path | None) -> int:

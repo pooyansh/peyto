@@ -30,6 +30,7 @@ __all__ = [
     "Target",
     "Unit",
     "load_config",
+    "resolve_dir",
 ]
 
 Target = Literal["compose", "compose-cloud", "aws"]
@@ -226,6 +227,15 @@ def _aws_problems(c: DeployConfig) -> list[str]:
         if not low <= unit.memory <= high:
             problems.append(f"{label}: Fargate cpu {unit.cpu} takes {low} to {high} MiB")
     return problems
+
+
+def resolve_dir(folder: str | Path, root: Path) -> Path:
+    """``folder`` as an absolute path: a relative one is relative to the repository ``root``.
+
+    One rule for ``peyto-deploy`` and ``peyto-secrets``, so both mean the same folder.
+    """
+    path = Path(folder)
+    return path if path.is_absolute() else root / path
 
 
 def load_config(path: Path) -> DeployConfig:

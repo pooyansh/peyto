@@ -16,6 +16,9 @@ from typing import Protocol
 __all__ = ["INDEX_ITEM", "FileStore", "KeychainStore", "SecretStore", "StoreError", "open_keychain"]
 
 INDEX_ITEM = "__peyto_index__"  # keyring cannot list items, so the store keeps their names
+# The index is split into items of at most this many characters, well under a Windows item
+# (about 1280 characters), however many secrets there are.
+INDEX_CHUNK_CHARS = 600
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 SHARED_MODE = 0o644
@@ -66,15 +69,15 @@ class FileStore:
         if not path.is_file():
             return None
         path.chmod(_mode_of(name))  # files made before the mode rule keep their value
-        return path.read_text()
+        return path.read_bytes().decode("utf-8")
 
     def put(self, name: str, value: str) -> None:
         path = self.root / name
         tmp = path.with_name(f".{name}.tmp")
         mode = _mode_of(name)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(value)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(value.encode("utf-8"))
         tmp.chmod(mode)
         os.replace(tmp, path)
 
@@ -114,21 +117,54 @@ class KeychainStore:
         value = self._call("read", self._backend.get_password, name)
         return value if isinstance(value, str) else None
 
+    def _index_items(self) -> list[str]:
+        """Names of the index items that exist: the first, then ``<first>1``, ``<first>2``..."""
+        found: list[str] = []
+        while (
+            self.get(item := INDEX_ITEM if not found else f"{INDEX_ITEM}{len(found)}") is not None
+        ):
+            found.append(item)
+        return found
+
     def names(self) -> list[str]:
-        raw = self.get(INDEX_ITEM)
-        return sorted(json.loads(raw)) if raw else []
+        names: set[str] = set()
+        for item in self._index_items():
+            try:
+                names.update(json.loads(self.get(item) or "[]"))
+            except (ValueError, TypeError):
+                raise StoreError(f"keychain index of {self.service!r} is not valid JSON") from None
+        return sorted(names)
+
+    def _write_index(self, names: list[str]) -> None:
+        chunks: list[list[str]] = [[]]
+        for name in names:
+            if len(_dump([*chunks[-1], name])) > INDEX_CHUNK_CHARS and chunks[-1]:
+                chunks.append([])
+            chunks[-1].append(name)
+        for number, chunk in enumerate(chunks):
+            item = INDEX_ITEM if number == 0 else f"{INDEX_ITEM}{number}"
+            if self.get(item) != _dump(chunk):
+                self._call("write", self._backend.set_password, item, _dump(chunk))
 
     def put(self, name: str, value: str) -> None:
+        # The index first: an interrupted write leaves a name without a value (reported as
+        # missing), never a value that no listing knows about.
+        names = set(self.names())
+        if name not in names:
+            self._write_index(sorted(names | {name}))
         self._call("write", self._backend.set_password, name, value)
-        names = set(self.names()) | {name}
-        self._call("write", self._backend.set_password, INDEX_ITEM, json.dumps(sorted(names)))
 
     def clear(self) -> None:
         """Delete every item of this service (tests and throw-away checks only)."""
         for name in self.names():
-            self._call("delete", self._backend.delete_password, name)
-        if self.get(INDEX_ITEM) is not None:
-            self._call("delete", self._backend.delete_password, INDEX_ITEM)
+            if self.get(name) is not None:
+                self._call("delete", self._backend.delete_password, name)
+        for item in reversed(self._index_items()):
+            self._call("delete", self._backend.delete_password, item)
+
+
+def _dump(names: list[str]) -> str:
+    return json.dumps(names, separators=(",", ":"))
 
 
 def open_keychain(service: str) -> KeychainStore:

@@ -102,3 +102,54 @@ def test_no_os_keychain_points_at_the_file_store(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(keyring, "get_keyring", lambda: fail.Keyring())
     with pytest.raises(StoreError, match="--store file"):
         open_keychain("peyto/t")
+
+
+def test_file_store_reads_and_writes_utf8_bytes_without_newline_translation(tmp_path: Path) -> None:
+    store = FileStore(tmp_path)
+    store.put("a", "line1\r\nline2 é")
+    assert (tmp_path / "a").read_bytes() == "line1\r\nline2 é".encode()
+    assert store.get("a") == "line1\r\nline2 é"
+
+
+def test_the_index_is_written_before_the_value_so_an_interruption_loses_no_name() -> None:
+    class Dies(MemoryKeyring):
+        def set_password(self, service: str, username: str, password: str) -> None:
+            if username == "a":
+                raise RuntimeError("boom")
+            super().set_password(service, username, password)
+
+    store = KeychainStore("peyto/t", Dies())
+    with pytest.raises(StoreError):
+        store.put("a", "1")
+    assert store.names() == ["a"]
+    assert store.get("a") is None
+
+
+def test_a_corrupt_index_is_a_store_error() -> None:
+    backend = MemoryKeyring()
+    backend.items[("peyto/t", INDEX_ITEM)] = "{not json"
+    with pytest.raises(StoreError, match="index"):
+        KeychainStore("peyto/t", backend).names()
+
+
+def test_the_index_of_the_whole_catalog_fits_windows_items_with_a_margin() -> None:
+    from peyto.secrets_cli.catalog import WINDOWS_ITEM_CHARS, ensure_local_secrets
+
+    backend = MemoryKeyring()
+    ensure_local_secrets(KeychainStore("peyto/t", backend), materialize=False)
+    index_items = [v for (_, k), v in backend.items.items() if k.startswith(INDEX_ITEM)]
+    assert index_items and all(len(v) <= WINDOWS_ITEM_CHARS // 2 for v in index_items)
+    assert all(", " not in v for v in index_items)  # compact separators
+    assert KeychainStore("peyto/t", backend).names() == sorted(
+        k for (_, k) in backend.items if not k.startswith(INDEX_ITEM)
+    )
+
+
+def test_clear_removes_every_index_shard() -> None:
+    from peyto.secrets_cli.catalog import ensure_local_secrets
+
+    backend = MemoryKeyring()
+    store = KeychainStore("peyto/t", backend)
+    ensure_local_secrets(store, materialize=False)
+    store.clear()
+    assert backend.items == {}

@@ -168,3 +168,76 @@ def test_force_prints_the_warning_about_database_passwords_and_a_plain_run_does_
     cli.main([*base, "--force"])
     err = capsys.readouterr().err
     assert "empty volume" in err and "down -v" in err and "ALTER ROLE" in err
+
+
+# --- Review fixes ----------------------------------------------------------------------------
+
+
+def _file_store(tmp_path: Path) -> cli.FileStore:
+    store = cli.FileStore(tmp_path / "s")
+    cli.ensure_local_secrets(store)
+    return store
+
+
+def test_secret_env_exports_only_what_the_compose_overlay_maps(tmp_path: Path) -> None:
+    env = cli.secret_env(_file_store(tmp_path), https_port=8443)
+    assert "PEYTO_SECRET_DSN_API" in env and "PEYTO_SECRET_DEX_CONFIG" in env
+    assert "PEYTO_SECRET_CA_KEY" not in env
+    assert not [
+        k for k in env if k.startswith(("PEYTO_SECRET_DEMO_PASSWORD", "PEYTO_SECRET_DEMO_HASH"))
+    ]
+
+
+def test_an_empty_alert_webhook_is_exported_as_a_newline_the_reader_strips(
+    tmp_path: Path,
+) -> None:
+    """Compose creates no file for an empty value; one newline makes a file that reads as ''."""
+    from peyto.config.secrets import apply_secrets
+
+    env = cli.secret_env(_file_store(tmp_path), https_port=8443)
+    assert env["PEYTO_SECRET_ALERT_WEBHOOK"] == "\n"
+    path = tmp_path / "hook"
+    path.write_text(env["PEYTO_SECRET_ALERT_WEBHOOK"])
+    assert apply_secrets({"PEYTO_ALERT_WEBHOOK_FILE": str(path)})["PEYTO_ALERT_WEBHOOK"] == ""
+
+
+def test_a_stored_item_missing_from_the_keychain_index_is_still_exported() -> None:
+    backend = MemoryKeyring()
+    store = KeychainStore("peyto/t", backend)
+    cli.ensure_local_secrets(store, materialize=False)
+    backend.items[("peyto/t", "__peyto_index__")] = "[]"
+    assert cli.secret_env(store, https_port=8443)["PEYTO_SECRET_DSN_API"].startswith("postgresql")
+
+
+def test_exec_always_exports_the_dex_config_for_the_given_port(tmp_path: Path) -> None:
+    store = _file_store(tmp_path)
+    env = cli.secret_env(store, https_port=18443)
+    assert "peyto.localhost:18443/dex" in env["PEYTO_SECRET_DEX_CONFIG"]
+    assert "8443/dex" in (store.get("dex_config") or "")
+
+
+def test_a_relative_secrets_dir_resolves_against_root_like_peyto_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.deploy.config import resolve_dir
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert cli.main(["--root", str(root), "init", "--store", "file", "--dir", "s"]) == 0
+    assert (root / "s" / "dsn_api").is_file()
+    assert resolve_dir("s", root) == root / "s"
+    assert not (elsewhere / "s").exists()
+
+
+def test_the_https_port_falls_back_to_the_environment_then_8443(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ns = cli._parser().parse_args(["list"])
+    monkeypatch.delenv("PEYTO_HTTPS_PORT", raising=False)
+    assert cli._settings(ns).https_port == 8443
+    monkeypatch.setenv("PEYTO_HTTPS_PORT", "9443")
+    assert cli._settings(ns).https_port == 9443
