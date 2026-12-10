@@ -2029,6 +2029,7 @@ console = [
     { name = "fastapi" },
     { name = "jinja2" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "uvicorn" },
 ]
 deploy = [
@@ -2084,6 +2085,7 @@ dev = [
     { name = "prefect" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pyarrow-stubs" },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
     { name = "ruff" },
     { name = "testcontainers" },
@@ -2116,6 +2118,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'api'", specifier = ">=3.2" },
     { name = "pyarrow", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.7" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'console'", specifier = ">=2.8" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "tzdata" },
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
@@ -2139,6 +2142,7 @@ dev = [
     { name = "prefect", specifier = "==3.9.6" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
     { name = "pyarrow-stubs", specifier = ">=20.0.0.20260819" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.8" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "testcontainers", extras = ["postgres"], specifier = ">=4.15.0" },

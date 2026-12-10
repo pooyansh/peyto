@@ -94,6 +94,25 @@ The console is read-only, so every role sees the same pages. The approver and ad
 for the actions that will need them later; the mapping and the 401 and 403 answers are already in
 place.
 
+### Behind an AWS load balancer
+
+`PEYTO_CONSOLE_AUTH=alb` is the fourth way in, for the AWS deployment, where the application load
+balancer signs the user in with `authenticate-cognito`. The ALB puts the user's claims into the
+`x-amzn-oidc-data` header as an ES256 JWT. The console accepts it only when its `signer` is our
+load balancer, its signature checks out against the region's public key, and it has not expired.
+A request without the header gets 401, and `/healthz` stays open.
+
+| Variable | Meaning |
+| --- | --- |
+| `PEYTO_CONSOLE_ALB_ARN` | ARN of the load balancer. Required: the console exits with status 2 without it. |
+| `PEYTO_CONSOLE_ALB_REGION` | Region that serves the ALB public keys. Required. |
+| `PEYTO_CONSOLE_GROUPS_CLAIM` | Claim that holds the groups, `cognito:groups` by default. |
+| `PEYTO_CONSOLE_DEFAULT_ROLE` | Role of a user without a matching group: `viewer` (default), `approver`, `admin` or `none`, which refuses such a user with 403. |
+
+Never use `proxy` mode on AWS. The ALB forwards whatever headers the client sent, so a
+proxy-style identity header could be forged. Only the ALB-signed `x-amzn-oidc-data` is
+trustworthy there, and in `alb` mode the proxy headers are ignored.
+
 ### Trusted proxy
 
 Header authentication is only safe when no client can set the headers itself. Network placement
