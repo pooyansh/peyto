@@ -31,7 +31,7 @@ PEYTO_DSN_SERVICES = {
     "bootstrap-key": "PEYTO_MIGRATE_APP_DSN_FILE",
 }
 SECRET_NAME_RE = re.compile(r"(DSN|PASSWORD|_PW|SECRET|WEBHOOK|_KEY)(_FILE)?$")
-FRONT_DOOR_PORTS = {8443, 5000}  # caddy: the apps and MLflow (HTTPS port is the same inside)
+FRONT_DOOR_PORTS = {8443}  # caddy: the apps and MLflow (HTTPS port is the same inside)
 REPLICATED = ("api", "serve")
 # Who may read which feature-store login, and nobody else.
 FEAST_PASSWORDS = {
@@ -139,7 +139,9 @@ def test_each_service_mounts_only_its_own_secrets(services: dict[str, dict[str, 
     assert _secrets(services["worker-exp"]) == {"dsn_exp", "role_password_feast_worker"}
     assert _secrets(services["worker-inf"]) == {"dsn_inf", "role_password_feast_worker"}
     assert _secrets(services["serve"]) == {"dsn_serve", "role_password_feast_serve"}
-    assert _secrets(services["mlflow"]) == {"dsn_mlflow_backend"}
+    assert _secrets(services["mlflow"]) == {"dsn_mlflow_backend", "minio_aws_credentials"}
+    assert _secrets(services["minio"]) == {"minio_root_user", "minio_root_password"}
+    assert _secrets(services["minio-init"]) == {"minio_root_user", "minio_root_password"}
     assert _secrets(services["marquez"]) == {"role_password_marquez_role"}
     assert _secrets(services["bootstrap-key"]) == {
         "dsn_migrate_app",
@@ -271,7 +273,7 @@ def test_only_services_that_need_a_database_join_the_data_network(
     on_data = {n for n, s in services.items() if "data" in s["networks"]}
     assert on_data == {
         *DATABASES, "migrate", "bootstrap-key", "feast-apply", "mlflow", "marquez", "api",
-        "worker-exp", "worker-inf", "monitor", "serve", "console",
+        "worker-exp", "worker-inf", "monitor", "serve", "console", "minio", "minio-init",
     }  # fmt: skip
     for name in ("scheduler", "marquez-web", "prefect-scheduler", "prefect-server"):
         assert set(services[name]["networks"]) == {"app"}, name
@@ -365,7 +367,7 @@ def test_caddy_serves_a_certificate_from_the_local_ca_and_knows_its_public_port(
     assert "ca.key" not in _secrets(caddy)
     assert caddy["environment"]["PEYTO_HTTPS_PORT"] == "8443"
     ports = {(p["published"], p["target"]) for p in caddy["ports"]}
-    assert ports == {("8443", 8443), ("5000", 5000)}  # same number inside: dex's issuer URL
+    assert ports == {("8443", 8443)}  # same number inside: dex's issuer URL
 
 
 def test_dex_and_oauth2_proxy_are_pinned_and_only_on_the_app_network(
@@ -426,6 +428,78 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
         "X-Auth-Request-Redirect {scheme}://{http.request.hostport}{http.request.orig_uri}" in text
     )
     assert "?rd=" not in text  # the return URL is never built by hand (it would need escaping)
-    assert text.count("import sso") == 2  # the console's catch-all handle and the MLflow site
-    api_part = text[text.index("handle /v1/online/*") : text.index("# Everything else")]
+    assert text.count("import sso") == 2  # the console's catch-all handle and the /mlflow handle
+    api_part = text[text.index("handle /v1/online/*") : text.index("# MLflow runs")]
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication
+
+
+PINNED_RE = re.compile(r":RELEASE\.\d{4}-\d{2}-\d{2}T[\d-]+Z$")
+
+
+def _command_text(service: dict[str, Any]) -> str:
+    return " ".join(service.get("command") or [])
+
+
+def test_minio_is_pinned_private_and_reads_its_login_from_secret_files(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    minio = services["minio"]
+    assert PINNED_RE.search(minio["image"])
+    assert not minio.get("ports")
+    assert set(minio["networks"]) == {"data"}
+    assert minio["healthcheck"]["test"][0] == "CMD"
+    assert minio["environment"] == {
+        "MINIO_ROOT_USER_FILE": "/run/secrets/minio_root_user",
+        "MINIO_ROOT_PASSWORD_FILE": "/run/secrets/minio_root_password",
+    }
+    init = services["minio-init"]
+    assert PINNED_RE.search(init["image"])
+    assert init["restart"] == "no"
+    assert set(init["networks"]) == {"data"}
+    assert "mb --ignore-existing local/mlflow" in " ".join(init["entrypoint"])
+    assert init["depends_on"]["minio"]["condition"] == "service_healthy"
+
+
+def test_mlflow_stores_artifacts_in_minio_and_exposes_no_secret_in_args_or_env(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    mlflow = services["mlflow"]
+    command = _command_text(mlflow)
+    assert "--artifacts-destination s3://mlflow" in command and "--serve-artifacts" in command
+    assert "--backend-store-uri" not in command and "MLFLOW_BACKEND_DSN" not in command
+    assert 'MLFLOW_BACKEND_STORE_URI="$$(cat /run/secrets/dsn_mlflow_backend)"' in command
+    assert "export MLFLOW_BACKEND_STORE_URI" in command and "exec mlflow server" in command
+    assert mlflow["environment"] == {
+        "MLFLOW_S3_ENDPOINT_URL": "http://minio:9000",
+        "AWS_SHARED_CREDENTIALS_FILE": "/run/secrets/minio_aws_credentials",
+    }
+    assert mlflow["depends_on"]["minio-init"]["condition"] == "service_completed_successfully"
+    assert not mlflow.get("volumes")
+
+
+def test_only_mlflow_and_minio_hold_storage_credentials(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    held = {"minio_root_user", "minio_root_password", "minio_aws_credentials"}
+    holders = {name for name, service in services.items() if _secrets(service) & held}
+    assert holders == {"minio", "minio-init", "mlflow"}
+    for name, service in services.items():
+        env = service.get("environment", {})
+        if name not in ("mlflow", "minio"):
+            assert not any(k.startswith(("AWS_", "MINIO_", "MLFLOW_S3")) for k in env), name
+
+
+def test_mlflow_runs_under_the_prefix_and_every_client_uses_it(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    assert "--static-prefix /mlflow" in _command_text(services["mlflow"])
+    assert '--cors-allowed-origins "https://peyto.localhost:8443"' in _command_text(
+        services["mlflow"]
+    )  # the browser's Origin on the UI's POSTs
+    assert "/mlflow/health" in " ".join(services["mlflow"]["healthcheck"]["test"])
+    clients = [n for n, s in services.items() if "MLFLOW_TRACKING_URI" in s.get("environment", {})]
+    assert set(clients) == {"api", "worker-exp", "worker-inf", "monitor", "serve"}
+    for name in clients:
+        assert services[name]["environment"]["MLFLOW_TRACKING_URI"] == "http://mlflow:5000/mlflow"
+    text = (ROOT / "deploy/caddy/Caddyfile").read_text()
+    assert "handle /mlflow/*" in text and "peyto.localhost:5000" not in text

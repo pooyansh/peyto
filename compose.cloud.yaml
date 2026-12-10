@@ -15,7 +15,7 @@
 #     replicas each behind it
 #   * SSO: dex and oauth2-proxy sit behind caddy; the console and MLflow need a login
 #   * published ports bind to ${PEYTO_BIND_ADDR:-127.0.0.1}
-# Still to come in a later step: MinIO artifacts (8c).
+#   * MLflow keeps its artifacts in MinIO (data network only) and runs under /mlflow
 #
 # Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of make_secrets.py).
 
@@ -156,24 +156,78 @@ services:
     secrets: [role_password_feast]
 
   # --- Tracking and lineage ----------------------------------------------------------------
+  # Object storage for MLflow's artifacts, on the data network only (no host port). MinIO
+  # reads its root login from the secret files itself (MINIO_ROOT_*_FILE).
+  minio:
+    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+    volumes:
+      - miniodata:/data
+    networks: [data]
+    secrets: [minio_root_user, minio_root_password]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # Creates the `mlflow` bucket (idempotent). The shell builds mc's connection setting from the
+  # secret files, so no credential is an argument, a configured env value or echoed.
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-12-07T07-00-00Z
+    restart: "no"
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        set -e;
+        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000";
+        export MC_HOST_local;
+        mc mb --ignore-existing local/mlflow
+    networks: [data]
+    secrets: [minio_root_user, minio_root_password]
+    depends_on:
+      minio: {condition: service_healthy}
+
+  # Artifacts go to MinIO through the MLflow server (--serve-artifacts proxies uploads and
+  # downloads), so the peyto services need no S3 credentials: only this container has them, in
+  # an AWS shared-credentials file. The image reads no *_FILE variable: the shell exports the
+  # backend URI from the secret (an env var, never an argument), then execs the server. The UI's
+  # POSTs carry the public Origin, which MLflow blocks unless it is listed.
   mlflow:
-    # The image reads no *_FILE variable: the shell reads the backend URI from the secret.
     command: !override
       - sh
       - -c
       - >-
-        MLFLOW_BACKEND_DSN="$$(cat /run/secrets/dsn_mlflow_backend)" &&
+        MLFLOW_BACKEND_STORE_URI="$$(cat /run/secrets/dsn_mlflow_backend)" &&
+        export MLFLOW_BACKEND_STORE_URI &&
         exec mlflow server --host 0.0.0.0 --port 5000
-        --backend-store-uri "$$MLFLOW_BACKEND_DSN"
-        --artifacts-destination /mlartifacts --serve-artifacts
-        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost,peyto.localhost:5000"
+        --artifacts-destination s3://mlflow --serve-artifacts
+        --static-prefix /mlflow
+        --cors-allowed-origins "https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}"
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000"
     environment:
       MLFLOW_BACKEND_DSN: !reset null
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/minio_aws_credentials
+    volumes: !reset []
     ports: !reset []
     networks: [data, app]
-    secrets: [dsn_mlflow_backend]
+    secrets: [dsn_mlflow_backend, minio_aws_credentials]
+    healthcheck:  # --static-prefix moves /health under /mlflow
+      test: !override
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://localhost:5000/mlflow/health')
     depends_on:
       migrate: {condition: service_completed_successfully}  # mlflow_role's password
+      minio-init: {condition: service_completed_successfully}
 
   marquez:
     # Marquez expands ${POSTGRES_*} in marquez.yml but reads no *_FILE: the shell exports the
@@ -200,6 +254,7 @@ services:
   # --- Peyto services ----------------------------------------------------------------------
   api:
     environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
       PEYTO_API_DSN: !reset null
       PEYTO_API_DSN_FILE: /run/secrets/dsn_api
     ports: !reset []
@@ -210,6 +265,7 @@ services:
 
   worker-exp:
     environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
       <<: *feast-tls
       PEYTO_APP_DSN: !reset null
       PEYTO_APP_DSN_FILE: /run/secrets/dsn_exp
@@ -219,6 +275,7 @@ services:
 
   worker-inf:
     environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
       <<: *feast-tls
       PEYTO_APP_DSN: !reset null
       PEYTO_APP_DSN_FILE: /run/secrets/dsn_inf
@@ -228,6 +285,7 @@ services:
 
   monitor:
     environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
       <<: *feast-tls
       PEYTO_MONITOR_DSN: !reset null
       PEYTO_MONITOR_DSN_FILE: /run/secrets/dsn_monitor
@@ -247,6 +305,7 @@ services:
     environment:
       <<: *feast-tls
       PEYTO_SERVE_DSN: !reset null
+      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
       PEYTO_SERVE_DSN_FILE: /run/secrets/dsn_serve
       PEYTO_SERVE_SPECS: ${PEYTO_SERVE_SPECS:-*}
       FEAST_PG_PW_FILE: /run/secrets/role_password_feast_serve
@@ -291,7 +350,6 @@ services:
       # Same number inside and out: oauth2-proxy reaches Dex's issuer URL through the alias.
       # Loopback unless PEYTO_BIND_ADDR says otherwise (a deliberate choice, docs/deploy.md).
       - "${PEYTO_BIND_ADDR:-127.0.0.1}:${PEYTO_HTTPS_PORT:-8443}:${PEYTO_HTTPS_PORT:-8443}"
-      - "${PEYTO_BIND_ADDR:-127.0.0.1}:${PEYTO_MLFLOW_PORT:-5000}:5000"  # MLflow
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data  # Caddy's own state (autosaved config, locks) survives a recreate
@@ -383,6 +441,7 @@ networks:
 
 volumes:
   caddy-data:
+  miniodata:
 
 secrets:
   alert_webhook:
@@ -431,6 +490,12 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.key
   marquez_db_password:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez_db_password
+  minio_aws_credentials:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_aws_credentials
+  minio_root_password:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_root_password
+  minio_root_user:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/minio_root_user
   oauth2_proxy_cookie_secret:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/oauth2_proxy_cookie_secret
   postgres.crt:

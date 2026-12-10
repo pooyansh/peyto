@@ -4,7 +4,7 @@
 #   https://peyto.localhost:8443   console (SSO), api (/v1/*, /healthz, /docs) and serve
 #                                  (/v1/online/*), both with X-API-Key auth and no SSO,
 #                                  plus /oauth2/* (oauth2-proxy) and /dex/* (Dex)
-#   https://peyto.localhost:5000   MLflow (SSO)
+#   https://peyto.localhost:8443/mlflow/   MLflow (SSO), started with --static-prefix /mlflow
 #
 # The HTTPS port is PEYTO_HTTPS_PORT (compose publishes it on the same number, so the name
 # peyto.localhost:<port> also works from inside the `app` network, where oauth2-proxy reaches
@@ -42,8 +42,7 @@
 # Sign-in gate for the console and MLflow. On a 401 the request itself goes to oauth2-proxy's
 # /oauth2/start, with the full original URL (query string included) in X-Auth-Request-Redirect,
 # so no URL has to be escaped here. oauth2-proxy answers with the redirect to Dex and the CSRF
-# cookie. The session cookie is host-only, and cookies ignore ports, so one login serves both
-# the main site and MLflow's port.
+# cookie. The session cookie is host-only, so one login serves the whole site.
 (sso) {
 	route {
 		request_header -X-Auth-Request-User
@@ -87,21 +86,21 @@ peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 		import replicas api 8000
 	}
 
+	# MLflow runs with --static-prefix /mlflow, so the path is forwarded as it is. The UI, the
+	# REST API and the artifact proxy all live under it. MLflow validates the Host header
+	# against its allow list; the public port varies, so the name it sees is fixed.
+	redir /mlflow /mlflow/ permanent
+
+	handle /mlflow/* {
+		import sso
+		reverse_proxy mlflow:5000 {
+			header_up Host mlflow:5000
+		}
+	}
+
 	# Everything else is the console (single replica), behind the sign-in.
 	handle {
 		import sso
 		reverse_proxy console:8002
-	}
-}
-
-# MLflow has no path prefix of its own (--static-prefix is a 8c decision), so it gets a port.
-peyto.localhost:5000 {
-	tls /run/secrets/caddy.crt /run/secrets/caddy.key
-
-	import sso
-
-	# MLflow validates the Host header against its allow list; the public port varies.
-	reverse_proxy mlflow:5000 {
-		header_up Host mlflow:5000
 	}
 }
