@@ -341,6 +341,74 @@ state back to `PENDING`, a fresh retry budget, and `"reset": true` in the respon
 `PENDING`, `RUNNING` or `SUCCEEDED` is returned unchanged with `"reset": false`. Resending the chain
 through `POST /v1/chains` does the same for every failed step of the chain.
 
+## Deployment file
+
+One file, `peyto.deploy.yaml`, describes one deployment: where it runs (`target`), how many of each
+service run, the front door and where its secrets live. It holds no secret values, and no field
+could: unknown keys are rejected and an error message names fields, never the values it found.
+`compose.yaml` and `compose.cloud.yaml` stay the hand-written source of truth. `peyto-deploy` only
+writes what they need on top, and nothing in the services reads the deployment file.
+
+Three examples sit in `deploy/examples/`.
+
+| File | Target | Use |
+|---|---|---|
+| `dev.peyto.deploy.yaml` | `compose` | The local dev stack with the serve and lineage profiles. |
+| `cloud.peyto.deploy.yaml` | `compose-cloud` | The cloud rehearsal with secret files in `./secrets`, two replicas of api and serve. |
+| `aws.peyto.deploy.yaml` | `aws` | A validated example for AWS. It has no renderer yet. |
+
+A developer's own file, `peyto.deploy.yaml` at the repository root, is git-ignored.
+
+```bash
+uv run peyto-deploy -c deploy/examples/cloud.peyto.deploy.yaml render
+uv run peyto-deploy -c deploy/examples/cloud.peyto.deploy.yaml compose -- up -d --build
+uv run peyto-deploy -c deploy/examples/cloud.peyto.deploy.yaml check --live
+uv run peyto-deploy -c deploy/examples/cloud.peyto.deploy.yaml compose -- down -v
+```
+
+`render` writes three files into `build/deploy/<name>/` (override with `--out`) and prints the
+command.
+
+- `peyto.env` holds the interpolation variables the compose files read, with no secrets.
+- `compose.peyto.yaml` is a last `-f` file with the replica counts.
+- `command.txt` is the exact `docker compose` command.
+
+`check` validates the file, confirms that the rendered files are fresh and, for the file store,
+that every secret file exists (it names the missing ones and never reads a value). With `--live`
+it also probes the running deployment: the API health endpoint, and a redirect to the sign-in page
+for the console and MLflow on the cloud rehearsal. It needs the `deploy` extra for `httpx`.
+
+`compose -- <arguments>` runs `docker compose` with the project name, env files, compose files and
+profiles of the rendered command, and refuses to run when the rendered files are missing or stale.
+Every compose command for a rendered deployment, `down` and `logs` included, should go through it
+so it sees the same project and files.
+
+A `.env` at the repository root still applies. Passing `--env-file` switches Compose's own lookup
+off, so the command names `.env` first and `peyto.env` second, and the rendered values win.
+
+| Field | Meaning |
+|---|---|
+| `version` | Always `1`. |
+| `name` | Lowercase letters, digits and hyphens. It becomes the compose project name and the secret namespace. |
+| `target` | `compose`, `compose-cloud` or `aws`. |
+| `image` | `tag` of the peyto image (default `local`), `mlflow_tag`, and for aws a `repository`. |
+| `secrets` | `store` (`none` for compose, `file` or `keychain` for compose-cloud, `aws` for aws), `dir` for the file store, and optional `namespace` and `prefix`. |
+| `services` | Per unit `replicas` (and on aws `cpu` and `memory`); `serve` also has `enabled` and `specs`; `scheduler` is `builtin`, `prefect` or `off`. |
+| `front_door` | `host`, and for compose-cloud `https_port` and `bind`. |
+| `sso` | `provider`: `none` for compose, `dex` for compose-cloud, `cognito` for aws. |
+| `lineage` | Marquez on or off. Compose targets always run it. |
+| `aws` | Region, certificate, network and database sizes. Only for target aws. |
+
+The rules per target are checked when the file loads.
+
+- Replicas above one for api, serve, console or mlflow need `compose-cloud` or `aws`, because the
+  dev stack publishes one port per service.
+- `compose-cloud` needs `front_door.host` to be `peyto.localhost`, always runs serve and never
+  takes an `aws` section.
+- The monitor is a singleton, at most one replica.
+- `aws` needs an `aws` section, a public host name, `lineage: false` and a scheduler other than
+  `prefect`, and each unit's CPU and memory must be a Fargate combination.
+
 ## Cloud rehearsal (compose.cloud.yaml)
 
 `compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login

@@ -182,6 +182,8 @@ The scheduler calls the API with its own key and stays idle until one exists, ei
 
 Every published port (api, serve, console, MLflow, Marquez, Prefect) is bound to `127.0.0.1` only, so the stack is not reachable from the network. [docs/deploy.md](docs/deploy.md) describes the cloud overlay, which puts Caddy and single sign-on in front of the console and MLflow, and covers migrations, the DSN each service uses and production notes.
 
+To run the stack from a deployment file instead, see [Deployment file](docs/deploy.md#deployment-file).
+
 ### Watch it work: the web console
 
 A small read-only console shows the system live. Pages:
