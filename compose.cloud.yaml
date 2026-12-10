@@ -27,6 +27,12 @@ x-peyto-image: &peyto-image
 # Feast logins now carry a password (FEAST_PG_PW_FILE per service) and the connection is TLS.
 x-mlflow-tracking-uri: &mlflow-tracking-uri http://mlflow:5000/mlflow  # the prefix is part of it
 
+# `start_interval` (fast probes while a container starts) needs Docker Engine >= 25, so it lives
+# here and not in the base file, which also runs on older engines. Each service below that has a
+# healthcheck in the base file merges it in.
+x-fast-start: &fast-start
+  start_interval: 1s
+
 x-feast-tls: &feast-tls
   FEAST_PG_SSLMODE: require
 
@@ -67,6 +73,7 @@ services:
       - *postgres-entrypoint-volume
       - *postgres-hba-volume
     secrets: [postgres_password, postgres.key, postgres.crt, ca.crt]
+    healthcheck: *fast-start
 
   feast-db:
     <<: *postgres-server
@@ -79,6 +86,7 @@ services:
       - *postgres-entrypoint-volume
       - *postgres-hba-volume
     secrets: [feast_db_password, feast-db.key, feast-db.crt, ca.crt]
+    healthcheck: *fast-start
 
   marquez-db:
     <<: *postgres-server
@@ -93,6 +101,7 @@ services:
       - *postgres-hba-volume
       - ./deploy/postgres/marquez-init.sh:/docker-entrypoint-initdb.d/01-marquez-role.sh:ro
     healthcheck:
+      <<: *fast-start
       test: ["CMD-SHELL", "pg_isready -U postgres -d marquez"]
     secrets:
       - marquez_db_password
@@ -279,6 +288,7 @@ services:
     networks: [data, app]
     secrets: [dsn_mlflow_backend, minio_aws_credentials]
     healthcheck:  # --static-prefix moves /health under /mlflow
+      <<: *fast-start
       test: !override
         - CMD
         - python
@@ -305,6 +315,7 @@ services:
     ports: !reset []
     networks: [data, app]
     secrets: [role_password_marquez_role]
+    healthcheck: *fast-start
 
   marquez-web:
     ports: !reset []
@@ -321,6 +332,7 @@ services:
     deploy:
       replicas: 2  # caddy balances over both (deploy/caddy/Caddyfile)
     secrets: [dsn_api]
+    healthcheck: *fast-start
 
   worker-exp:
     environment:
@@ -373,6 +385,7 @@ services:
     deploy:
       replicas: 2
     secrets: [dsn_serve, role_password_feast_serve]
+    healthcheck: *fast-start
 
   console:
     environment:
@@ -385,6 +398,7 @@ services:
     ports: !reset []
     networks: [data, app]
     secrets: [dsn_console]
+    healthcheck: *fast-start
 
   # The scheduler calls the API only: it holds a `service` key (registered by bootstrap-key
   # from the scheduler_api_key secret), not the admin key, and no database login.
@@ -480,6 +494,7 @@ services:
   prefect-server:
     ports: !reset []
     networks: [app]
+    healthcheck: *fast-start
 
   prefect-scheduler:
     <<: *scheduler-twin

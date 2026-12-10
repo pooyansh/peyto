@@ -355,6 +355,9 @@ docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
 
 - **Compose 2.24.4 or newer** is required: the overlay uses `!reset` and `!override` to remove the
   base file's trust auth, plain DSNs and published database ports (`docker compose version`).
+- **Docker Engine 25 or newer** is required by the overlay: it sets `start_interval` on the
+  healthchecks (fast probes while a container starts), which older engines reject. The base file
+  does not use it, so the dev stack still runs on older engines (`docker version`).
 - **Use a fresh project and fresh volumes** (`-p peyto-cloud`; `docker compose -p peyto-cloud ...
   down -v` to start over). `POSTGRES_PASSWORD_FILE`, the TLS settings and the Marquez role are
   applied by the Postgres image only when it initialises an empty volume; the dev stack's volumes

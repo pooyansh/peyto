@@ -326,3 +326,11 @@ def test_scheduler_environment_passes_apply_secrets(
 
     env = {k: _interpolate(v) for k, v in _env(services[name]).items()}
     apply_secrets(env)  # must not raise: no name is set both plainly and through _FILE/_SECRET
+
+
+def test_base_file_has_no_start_interval_so_it_runs_on_older_engines(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    # start_interval needs Docker Engine >= 25: only compose.cloud.yaml sets it
+    for name, service in services.items():
+        assert "start_interval" not in service.get("healthcheck", {}), name
