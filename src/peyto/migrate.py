@@ -27,6 +27,7 @@ __all__ = [
     "EXIT_CHECKSUM",
     "EXIT_FAILED",
     "main",
+    "managed_bootstrap",
     "resolve_dir",
     "scram_verifier",
 ]
@@ -72,6 +73,50 @@ def resolve_dir(value: str) -> Path:
             if (root / alias).is_dir():
                 return root / alias
     raise FileNotFoundError(f"migration directory not found: {value}")
+
+
+# Roles the migrations hand ownership to (ALTER ... OWNER TO, ALTER DEFAULT PRIVILEGES FOR ROLE,
+# SECURITY DEFINER functions). A non-superuser admin may only do that for roles it is a member
+# of, so --managed creates them first, with the attributes of the migration that would create
+# them, and grants the admin membership. On PostgreSQL 16 the creator of a role holds ADMIN
+# OPTION on it, which allows the self-grant. The membership also lets the admin run
+# core.register_api_key (owned by queue_owner, EXECUTE granted to nobody else).
+# Covers: queue_owner and forecast_publisher (010-090, 120), mlflow_role (110: ALTER DATABASE
+# mlflow OWNER TO) and feast (features 010-015: ALTER DEFAULT PRIVILEGES FOR ROLE feast).
+MANAGED_ROLES: dict[str, dict[str, str]] = {
+    "migrations": {
+        "queue_owner": "NOLOGIN",
+        "forecast_publisher": "NOLOGIN",
+        "mlflow_role": "LOGIN",
+    },
+    "features": {"feast": "LOGIN"},
+}
+# deploy/postgres-init.sql creates the mlflow database on the local stack.
+MANAGED_DATABASES: dict[str, tuple[str, ...]] = {"migrations": ("mlflow",), "features": ()}
+
+
+def managed_bootstrap(conn: psycopg.Connection[Any], alias: str) -> None:
+    """Prepare a managed server (RDS and alike) for ``alias``'s migrations. Idempotent.
+
+    Args:
+        conn: Autocommit connection of the admin (``CREATE DATABASE`` cannot run in a
+            transaction).
+        alias: ``migrations`` or ``features`` (also as ``db/<alias>``); any other directory
+            needs no preparation.
+    """
+    key = alias.removeprefix("db/").strip("/")
+    for role, login in MANAGED_ROLES.get(key, {}).items():
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None:
+            conn.execute(sql.SQL("CREATE ROLE {} {}").format(sql.Identifier(role), sql.SQL(login)))
+        conn.execute(
+            sql.SQL("GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE").format(
+                sql.Identifier(role)
+            )
+        )
+    for database in MANAGED_DATABASES.get(key, ()):
+        found = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,)).fetchone()
+        if found is None:
+            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
 
 
 def _sha256(path: Path) -> str:
@@ -202,6 +247,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="after migrating, ALTER ROLE each ROLE from $PEYTO_ROLE_PASSWORD_<ROLE> (also _FILE)",
     )
+    parser.add_argument(
+        "--managed",
+        action="store_true",
+        help="prepare a managed server where the admin is not a superuser (RDS, Azure, Cloud SQL)",
+    )
     args = parser.parse_args(argv)
     dsn = args.dsn or os.environ.get(DSN_ENV_BY_ALIAS.get(args.directory, ""))
     if not dsn:
@@ -219,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD_CONFIG
     try:
         with conn:
+            if args.managed:
+                managed_bootstrap(conn, args.directory)
             code = apply_directory(conn, directory)
             return code if code or not passwords else set_passwords(conn, passwords)
     except psycopg.Error as exc:
