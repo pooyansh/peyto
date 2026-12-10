@@ -1,5 +1,6 @@
 # AWS (deploy/aws, docs/deploy-aws.md). Every value here is public. Secret values live in
 # Secrets Manager under peyto/prod/ and are written by `peyto-secrets init --store aws`.
+# Lean by default: one task per service, db.t4g.micro databases in one AZ, one NAT gateway.
 version: 1
 name: prod
 target: aws
@@ -7,14 +8,13 @@ image: {tag: "0.1.0"}
 secrets: {store: aws}
 sso: {provider: cognito}
 lineage: false
-front_door: {host: peyto.example.com}
+front_door: {host: peyto.example.com}  # the domain; the ALB answers on it
 services:
-  api: {replicas: 2}
-  serve: {replicas: 2, specs: "*"}
   worker_exp: {replicas: 1, cpu: 1024, memory: 4096}
   worker_inf: {replicas: 1, cpu: 1024, memory: 2048}
 aws:
-  region: eu-central-1
-  certificate_arn: arn:aws:acm:eu-central-1:123456789012:certificate/00000000-0000-0000-0000-000000000000
-  app_db: {instance_class: db.t4g.small, storage_gb: 20}
-  features_db: {instance_class: db.t4g.small, storage_gb: 50}
+  region: ca-central-1
+  # Either an ACM certificate you already issued for the domain, or `manage_dns: true`
+  # to let the module request one and validate it in the Route 53 zone of the domain.
+  certificate_arn: arn:aws:acm:ca-central-1:123456789012:certificate/00000000-0000-0000-0000-000000000000
+  manage_dns: false

@@ -100,6 +100,11 @@ def test_units_are_listed_under_their_compose_names() -> None:
             "services.api.replicas > 1 needs target compose-cloud or aws",
         ),
         (AWS, {"aws": None}, "target aws needs an aws section"),
+        (
+            AWS,
+            {"aws": {"region": "ca-central-1"}},
+            "aws.certificate_arn is needed unless aws.manage_dns is true",
+        ),
         (AWS, {"lineage": True}, "lineage is not deployed on aws yet"),
         (
             AWS,
@@ -197,3 +202,11 @@ def test_values_written_to_the_env_file_reject_control_characters_and_hashes(
         load_config(path)
     assert "PEYTO_X" not in str(err.value)
     assert "should match pattern" in str(err.value)
+
+
+def test_aws_defaults_are_lean_and_in_canada() -> None:
+    aws = DeployConfig.model_validate(_with(AWS, aws={"manage_dns": True})).aws
+    assert aws is not None
+    assert (aws.region, aws.certificate_arn, aws.manage_dns) == ("ca-central-1", None, True)
+    assert (aws.app_db.instance_class, aws.app_db.multi_az) == ("db.t4g.micro", False)
+    assert DeployConfig.model_validate(AWS).aws.manage_dns is False  # type: ignore[union-attr]

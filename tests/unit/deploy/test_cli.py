@@ -43,6 +43,18 @@ def test_render_writes_the_files_and_prints_the_command(
     assert f"--env-file {out}/peyto.env" in printed
 
 
+def test_render_aws_prints_the_tofu_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    config = EXAMPLES / "aws.peyto.deploy.yaml"
+    assert cli.main(["-c", str(config), "--root", str(ROOT), "render", "--out", str(out)]) == 0
+    assert (out / "terraform.tfvars.json").is_file()
+    printed = capsys.readouterr().out
+    assert f"tofu -chdir=deploy/aws plan -var-file={out}/terraform.tfvars.json" in printed
+    assert "docker compose" not in printed
+
+
 def test_a_bad_file_exits_2_and_names_the_field(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

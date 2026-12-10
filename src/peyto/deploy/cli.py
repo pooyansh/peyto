@@ -76,6 +76,8 @@ def _render(config: DeployConfig, root: Path, out: Path | None) -> int:
         print(f"wrote {written}")
     if "command.txt" in files:
         print(files["command.txt"], end="")
+    if "terraform.tfvars.json" in files:
+        print(f"next: tofu -chdir=deploy/aws plan -var-file={path / 'terraform.tfvars.json'}")
     return EXIT_OK
 
 

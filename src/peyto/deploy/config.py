@@ -127,8 +127,11 @@ class Database(_Model):
 
 
 class Aws(_Model):
-    region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
-    certificate_arn: str = Field(pattern=r"^arn:aws[a-z-]*:acm:")
+    region: str = Field(default="ca-central-1", pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
+    # The ACM certificate of front_door.host. Without one, manage_dns lets the module request
+    # the certificate and validate it through Route 53.
+    certificate_arn: str | None = Field(default=None, pattern=r"^arn:aws[a-z-]*:acm:")
+    manage_dns: bool = False  # Route 53 records and the ACM certificate are created by the module
     vpc_cidr: str = "10.40.0.0/16"
     azs: int = Field(default=2, ge=2, le=3)
     app_db: Database = Database()
@@ -211,6 +214,8 @@ def _aws_problems(c: DeployConfig) -> list[str]:
     problems: list[str] = []
     if c.aws is None:
         problems.append("target aws needs an aws section")
+    elif c.aws.certificate_arn is None and not c.aws.manage_dns:
+        problems.append("aws.certificate_arn is needed unless aws.manage_dns is true")
     if c.front_door.host in (LOCAL_HOST, "localhost") or "." not in c.front_door.host:
         problems.append("front_door.host must be a public name for target aws")
     if c.lineage:
