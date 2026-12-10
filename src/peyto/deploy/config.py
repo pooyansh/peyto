@@ -1,0 +1,265 @@
+"""The deployment file, ``peyto.deploy.yaml``.
+
+One file describes one deployment: where it runs (``target``), where its secrets live, how many
+of each service run, and the front door. It holds no secret values, and there is no field that
+could: unknown keys are rejected. Services never read this file; ``peyto-deploy render`` turns it
+into what the target needs.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+__all__ = [
+    "COMPOSE_TARGETS",
+    "LOCAL_HOST",
+    "Aws",
+    "ConfigError",
+    "Database",
+    "DeployConfig",
+    "FrontDoor",
+    "Image",
+    "Secrets",
+    "Serve",
+    "Services",
+    "Sso",
+    "Target",
+    "Unit",
+    "load_config",
+]
+
+Target = Literal["compose", "compose-cloud", "aws"]
+COMPOSE_TARGETS = ("compose", "compose-cloud")
+LOCAL_HOST = "peyto.localhost"
+STORES = {"compose": ("none",), "compose-cloud": ("file", "keychain"), "aws": ("aws",)}
+SSO = {"compose": ("none",), "compose-cloud": ("dex",), "aws": ("cognito",)}
+# Fargate: CPU units -> allowed memory range in MiB.
+FARGATE_MEMORY = {
+    256: (512, 2048),
+    512: (1024, 4096),
+    1024: (2048, 8192),
+    2048: (4096, 16384),
+    4096: (8192, 30720),
+}
+# Values that land in peyto.env: one line, no control characters, no comment marker.
+ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
+EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
+SINGLE_PORT_UNITS = ("api", "serve", "console", "mlflow")  # the dev stack publishes one port each
+
+
+class ConfigError(ValueError):
+    """The deployment file is missing, not YAML, or not a valid deployment."""
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Image(_Model):
+    tag: str = Field(default="local", pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+    mlflow_tag: str = Field(default="3.18.0", pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+    repository: str | None = None  # aws: default is the ECR repository the module creates
+
+
+class Secrets(_Model):
+    store: Literal["none", "file", "keychain", "aws"]
+    dir: EnvValue = "secrets"  # file store: one file per secret
+    namespace: str | None = None  # keychain service name; default peyto/<name>
+    prefix: str | None = None  # aws: Secrets Manager name prefix; default peyto/<name>/
+
+
+class Unit(_Model):
+    replicas: int = Field(default=1, ge=0, le=20)
+    cpu: int = Field(default=512, ge=256)  # aws only: Fargate CPU units
+    memory: int = Field(default=1024, ge=512)  # aws only: MiB
+
+
+class Serve(Unit):
+    enabled: bool = True
+    # PEYTO_SERVE_SPECS: comma-separated spec names, or * for every stored spec
+    specs: EnvValue = "*"
+
+
+class Services(_Model):
+    api: Unit = Unit()
+    serve: Serve = Serve()
+    console: Unit = Unit()
+    worker_exp: Unit = Unit(cpu=1024, memory=4096)
+    worker_inf: Unit = Unit(cpu=1024, memory=2048)
+    monitor: Unit = Unit()
+    mlflow: Unit = Unit()
+    scheduler: Literal["builtin", "prefect", "off"] = "builtin"
+
+    def units(self) -> dict[str, Unit]:
+        """Scalable units under their compose/ECS service names, in a fixed order."""
+        return {
+            "api": self.api,
+            "serve": self.serve,
+            "console": self.console,
+            "worker-exp": self.worker_exp,
+            "worker-inf": self.worker_inf,
+            "monitor": self.monitor,
+            "mlflow": self.mlflow,
+        }
+
+
+class FrontDoor(_Model):
+    host: str = LOCAL_HOST
+    https_port: int = Field(
+        default=8443, ge=1, le=65535
+    )  # compose-cloud: Caddy's port, inside and out
+    bind: EnvValue = "127.0.0.1"  # compose-cloud: host address Caddy publishes on
+
+
+class Sso(_Model):
+    provider: Literal["none", "dex", "cognito"]
+
+
+class Database(_Model):
+    instance_class: str = "db.t4g.micro"
+    storage_gb: int = Field(default=20, ge=20, le=65536)
+    multi_az: bool = False
+
+
+class Aws(_Model):
+    region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
+    certificate_arn: str = Field(pattern=r"^arn:aws[a-z-]*:acm:")
+    vpc_cidr: str = "10.40.0.0/16"
+    azs: int = Field(default=2, ge=2, le=3)
+    app_db: Database = Database()
+    features_db: Database = Database()
+    deletion_protection: bool = True
+
+
+class DeployConfig(_Model):
+    version: Literal[1]
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,22}[a-z0-9]$")]
+    target: Target
+    image: Image = Image()
+    secrets: Secrets
+    services: Services = Services()
+    front_door: FrontDoor = FrontDoor()
+    sso: Sso
+    lineage: bool = True
+    aws: Aws | None = None
+
+    @model_validator(mode="after")
+    def _fits_target(self) -> DeployConfig:
+        problems = _target_problems(self)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @property
+    def secret_namespace(self) -> str:
+        """Keychain service name holding this deployment's secrets."""
+        return self.secrets.namespace or f"peyto/{self.name}"
+
+    @property
+    def secret_prefix(self) -> str:
+        """Secrets Manager name prefix of this deployment's secrets."""
+        return self.secrets.prefix or f"peyto/{self.name}/"
+
+
+def _target_problems(c: DeployConfig) -> list[str]:
+    problems: list[str] = []
+    if c.secrets.store not in STORES[c.target]:
+        allowed = ", ".join(STORES[c.target])
+        problems.append(
+            f"secrets.store {c.secrets.store!r} does not work with target {c.target!r} "
+            f"(use {allowed})"
+        )
+    if c.sso.provider not in SSO[c.target]:
+        allowed = ", ".join(SSO[c.target])
+        problems.append(
+            f"sso.provider {c.sso.provider!r} does not work with target {c.target!r} "
+            f"(use {allowed})"
+        )
+    if c.services.monitor.replicas > 1:
+        problems.append("services.monitor.replicas: the monitor is a singleton (0 or 1)")
+    if c.target in COMPOSE_TARGETS:
+        if c.aws is not None:
+            problems.append("the aws section only applies to target aws")
+        if not c.lineage:
+            problems.append("compose targets always run Marquez; lineage: false is for aws")
+    if c.target == "compose":
+        for name in SINGLE_PORT_UNITS:
+            if c.services.units()[name].replicas > 1:
+                problems.append(
+                    f"services.{name}.replicas > 1 needs target compose-cloud or aws "
+                    "(the dev stack publishes one port per service)"
+                )
+    if c.target == "compose-cloud":
+        if c.front_door.host != LOCAL_HOST:
+            problems.append(
+                f"front_door.host must be {LOCAL_HOST} for compose-cloud "
+                "(the local certificate names it)"
+            )
+        if not c.services.serve.enabled:
+            problems.append("services.serve.enabled: the cloud overlay always runs serve")
+    if c.target == "aws":
+        problems.extend(_aws_problems(c))
+    return problems
+
+
+def _aws_problems(c: DeployConfig) -> list[str]:
+    problems: list[str] = []
+    if c.aws is None:
+        problems.append("target aws needs an aws section")
+    if c.front_door.host in (LOCAL_HOST, "localhost") or "." not in c.front_door.host:
+        problems.append("front_door.host must be a public name for target aws")
+    if c.lineage:
+        problems.append("lineage is not deployed on aws yet; set lineage: false")
+    if c.services.scheduler == "prefect":
+        problems.append("the prefect scheduler is not deployed on aws; use builtin or off")
+    for name, unit in c.services.units().items():
+        label = f"services.{name.replace('-', '_')}"
+        if unit.cpu not in FARGATE_MEMORY:
+            allowed = ", ".join(map(str, FARGATE_MEMORY))
+            problems.append(f"{label}: Fargate cpu must be one of {allowed}")
+            continue
+        low, high = FARGATE_MEMORY[unit.cpu]
+        if not low <= unit.memory <= high:
+            problems.append(f"{label}: Fargate cpu {unit.cpu} takes {low} to {high} MiB")
+    return problems
+
+
+def load_config(path: Path) -> DeployConfig:
+    """Read and validate a deployment file.
+
+    Args:
+        path: The ``peyto.deploy.yaml`` to load.
+
+    Returns:
+        The validated deployment.
+
+    Raises:
+        ConfigError: Unreadable file, invalid YAML, or an invalid deployment. The message names
+            fields, never the values found in the file.
+    """
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc.strerror}") from None
+    except yaml.MarkedYAMLError as exc:
+        # The default message quotes the source line, which could hold a value: report only the
+        # parser's short problem text and the position.
+        mark = exc.problem_mark
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"{path} is not valid YAML{where}: {exc.problem}") from None
+    except yaml.YAMLError:
+        raise ConfigError(f"{path} is not valid YAML") from None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: expected a mapping at the top level")
+    try:
+        return DeployConfig.model_validate(raw)
+    except ValidationError as exc:
+        lines = [f"{path} is not a valid deployment:"]
+        for error in exc.errors():
+            where = ".".join(str(part) for part in error["loc"]) or "(top level)"
+            lines.append(f"  {where}: {error['msg']}")
+        raise ConfigError("\n".join(lines)) from None

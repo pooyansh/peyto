@@ -1,0 +1,9 @@
+# Local developer stack (compose.yaml): trust auth, one port per service on 127.0.0.1.
+#   uv run peyto-deploy -c deploy/examples/dev.peyto.deploy.yaml render
+version: 1
+name: peyto
+target: compose
+secrets: {store: none}
+sso: {provider: none}
+services:
+  serve: {enabled: true, specs: "*"}

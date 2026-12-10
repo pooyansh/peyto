@@ -1,0 +1,10 @@
+# Cloud rehearsal (compose.yaml + compose.cloud.yaml) with secret files in ./secrets.
+version: 1
+name: peyto-cloud
+target: compose-cloud
+secrets: {store: file, dir: secrets}
+sso: {provider: dex}
+front_door: {host: peyto.localhost, https_port: 8443, bind: 127.0.0.1}
+services:
+  api: {replicas: 2}
+  serve: {replicas: 2, specs: "*"}
