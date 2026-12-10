@@ -125,7 +125,7 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 
 ## Status
 
-peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; a scheduler creates the runs and every run emits lineage; an MCP server is next.
+peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; a scheduler creates the runs and every run emits lineage. Cloud and Kubernetes deployment is in progress, and an MCP server follows.
 
 | | Milestone | |
 |---|---|---|
