@@ -1,22 +1,27 @@
-"""Live check of the cloud overlay's database layer (compose.cloud.yaml).
+"""Live check of the cloud overlay (compose.cloud.yaml): databases and front door.
 
-Generates throw-away secrets, starts only the three databases plus ``migrate`` and
-``bootstrap-key`` under the project ``peyto-cloudcheck``, asserts what the overlay promises,
-then removes everything (``down -v``)::
+Generates throw-away secrets, starts the databases, ``migrate``, ``bootstrap-key`` and ``caddy``
+(with everything caddy waits for) under the project ``peyto-cloudcheck``, asserts what the
+overlay promises, then removes everything (``down -v``)::
 
     uv run python scripts/cloud_check.py [--keep]
 
 Checks: (a) migrate and bootstrap-key exit 0; (b) a TCP login without TLS is rejected even with
 the right password; (c) a TCP login without a password is rejected; (d) ``sslmode=require`` with
 the right password works for api_role (and a wrong password fails); (e) the local socket needs a
-password for roles other than ``postgres``; (f) both API keys were registered. Needs Docker and
-Compose >= 2.24.4. Exits 0 when every check passes. Passwords are never printed.
+password for roles other than ``postgres``; (f) both API keys were registered; (g) only caddy
+publishes host ports; (h) through caddy alone (HTTPS with its internal CA, on ports 18443 and
+15000 so a dev stack does not clash) the console, the API, serve and MLflow answer, and repeated
+requests to the API and to serve each show two distinct ``X-Peyto-Instance`` values. Needs Docker,
+curl and Compose >= 2.24.4. Exits 0 when every check passes. Passwords are never printed.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,11 +31,20 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
-SERVICES = ("postgres", "feast-db", "marquez-db", "migrate", "bootstrap-key")
+SERVICES = ("postgres", "feast-db", "marquez-db", "migrate", "bootstrap-key", "caddy")
 MIN_SECRET_LEN = 8
 WAIT_SECONDS = 120.0
 POLL_SECONDS = 2.0
 PSQL_TARGET = "host=postgres dbname=forecast_app user=api_role"
+HTTPS_PORT = "18443"
+MLFLOW_PORT = "15000"
+FRONT_DOOR = f"https://peyto.localhost:{HTTPS_PORT}"
+MLFLOW_DOOR = f"https://peyto.localhost:{MLFLOW_PORT}"
+CADDY_ROOT_CA = "/data/caddy/pki/authorities/local/root.crt"
+REPLICAS = 2
+SPREAD_ROUNDS = 40
+SPREAD_WAIT_SECONDS = 60.0
+CURL_TIMEOUT = "10"
 
 __all__ = ["main"]
 
@@ -39,7 +53,12 @@ class Stack:
     """A thin wrapper around ``docker compose`` for the check project."""
 
     def __init__(self, secrets_dir: Path) -> None:
-        self.env = {**os.environ, "PEYTO_SECRETS_HOST_DIR": str(secrets_dir)}
+        self.env = {
+            **os.environ,
+            "PEYTO_SECRETS_HOST_DIR": str(secrets_dir),
+            "PEYTO_HTTPS_PORT": HTTPS_PORT,
+            "PEYTO_MLFLOW_PORT": MLFLOW_PORT,
+        }
         self.base = [
             "docker",
             "compose",
@@ -157,6 +176,95 @@ def _checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) ->
     )
 
 
+def _curl(ca: Path, url: str, *extra: str) -> tuple[int, dict[str, str]]:
+    """Request ``url`` on this machine's published port; returns (status, lower-cased headers)."""
+    port = url.rsplit(":", 1)[1].split("/", 1)[0]
+    done = subprocess.run(
+        [
+            "curl",
+            "-sS",
+            "--max-time",
+            CURL_TIMEOUT,
+            "--cacert",
+            str(ca),
+            "--resolve",
+            f"peyto.localhost:{port}:127.0.0.1",
+            "-o",
+            os.devnull,
+            "-D",
+            "-",
+            "-w",
+            "\nstatus=%{http_code}",
+            *extra,
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    status = re.search(r"status=(\d+)\s*$", done.stdout)
+    headers = {
+        key.strip().lower(): value.strip()
+        for key, _, value in (line.partition(":") for line in done.stdout.splitlines())
+        if value
+    }
+    return (int(status.group(1)) if status else 0), headers
+
+
+def _instances(ca: Path, url: str, *extra: str) -> set[str]:
+    """The distinct ``X-Peyto-Instance`` values seen over repeated requests to ``url``."""
+    seen: set[str] = set()
+    deadline = time.monotonic() + SPREAD_WAIT_SECONDS
+    while time.monotonic() < deadline and len(seen) < REPLICAS:
+        for _ in range(SPREAD_ROUNDS):
+            _, headers = _curl(ca, url, *extra)
+            if "x-peyto-instance" in headers:
+                seen.add(headers["x-peyto-instance"])
+        if len(seen) < REPLICAS:
+            time.sleep(POLL_SECONDS)
+    return seen
+
+
+def _published_services(stack: Stack) -> set[str]:
+    shown = stack.run("ps", "--format", "json")
+    services: set[str] = set()
+    for line in shown.stdout.splitlines():
+        row = json.loads(line)
+        if any(p.get("PublishedPort") for p in row.get("Publishers") or []):
+            services.add(row["Service"])
+    return services
+
+
+def _front_door_checks(stack: Stack, tmp: Path, results: list[tuple[str, bool]]) -> None:
+    ca = tmp / "caddy-root.crt"
+    copied = stack.run("cp", f"caddy:{CADDY_ROOT_CA}", str(ca))
+    _record(results, "(g1) caddy's root certificate can be fetched", copied.returncode == 0)
+    if copied.returncode != 0:
+        return
+    _record(
+        results,
+        "(g2) only caddy publishes host ports",
+        _published_services(stack) == {"caddy"},
+    )
+    for name, url, wanted in (
+        ("(h1) console through caddy", f"{FRONT_DOOR}/", 200),
+        ("(h2) api /healthz through caddy", f"{FRONT_DOOR}/healthz", 200),
+        ("(h3) mlflow through caddy", f"{MLFLOW_DOOR}/health", 200),
+        ("(h4) serve through caddy (no key: 401)", f"{FRONT_DOOR}/v1/online/features", 401),
+    ):
+        status, _ = _curl(ca, url)
+        _record(results, f"{name} answers {wanted}", status == wanted)
+    api_ids = _instances(ca, f"{FRONT_DOOR}/healthz")
+    print(f"      api instances: {sorted(api_ids)}")
+    _record(results, f"(h5) api: {REPLICAS} distinct instances behind caddy", len(api_ids) == 2)
+    serve_ids = _instances(ca, f"{FRONT_DOOR}/v1/online/features")
+    print(f"      serve instances: {sorted(serve_ids)}")
+    _record(results, f"(h6) serve: {REPLICAS} distinct instances behind caddy", len(serve_ids) == 2)
+    _record(
+        results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the live check; returns 0 when every check passes."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
@@ -177,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _record(results, "stack starts", False)
             else:
                 _checks(stack, secrets_dir, results)
+                _front_door_checks(stack, Path(tmp), results)
             logs = stack.run("logs", "--no-color", "migrate", "bootstrap-key")
             shown = logs.stdout + logs.stderr
             leaked = [p.name for p in _secret_files(secrets_dir) if p.read_text().strip() in shown]

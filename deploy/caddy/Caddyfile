@@ -1,0 +1,59 @@
+# Front door of the cloud rehearsal (compose.cloud.yaml). Caddy is the only service with host
+# ports; everything else sits on the internal `app` network.
+#
+#   https://peyto.localhost:8443   console, api (/v1/*, /healthz, /docs) and serve (/v1/online/*)
+#   https://peyto.localhost:5000   MLflow
+#
+# TLS comes from Caddy's own CA (`tls internal`); trust /data/caddy/pki/authorities/local/root.crt
+# (docs/deploy.md). Inside the `app` network the same names work (alias peyto.localhost).
+
+# One service name, many replicas: the `a` lookup resolves every replica's address (refreshed
+# often so a restarted replica is found fast), requests rotate over them, and a replica whose
+# /healthz fails is skipped.
+(replicas) {
+	reverse_proxy {
+		dynamic a {args[0]} {args[1]} {
+			refresh 5s
+		}
+		lb_policy round_robin
+		health_uri /healthz
+		health_interval 3s
+		health_timeout 2s
+		health_status 2xx
+	}
+}
+
+peyto.localhost {
+	tls internal
+
+	# TODO(8b): forward_auth to oauth2-proxy goes here, before the handlers below, for the
+	# console and mlflow only (the api and serve keep their X-API-Key authentication):
+	#   forward_auth oauth2-proxy:4180 { uri /oauth2/auth ... }
+
+	handle /v1/online/* {
+		import replicas serve 8001
+	}
+
+	handle /v1/* {
+		import replicas api 8000
+	}
+
+	@api path /healthz /docs /redoc /openapi.json
+	handle @api {
+		import replicas api 8000
+	}
+
+	# Everything else is the console (single replica).
+	handle {
+		reverse_proxy console:8002
+	}
+}
+
+# MLflow has no path prefix of its own (--static-prefix is a 8c decision), so it gets a port.
+peyto.localhost:5000 {
+	tls internal
+
+	# TODO(8b): the same forward_auth as above.
+
+	reverse_proxy mlflow:5000
+}

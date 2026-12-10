@@ -435,7 +435,8 @@ exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--
 
 `compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login
 has a password, Postgres only speaks TLS, no secret is an environment value, and the networks are
-private. It is a rehearsal on one machine; Caddy, SSO and MinIO are added by later steps.
+private, and Caddy is the only way in. It is a rehearsal on one machine; SSO and MinIO are added by
+later steps.
 
 ```sh
 uv run python scripts/make_secrets.py            # writes ./secrets (see Generating secrets)
@@ -484,17 +485,56 @@ What the overlay changes:
   `POSTGRES_URL_PARAMS=?sslmode=require` (appended to the JDBC url in `deploy/marquez.yml`).
   `marquez_role` is created by `deploy/postgres/marquez-init.sh` and owns the `marquez` database.
 - **Networks:** `data` (internal): the three databases and only the services that connect to
-  one; `app` (internal): the services and nothing else; `edge`: for now `api`, `serve`, `console`
-  and `mlflow` keep their host ports so the rehearsal can be tested (an internal network cannot
-  publish ports), marked for removal when Caddy arrives. No database publishes a port, and the
-  scheduler, `marquez-web` and the Prefect services sit on `app` only (their ports are reset).
-  `serve` is always on (`PEYTO_SERVE_SPECS=*` unless you set it).
+  one; `app` (internal): the services and nothing else; `edge`: `caddy` alone, because an internal
+  network cannot publish ports. No database publishes a port, and the scheduler, `marquez-web` and
+  the Prefect services sit on `app` only (their ports are reset). `serve` is always on
+  (`PEYTO_SERVE_SPECS=*` unless you set it).
+- **Front door:** see below.
 
-To check the database layer on its own, `uv run python scripts/cloud_check.py` starts only the
-databases, `migrate` and `bootstrap-key` as project `peyto-cloudcheck` with throw-away secrets and
-asserts that both one-shots exit 0, that a TCP login without TLS or without a password is rejected,
-that a TLS login with the right password works, and that the local socket needs a password, then
-removes everything with `down -v`. `tests/unit/test_compose_cloud_file.py` checks the rendered
+### Front door (Caddy) and replicas
+
+`caddy` (`caddy:2.10.2-alpine`, `deploy/caddy/Caddyfile`) is the only service with host ports; it
+sits on `edge` and on `app`, where it also answers to the name `peyto.localhost`. `api`, `serve`,
+`console` and `mlflow` publish nothing.
+
+| URL | Goes to |
+|---|---|
+| `https://peyto.localhost:8443/v1/online/*` | `serve` (2 replicas) |
+| `https://peyto.localhost:8443/v1/*`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` | `api` (2 replicas) |
+| `https://peyto.localhost:8443/` (anything else) | `console` |
+| `https://peyto.localhost:5000/` | `mlflow` |
+
+The routing is by path on one name, because the console already owns `/` and the API and serve
+paths do not overlap (`/v1/online` is serve's). MLflow has no path prefix of its own, so it gets a
+second port instead; whether to give it `--static-prefix` is decided with the MinIO step. The host
+ports are `PEYTO_HTTPS_PORT` (default 8443) and `PEYTO_MLFLOW_PORT` (default 5000), which collides
+with the dev stack's MLflow if both run; set another port then.
+
+- **Replicas:** `api` and `serve` have `deploy.replicas: 2`. Caddy resolves the service name
+  through Docker DNS (`dynamic a`, refreshed every 5 s), rotates over the addresses
+  (`lb_policy round_robin`) and probes `GET /healthz` every 3 s. The scheduler
+  reaches `api` by the same name and gets Docker's own rotation. Every response of both apps carries
+  `X-Peyto-Instance: <container hostname>`, so `curl -sI` a few times shows the spread. The
+  one-shot jobs, the workers, the monitor and the scheduler stay single.
+- **TLS:** Caddy issues its own certificates (`tls internal`) for `peyto.localhost`; browsers
+  resolve `*.localhost` to the loopback address. Trust the CA with
+  `docker compose -p peyto-cloud cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt`
+  and `curl --cacert caddy-root.crt https://peyto.localhost:8443/healthz` (or `curl -k`). The CA
+  lives in the `caddy-data` volume, so it survives a restart and goes with `down -v`.
+- **Sign-in** is not there yet: the Caddyfile has marked places for `forward_auth` (the SSO
+  step). Until then the console and MLflow are open to anyone who can reach the host ports; the
+  API and serve keep their `X-API-Key` authentication.
+- **Checks:** `caddy validate` of the file is part of the step's verification
+  (`docker run --rm -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10.2-alpine
+  caddy validate --config /etc/caddy/Caddyfile`).
+
+To check the overlay live, `uv run python scripts/cloud_check.py` starts the databases, `migrate`,
+`bootstrap-key` and `caddy` (with what it waits for) as project `peyto-cloudcheck` with throw-away
+secrets and asserts that both one-shots exit 0, that a TCP login without TLS or without a password is rejected,
+that a TLS login with the right password works, and that the local socket needs a password. It
+then talks to Caddy only (ports 18443 and 15000): the console, API, serve and MLflow answer, only
+caddy publishes ports, and repeated requests to the API and to serve each show two distinct
+`X-Peyto-Instance` values. It removes everything with `down -v`. `tests/unit/test_compose_cloud_file.py` checks the rendered
 config (no plaintext secrets, no database ports, internal networks, `_FILE` DSNs everywhere).
 
 ## Production

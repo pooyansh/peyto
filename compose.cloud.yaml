@@ -11,7 +11,9 @@
 #   * no DSN or password is an environment value: services read `<VAR>_FILE` from /run/secrets
 #   * networks: `data` and `app` are internal (no route out), databases are on `data` only
 #   * no database publishes a port
-# Still to come in later steps: caddy on `edge` (8a), SSO (8b), MinIO artifacts (8c).
+#   * caddy (deploy/caddy/Caddyfile) is the only service with host ports; api and serve run two
+#     replicas each behind it
+# Still to come in later steps: SSO (8b), MinIO artifacts (8c).
 #
 # Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of make_secrets.py).
 
@@ -162,11 +164,11 @@ services:
         exec mlflow server --host 0.0.0.0 --port 5000
         --backend-store-uri "$$MLFLOW_BACKEND_DSN"
         --artifacts-destination /mlartifacts --serve-artifacts
-        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost"
+        --allowed-hosts "mlflow:5000,mlflow,localhost:5000,127.0.0.1:5000,peyto.localhost,peyto.localhost:5000"
     environment:
       MLFLOW_BACKEND_DSN: !reset null
-    # TODO(8a): drop the host port and the edge network once caddy fronts it.
-    networks: [data, app, edge]
+    ports: !reset []
+    networks: [data, app]
     secrets: [dsn_mlflow_backend]
     depends_on:
       migrate: {condition: service_completed_successfully}  # mlflow_role's password
@@ -198,8 +200,10 @@ services:
     environment:
       PEYTO_API_DSN: !reset null
       PEYTO_API_DSN_FILE: /run/secrets/dsn_api
-    # TODO(8a): drop the host port and the edge network once caddy fronts it.
-    networks: [data, app, edge]
+    ports: !reset []
+    networks: [data, app]
+    deploy:
+      replicas: 2  # caddy balances over both (deploy/caddy/Caddyfile)
     secrets: [dsn_api]
 
   worker-exp:
@@ -244,16 +248,18 @@ services:
       PEYTO_SERVE_DSN_FILE: /run/secrets/dsn_serve
       PEYTO_SERVE_SPECS: ${PEYTO_SERVE_SPECS:-*}
       FEAST_PG_PW_FILE: /run/secrets/role_password_feast_serve
-    # TODO(8a): drop the host port and the edge network once caddy fronts it.
-    networks: [data, app, edge]
+    ports: !reset []
+    networks: [data, app]
+    deploy:
+      replicas: 2
     secrets: [dsn_serve, role_password_feast_serve]
 
   console:
     environment:
       PEYTO_CONSOLE_DSN: !reset null
       PEYTO_CONSOLE_DSN_FILE: /run/secrets/dsn_console
-    # TODO(8a): drop the host port and the edge network once caddy fronts it.
-    networks: [data, app, edge]
+    ports: !reset []
+    networks: [data, app]
     secrets: [dsn_console]
 
   # The scheduler calls the API only: it holds a `service` key (registered by bootstrap-key
@@ -266,6 +272,28 @@ services:
     secrets: [scheduler_api_key]
     depends_on:
       bootstrap-key: {condition: service_completed_successfully}
+
+  # --- Front door --------------------------------------------------------------------------
+  # The only service with host ports. Routes and balancing: deploy/caddy/Caddyfile. The alias
+  # lets other containers (and, from 8b, oauth2-proxy and dex) reach it by the public name.
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      - "${PEYTO_HTTPS_PORT:-8443}:443"  # https://peyto.localhost:8443
+      - "${PEYTO_MLFLOW_PORT:-5000}:5000"  # MLflow, https://peyto.localhost:5000
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data  # the internal CA and its certificates survive a recreate
+    networks:
+      edge: {}
+      app:
+        aliases: [peyto.localhost]
+    depends_on:
+      api: {condition: service_healthy}
+      serve: {condition: service_healthy}
+      console: {condition: service_healthy}
+      mlflow: {condition: service_healthy}
 
   # --- Optional Prefect profile ------------------------------------------------------------
   prefect-server:
@@ -282,11 +310,14 @@ services:
       bootstrap-key: {condition: service_completed_successfully}
 
 networks:
-  edge: {}  # TODO(8a): only caddy; for now it also gives api/serve/console/mlflow their host ports
+  edge: {}  # caddy only: the one network that can publish host ports
   app:
     internal: true
   data:
     internal: true
+
+volumes:
+  caddy-data:
 
 secrets:
   alert_webhook:

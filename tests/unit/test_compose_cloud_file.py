@@ -31,7 +31,8 @@ PEYTO_DSN_SERVICES = {
     "bootstrap-key": "PEYTO_MIGRATE_APP_DSN_FILE",
 }
 SECRET_NAME_RE = re.compile(r"(DSN|PASSWORD|_PW|SECRET|WEBHOOK|_KEY)(_FILE)?$")
-PUBLISHING = {"api": 8000, "serve": 8001, "console": 8002, "mlflow": 5000}  # removed in 8a
+FRONT_DOOR_PORTS = {443, 5000}  # caddy: the apps and MLflow
+REPLICATED = ("api", "serve")
 # Who may read which feature-store login, and nobody else.
 FEAST_PASSWORDS = {
     "feast-apply": "role_password_feast",
@@ -198,17 +199,53 @@ def test_databases_publish_nothing_and_sit_on_the_data_network_only(
         assert set(services[name]["networks"]) == {"data"}, name
 
 
-def test_only_the_temporary_edge_services_publish_ports(
-    services: dict[str, dict[str, Any]],
-) -> None:
+def test_only_caddy_publishes_host_ports(services: dict[str, dict[str, Any]]) -> None:
     published = {
         name: {int(p["target"]) for p in service["ports"]}
         for name, service in services.items()
         if service.get("ports")
     }
-    assert published == {name: {port} for name, port in PUBLISHING.items()}
-    for name in PUBLISHING:
-        assert "edge" in services[name]["networks"]  # internal networks cannot publish ports
+    assert published == {"caddy": FRONT_DOOR_PORTS}
+    assert set(services["caddy"]["networks"]) == {"edge", "app"}
+    on_edge = {n for n, s in services.items() if "edge" in s["networks"]}
+    assert on_edge == {"caddy"}  # internal networks cannot publish ports; edge is caddy's alone
+
+
+@pytest.mark.parametrize("name", REPLICATED)
+def test_api_and_serve_run_two_replicas_that_can_coexist(
+    services: dict[str, dict[str, Any]], name: str
+) -> None:
+    service = services[name]
+    assert service["deploy"]["replicas"] == 2
+    assert "container_name" not in service
+    assert not service.get("ports")
+
+
+def test_one_shot_jobs_and_singletons_are_not_replicated(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name, service in services.items():
+        if name not in REPLICATED:
+            assert service.get("deploy", {}).get("replicas", 1) == 1, name
+
+
+def test_caddy_is_reachable_as_peyto_localhost_on_the_app_network(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    caddy = services["caddy"]
+    assert caddy["networks"]["app"]["aliases"] == ["peyto.localhost"]
+    assert re.fullmatch(r"caddy:2\.\d+\.\d+-alpine", caddy["image"])
+    mounts = {v["target"]: v for v in caddy["volumes"]}
+    assert mounts["/etc/caddy/Caddyfile"]["read_only"] is True
+
+
+def test_caddyfile_balances_replicas_of_api_and_serve_and_checks_their_health() -> None:
+    text = (ROOT / "deploy/caddy/Caddyfile").read_text()
+    assert "dynamic a {args[0]} {args[1]}" in text
+    assert "lb_policy round_robin" in text and "health_uri /healthz" in text
+    assert "import replicas api 8000" in text and "import replicas serve 8001" in text
+    assert text.index("/v1/online/*") < text.index("handle /v1/*")  # the specific route first
+    assert "TODO(8b)" in text and "forward_auth" in text
 
 
 def test_app_and_data_networks_are_internal_and_edge_is_not(
