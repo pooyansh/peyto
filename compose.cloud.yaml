@@ -25,8 +25,20 @@ x-peyto-image: &peyto-image
   build: .
 
 # Feast logins now carry a password (FEAST_PG_PW_FILE per service) and the connection is TLS.
+x-mlflow-tracking-uri: &mlflow-tracking-uri http://mlflow:5000/mlflow  # the prefix is part of it
+
 x-feast-tls: &feast-tls
   FEAST_PG_SSLMODE: require
+
+# Every database: password logins (scram-sha-256), and the shim and pg_hba.conf. The trust
+# auth of the base file is reset per service (a `!reset` inside a merged anchor is not applied).
+x-postgres-auth-env: &postgres-auth-env
+  POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+
+x-postgres-entrypoint-volume: &postgres-entrypoint-volume
+  ./deploy/postgres/entrypoint.sh:/usr/local/bin/peyto-pg-entrypoint.sh:ro
+
+x-postgres-hba-volume: &postgres-hba-volume ./deploy/postgres/pg_hba.conf:/etc/peyto/pg_hba.conf:ro
 
 x-postgres-server: &postgres-server
   # The shim copies the TLS key to a postgres-owned 0600 file (Compose ignores secret modes).
@@ -34,43 +46,51 @@ x-postgres-server: &postgres-server
   ports: !reset []
   networks: [data]
 
+# The two schedulers (builtin and prefect) call the API with the same `service` key; each sets
+# its environment itself because a `!reset` inside a merged anchor is not applied.
+x-scheduler-twin: &scheduler-twin
+  networks: [app]
+  secrets: [scheduler_api_key]
+  depends_on:
+    bootstrap-key: {condition: service_completed_successfully}
+
 services:
   # --- Databases ---------------------------------------------------------------------------
   postgres:
     <<: *postgres-server
     environment:
+      <<: *postgres-auth-env
       POSTGRES_HOST_AUTH_METHOD: !reset null
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       PEYTO_PG_TLS_NAME: postgres
     volumes:
-      - ./deploy/postgres/entrypoint.sh:/usr/local/bin/peyto-pg-entrypoint.sh:ro
-      - ./deploy/postgres/pg_hba.conf:/etc/peyto/pg_hba.conf:ro
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
     secrets: [postgres_password, postgres.key, postgres.crt, ca.crt]
 
   feast-db:
     <<: *postgres-server
     environment:
+      <<: *postgres-auth-env
       POSTGRES_HOST_AUTH_METHOD: !reset null
       POSTGRES_PASSWORD_FILE: /run/secrets/feast_db_password
-      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       PEYTO_PG_TLS_NAME: feast-db
     volumes:
-      - ./deploy/postgres/entrypoint.sh:/usr/local/bin/peyto-pg-entrypoint.sh:ro
-      - ./deploy/postgres/pg_hba.conf:/etc/peyto/pg_hba.conf:ro
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
     secrets: [feast_db_password, feast-db.key, feast-db.crt, ca.crt]
 
   marquez-db:
     <<: *postgres-server
     environment:
+      <<: *postgres-auth-env
       POSTGRES_HOST_AUTH_METHOD: !reset null
       POSTGRES_USER: postgres  # the superuser; Marquez itself logs in as marquez_role
       POSTGRES_PASSWORD_FILE: /run/secrets/marquez_db_password
-      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       PEYTO_PG_TLS_NAME: marquez-db
     volumes:
-      - ./deploy/postgres/entrypoint.sh:/usr/local/bin/peyto-pg-entrypoint.sh:ro
-      - ./deploy/postgres/pg_hba.conf:/etc/peyto/pg_hba.conf:ro
+      - *postgres-entrypoint-volume
+      - *postgres-hba-volume
       - ./deploy/postgres/marquez-init.sh:/docker-entrypoint-initdb.d/01-marquez-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d marquez"]
@@ -293,7 +313,7 @@ services:
   # --- Peyto services ----------------------------------------------------------------------
   api:
     environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
       PEYTO_API_DSN: !reset null
       PEYTO_API_DSN_FILE: /run/secrets/dsn_api
     ports: !reset []
@@ -304,7 +324,7 @@ services:
 
   worker-exp:
     environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
       <<: *feast-tls
       PEYTO_APP_DSN: !reset null
       PEYTO_APP_DSN_FILE: /run/secrets/dsn_exp
@@ -314,7 +334,7 @@ services:
 
   worker-inf:
     environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
       <<: *feast-tls
       PEYTO_APP_DSN: !reset null
       PEYTO_APP_DSN_FILE: /run/secrets/dsn_inf
@@ -324,7 +344,7 @@ services:
 
   monitor:
     environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
       <<: *feast-tls
       PEYTO_MONITOR_DSN: !reset null
       PEYTO_MONITOR_DSN_FILE: /run/secrets/dsn_monitor
@@ -344,7 +364,7 @@ services:
     environment:
       <<: *feast-tls
       PEYTO_SERVE_DSN: !reset null
-      MLFLOW_TRACKING_URI: http://mlflow:5000/mlflow
+      MLFLOW_TRACKING_URI: *mlflow-tracking-uri
       PEYTO_SERVE_DSN_FILE: /run/secrets/dsn_serve
       PEYTO_SERVE_SPECS: ${PEYTO_SERVE_SPECS:-*}
       FEAST_PG_PW_FILE: /run/secrets/role_password_feast_serve
@@ -369,17 +389,14 @@ services:
   # The scheduler calls the API only: it holds a `service` key (registered by bootstrap-key
   # from the scheduler_api_key secret), not the admin key, and no database login.
   scheduler:
+    <<: *scheduler-twin
     environment:
       PEYTO_SCHEDULER_KEY: !reset null
       PEYTO_SCHEDULER_KEY_FILE: /run/secrets/scheduler_api_key
-    networks: [app]
-    secrets: [scheduler_api_key]
-    depends_on:
-      bootstrap-key: {condition: service_completed_successfully}
 
   # --- Front door --------------------------------------------------------------------------
   # The only service with host ports. Routes and balancing: deploy/caddy/Caddyfile. The alias
-  # lets other containers (and, from 8b, oauth2-proxy and dex) reach it by the public name.
+  # lets other containers (and oauth2-proxy and dex) reach it by the public name.
   caddy:
     image: caddy:2.10.2-alpine
     restart: unless-stopped
@@ -465,13 +482,10 @@ services:
     networks: [app]
 
   prefect-scheduler:
+    <<: *scheduler-twin
     environment:
       PEYTO_SCHEDULER_KEY: !reset null
       PEYTO_SCHEDULER_KEY_FILE: /run/secrets/scheduler_api_key
-    networks: [app]
-    secrets: [scheduler_api_key]
-    depends_on:
-      bootstrap-key: {condition: service_completed_successfully}
 
 networks:
   edge: {}  # caddy only: the one network that can publish host ports
