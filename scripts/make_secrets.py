@@ -206,6 +206,7 @@ def _make_ca() -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
         .not_valid_before(now - dt.timedelta(minutes=5))
         .not_valid_after(now + dt.timedelta(days=CA_DAYS))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -233,6 +234,7 @@ def _make_server_cert(
 ) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
     key = _new_key()
     now = dt.datetime.now(dt.UTC)
+    ca_ski = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
     sans: list[x509.GeneralName] = [
         x509.DNSName(name) for name in dict.fromkeys([service, *extra_names, "localhost"])
     ]
@@ -247,6 +249,25 @@ def _make_server_cert(
         .not_valid_after(now + dt.timedelta(days=CERT_DAYS))
         .add_extension(x509.SubjectAlternativeName(sans), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+            critical=False,
+        )
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
         .add_extension(
             x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
         )
@@ -257,7 +278,19 @@ def _make_server_cert(
 
 def _write_tls(gen: _Generator) -> None:
     ca_crt, ca_key_name = f"{CA_NAME}.crt", f"{CA_NAME}.key"
-    ca_rebuilt = gen.force or not (gen.path(ca_crt).exists() and gen.path(ca_key_name).exists())
+    present = gen.path(ca_crt).exists() and gen.path(ca_key_name).exists()
+    stale = False
+    if present and not gen.force:
+        old = x509.load_pem_x509_certificate(gen.path(ca_crt).read_bytes())
+        try:
+            old.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+        except x509.ExtensionNotFound:
+            stale = True
+            gen.report.append(
+                f"regenerating {ca_crt}: the existing CA has no key identifiers (strict "
+                "verifiers reject it); every server certificate is reissued under the new CA"
+            )
+    ca_rebuilt = gen.force or not present or stale
     if ca_rebuilt:
         ca_key, ca_cert = _make_ca()
         _write(gen.path(ca_key_name), _key_pem(ca_key))

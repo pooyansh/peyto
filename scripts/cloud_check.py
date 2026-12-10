@@ -15,7 +15,7 @@ on ports 18443 and 15000 so a dev stack does not clash) the console and MLflow r
 login, the API and serve answer without SSO, and repeated requests to the API and to serve each
 show two distinct ``X-Peyto-Instance`` values; (i) with one replica of each killed, every request
 still succeeds and only the survivor answers; (j) SSO: an unauthenticated console request is sent
-to ``/oauth2/start`` and then to Dex, a scripted login reaches the console with the right role for
+to Dex, a scripted login reaches the console with the right role for
 each demo user, identity headers forged by the client are not trusted, MLflow needs the same
 login, and no secret value appears in the SSO containers' configuration.
 Needs Docker, curl and Compose >= 2.24.4.
@@ -314,13 +314,13 @@ def _resolve_public_host() -> Iterator[None]:
 
 def _client(ca: Path) -> httpx.Client:
     context = ssl.create_default_context(cafile=str(ca))
-    context.verify_flags &= ~ssl.VERIFY_X509_STRICT  # the local CA has no key identifiers
+    context.verify_flags |= ssl.VERIFY_X509_STRICT  # the local CA must pass a strict verifier
     return httpx.Client(verify=context, timeout=HTTP_TIMEOUT)
 
 
-def _login(client: httpx.Client, secrets_dir: Path, user: str) -> httpx.Response:
-    """Open the console, follow the redirects to Dex, post the demo user's password."""
-    page = client.get(f"{FRONT_DOOR}/", follow_redirects=True)
+def _login(client: httpx.Client, secrets_dir: Path, user: str, path: str = "/") -> httpx.Response:
+    """Open a console URL, follow the redirects to Dex, post the demo user's password."""
+    page = client.get(f"{FRONT_DOOR}{path}", follow_redirects=True)
     action = FORM_ACTION_RE.search(page.text)
     if action is None:
         return page  # not a login form: the caller's assertions will fail on it
@@ -343,8 +343,8 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
         where = first.headers.get("location", "")
         _record(
             results,
-            "(j1) unauthenticated console request is redirected to /oauth2/start",
-            first.status_code == 302 and "/oauth2/start?rd=" in where,
+            "(j1) unauthenticated console request is redirected to the Dex login",
+            first.status_code == 302 and "/dex/auth?" in where,
         )
         landed = anonymous.get(f"{FRONT_DOOR}/", follow_redirects=True)
         _record(
@@ -362,7 +362,7 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
         _record(
             results,
             "(j4) MLflow without a login redirects to the same login",
-            mlflow.status_code == 302 and "/oauth2/start?rd=" in mlflow.headers.get("location", ""),
+            mlflow.status_code == 302 and "/dex/auth?" in mlflow.headers.get("location", ""),
         )
         auth = anonymous.get(f"{FRONT_DOOR}/oauth2/auth")
         _record(results, "(j5) /oauth2/auth without a cookie answers 401", auth.status_code == 401)
@@ -378,7 +378,21 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
             )
             if user == "viewer":
                 _viewer_session_checks(session, results)
+    _return_url_check(secrets_dir, results)
     _sso_secret_checks(stack, secrets_dir, results)
+
+
+def _return_url_check(secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    """(j10) After the login the browser is back on the exact URL it asked for."""
+    wanted = f"{FRONT_DOOR}/time?a=1&b=2"
+    with _resolve_public_host(), _client(secrets_dir / "ca.crt") as session:
+        done = _login(session, secrets_dir, "viewer", "/time?a=1&b=2")
+        print(f"      returned to {done.url}")
+        _record(
+            results,
+            "(j10) a query string with & survives the login round trip",
+            done.status_code == 200 and str(done.url) == wanted,
+        )
 
 
 def _demo_users() -> tuple[tuple[str, str], ...]:

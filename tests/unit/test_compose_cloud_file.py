@@ -421,7 +421,11 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     )
     assert "copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups" in text
     assert "handle /oauth2/*" in text and "handle /dex/*" in text
-    assert "/oauth2/start?rd=" in text and "status 401" in text
+    assert "rewrite * /oauth2/start" in text and "status 401" in text
+    assert (
+        "X-Auth-Request-Redirect {scheme}://{http.request.hostport}{http.request.orig_uri}" in text
+    )
+    assert "?rd=" not in text  # the return URL is never built by hand (it would need escaping)
     assert text.count("import sso") == 2  # the console's catch-all handle and the MLflow site
     api_part = text[text.index("handle /v1/online/*") : text.index("# Everything else")]
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication

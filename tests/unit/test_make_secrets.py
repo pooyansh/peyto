@@ -14,6 +14,7 @@ import bcrypt
 import pytest
 import yaml
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -240,3 +241,52 @@ def test_alert_webhook_starts_empty_and_a_set_url_survives_force(out: Path) -> N
     hook.write_text("https://hooks.example/abc")
     ms.make_secrets(out, force=True)
     assert hook.read_text() == "https://hooks.example/abc"
+
+
+def _ext(cert: x509.Certificate, kind: type[Any]) -> Any:
+    return cert.extensions.get_extension_for_class(kind)
+
+
+def test_ca_and_leaves_carry_key_identifiers_and_strict_constraints(out: Path) -> None:
+    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+    ca_ski = _ext(ca, x509.SubjectKeyIdentifier).value
+    basic = _ext(ca, x509.BasicConstraints)
+    assert basic.critical and basic.value.ca and basic.value.path_length == 0
+    usage = _ext(ca, x509.KeyUsage)
+    assert usage.critical and usage.value.key_cert_sign
+    for service in (*COMPOSE_SERVICES, "caddy"):
+        leaf = x509.load_pem_x509_certificate((out / f"{service}.crt").read_bytes())
+        assert _ext(leaf, x509.AuthorityKeyIdentifier).value.key_identifier == ca_ski.digest
+        assert _ext(leaf, x509.SubjectKeyIdentifier).value != ca_ski
+        assert not _ext(leaf, x509.BasicConstraints).value.ca
+        leaf_usage = _ext(leaf, x509.KeyUsage)
+        assert leaf_usage.critical and leaf_usage.value.digital_signature
+        assert not leaf_usage.value.key_cert_sign
+
+
+def test_a_ca_without_key_identifiers_is_regenerated_with_a_message(out: Path) -> None:
+    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+    key = ec.generate_private_key(ec.SECP256R1())
+    old = (
+        x509.CertificateBuilder()
+        .subject_name(ca.subject)
+        .issuer_name(ca.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(ca.not_valid_before_utc)
+        .not_valid_after(ca.not_valid_after_utc)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    (out / "ca.crt").write_bytes(old.public_bytes(serialization.Encoding.PEM))
+    before = _snapshot(out)
+    report = ms.make_secrets(out)
+    assert any("no key identifiers" in line for line in report)
+    after = _snapshot(out)
+    assert after["ca.crt"] != before["ca.crt"]
+    new_ca = x509.load_pem_x509_certificate(after["ca.crt"])
+    _ext(new_ca, x509.SubjectKeyIdentifier)
+    for service in (*COMPOSE_SERVICES, "caddy"):
+        assert after[f"{service}.crt"] != before[f"{service}.crt"]
+        x509.load_pem_x509_certificate(after[f"{service}.crt"]).verify_directly_issued_by(new_ca)
+    assert after["dsn_api"] == before["dsn_api"]  # passwords are not rotated
