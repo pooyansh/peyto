@@ -457,7 +457,8 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     )
     assert "copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups" in text
     assert "handle /oauth2/*" in text and "handle /dex/*" in text
-    assert "rewrite * /oauth2/start" in text and "status 401" in text
+    # the trailing `?` drops the client's query string, so a client `rd` cannot set the return URL
+    assert "rewrite * /oauth2/start?\n" in text and "status 401" in text
     assert (
         "X-Auth-Request-Redirect {scheme}://{http.request.hostport}{http.request.orig_uri}" in text
     )
