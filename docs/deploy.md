@@ -333,6 +333,14 @@ read-only. The compose stack sets `PEYTO_REGISTRY=mlflow` and
 `MLFLOW_TRACKING_URI=http://mlflow:5000` on `api`, `serve`, `worker-exp` and `worker-inf` (the
 cloud overlay adds the `/mlflow` path).
 
+`PEYTO_DEPS_CHECK` (`warn`, `refuse` or `off`, default `warn`) is read by the API, serve and the
+workers. When a model version is loaded for running, the versions recorded at registration for the
+plugin's own dependencies (its distribution and the packages it requires) are compared with the
+installed ones. `warn` logs each drifted package once per version and process, `refuse` fails the
+job, skips the version in serve and answers 409 on submission, and `off` skips the check. Any other
+value stops the process at start. Versions registered without a recorded environment are not
+checked.
+
 ### Retrying a failed official predict
 
 Submitting the same official run again (`POST /v1/runs` with `kind: predict` and the same spec and

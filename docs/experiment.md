@@ -69,6 +69,9 @@ therefore fails `backtest_exists` until a worker backtest and train job for the 
 the evidence, and promotion still needs an approver. `backtest_local` results are for
 iteration only and are not gate evidence.
 
+A notebook registration records its environment, and workers compare the plugin's dependencies
+against it when they load the model (`PEYTO_DEPS_CHECK`, see `docs/deploy.md`).
+
 ## Example notebook
 
 `notebooks/experiment_example.py` is a [marimo](https://marimo.io) notebook that runs the whole loop on synthetic data with no database. It shows the entity rows, the inputs, a backtest by forecast step comparing two `season_length` values, and a notebook registration.
