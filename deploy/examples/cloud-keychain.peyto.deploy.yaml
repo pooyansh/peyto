@@ -1,0 +1,14 @@
+# Cloud rehearsal with every secret in the OS keychain (service peyto/peyto-cloud): no secret
+# file under the repo or secrets/. Run down and logs through peyto-deploy compose -- … too.
+#   uv run peyto-secrets -c deploy/examples/cloud-keychain.peyto.deploy.yaml init
+#   uv run peyto-deploy -c deploy/examples/cloud-keychain.peyto.deploy.yaml render
+#   uv run peyto-deploy -c deploy/examples/cloud-keychain.peyto.deploy.yaml compose -- up -d --build
+version: 1
+name: peyto-cloud
+target: compose-cloud
+secrets: {store: keychain}
+sso: {provider: dex}
+front_door: {host: peyto.localhost, https_port: 8443, bind: 127.0.0.1}
+services:
+  api: {replicas: 2}
+  serve: {replicas: 2, specs: "*"}

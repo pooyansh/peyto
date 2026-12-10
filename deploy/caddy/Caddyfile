@@ -8,7 +8,7 @@
 #
 # The HTTPS port is PEYTO_HTTPS_PORT (compose publishes it on the same number, so the name
 # peyto.localhost:<port> also works from inside the `app` network, where oauth2-proxy reaches
-# Dex's issuer URL). TLS uses a certificate for peyto.localhost that scripts/make_secrets.py signs
+# Dex's issuer URL). TLS uses a certificate for peyto.localhost that peyto-secrets signs
 # with the local CA (secrets/ca.crt): trust that file (docs/deploy.md).
 #
 # SSO: the console and MLflow sit behind oauth2-proxy (forward_auth). It answers 202 with the

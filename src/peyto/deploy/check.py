@@ -107,8 +107,8 @@ def dex_port_problem(folder: Path, https_port: int) -> str | None:
         return None
     return (
         f"dex_config issuer uses port {found}, but front_door.https_port is {https_port}; "
-        f"regenerate with `make_secrets --https-port {https_port} --force` "
-        "(see the rotation caveat in docs/deploy.md)"
+        f"regenerate with `peyto-secrets init --store file --https-port {https_port}` "
+        "(the Dex issuer carries the port)"
     )
 
 

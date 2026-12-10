@@ -266,4 +266,4 @@ def test_check_fails_when_the_dex_issuer_port_differs_from_the_deployment(
     assert cli.main([*base, "render", "--out", str(out)]) == 0
     assert cli.main([*base, "check", "--out", str(out)]) == 1
     printed = capsys.readouterr().out
-    assert "9999" in printed and "8443" in printed and "--https-port 8443 --force" in printed
+    assert "9999" in printed and "8443" in printed and "--https-port 8443" in printed

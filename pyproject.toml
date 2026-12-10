@@ -26,6 +26,7 @@ peyto-feast-apply = "peyto.feast_repo.cli:main"
 peyto-scheduler = "peyto.scheduler.cli:main"
 peyto-scheduler-prefect = "peyto.scheduler.prefect_flows:main"
 peyto-deploy = "peyto.deploy.cli:main"
+peyto-secrets = "peyto.secrets_cli.cli:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
