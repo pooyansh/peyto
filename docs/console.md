@@ -109,6 +109,22 @@ A request without the header gets 401, and `/healthz` stays open.
 | `PEYTO_CONSOLE_GROUPS_CLAIM` | Claim that holds the groups, `cognito:groups` by default. |
 | `PEYTO_CONSOLE_DEFAULT_ROLE` | Role of a user without a matching group: `viewer` (default), `approver`, `admin` or `none`, which refuses such a user with 403. |
 
+Cognito's userinfo, which the ALB signs into `x-amzn-oidc-data`, usually has no groups. To get
+roles from the user's Cognito groups, set both of these and the console reads `cognito:groups`
+from the `x-amzn-oidc-accesstoken` header instead:
+
+| Variable | Meaning |
+| --- | --- |
+| `PEYTO_CONSOLE_COGNITO_ISSUER` | The user pool's issuer, `https://cognito-idp.<region>.amazonaws.com/<pool id>`. |
+| `PEYTO_CONSOLE_COGNITO_CLIENT_ID` | The id of the ALB's app client. |
+
+Setting only one of the two is a startup error. The console accepts the access token only when its
+signature verifies against the pool's JWKS (fetched from the issuer and cached), `token_use` is
+`access`, `client_id` is the ALB client, `iss` is the issuer, it has not expired, and its `sub`
+equals the `sub` of the ALB-signed `x-amzn-oidc-data`. A missing or failing access token gives
+`PEYTO_CONSOLE_DEFAULT_ROLE` and never more, and the console logs which check failed without any
+token contents. With these variables set, groups in `x-amzn-oidc-data` itself are ignored.
+
 Never use `proxy` mode on AWS. The ALB forwards whatever headers the client sent, so a
 proxy-style identity header could be forged. Only the ALB-signed `x-amzn-oidc-data` is
 trustworthy there, and in `alb` mode the proxy headers are ignored.

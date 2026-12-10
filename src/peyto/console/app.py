@@ -26,11 +26,13 @@ from psycopg.conninfo import conninfo_to_dict
 from peyto.config.secrets import resolve_or_exit
 from peyto.console import queries
 from peyto.console.alb import (
+    ACCESS_TOKEN_HEADER,
     ALB_ARN_ENV,
     ALB_REGION_ENV,
     DEFAULT_GROUPS_CLAIM,
     GROUPS_CLAIM_ENV,
     AlbVerifier,
+    cognito_verifier_from_env,
 )
 from peyto.console.alb import (
     HEADER as ALB_HEADER,
@@ -225,7 +227,9 @@ def create_app(
         arn, region = os.environ.get(ALB_ARN_ENV, ""), os.environ.get(ALB_REGION_ENV, "")
         if not arn or not region:
             raise ValueError(f"{ALB_ARN_ENV} and {ALB_REGION_ENV} are required in alb mode")
-        verifier = AlbVerifier(alb_arn=arn, region=region)
+        verifier = AlbVerifier(
+            alb_arn=arn, region=region, access=cognito_verifier_from_env(os.environ)
+        )
 
     async def sign_in(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -239,7 +243,11 @@ def create_app(
                 if not token:
                     raise AuthRejectedError(401, "sign-in required")
                 request.state.principal = verifier.principal(
-                    token, groups_map, groups_claim, default_role
+                    token,
+                    groups_map,
+                    groups_claim,
+                    default_role,
+                    access_token=request.headers.get(ACCESS_TOKEN_HEADER),
                 )
             else:
                 check_proxy_secret(request.headers, secret)  # before any identity header is read
