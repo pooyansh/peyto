@@ -7,16 +7,15 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+from peyto.secrets_cli import catalog as ms
+from peyto.secrets_cli.stores import FileStore
 
-import make_secrets as ms  # noqa: E402
+ROOT = Path(__file__).resolve().parents[2]
 
 MIN_COMPOSE = (2, 24, 4)  # `!reset` / `!override`
 DATABASES = ("postgres", "feast-db", "marquez-db")
@@ -74,8 +73,10 @@ def _render(secrets_dir: Path, *profiles: str) -> tuple[str, dict[str, Any]]:
 @pytest.fixture(scope="module")
 def secrets_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     target = tmp_path_factory.mktemp("cloud") / "secrets"
-    ms.make_secrets(target)
-    (target / "alert_webhook").write_text(WEBHOOK_URL)  # make_secrets leaves an existing file
+    ms.ensure_local_secrets(FileStore(target))
+    (target / "alert_webhook").write_text(
+        WEBHOOK_URL
+    )  # ensure_local_secrets leaves an existing file
     return target
 
 

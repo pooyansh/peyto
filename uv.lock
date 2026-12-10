@@ -2100,7 +2100,10 @@ console = [
     { name = "uvicorn" },
 ]
 deploy = [
+    { name = "bcrypt" },
+    { name = "cryptography" },
     { name = "httpx" },
+    { name = "keyring" },
 ]
 feast = [
     { name = "feast", extra = ["postgres"] },
@@ -2128,6 +2131,11 @@ secrets-aws = [
 secrets-azure = [
     { name = "azure-identity" },
     { name = "azure-keyvault-secrets" },
+]
+secrets-cli = [
+    { name = "bcrypt" },
+    { name = "cryptography" },
+    { name = "keyring" },
 ]
 secrets-gcp = [
     { name = "google-cloud-secret-manager" },
@@ -2167,7 +2175,11 @@ dev = [
 requires-dist = [
     { name = "azure-identity", marker = "extra == 'secrets-azure'", specifier = ">=1.17" },
     { name = "azure-keyvault-secrets", marker = "extra == 'secrets-azure'", specifier = ">=4.8" },
+    { name = "bcrypt", marker = "extra == 'deploy'", specifier = ">=5.1" },
+    { name = "bcrypt", marker = "extra == 'secrets-cli'", specifier = ">=5.1" },
     { name = "boto3", marker = "extra == 'secrets-aws'", specifier = ">=1.34" },
+    { name = "cryptography", marker = "extra == 'deploy'", specifier = ">=42" },
+    { name = "cryptography", marker = "extra == 'secrets-cli'", specifier = ">=42" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'console'", specifier = ">=0.115" },
     { name = "feast", extras = ["postgres"], marker = "extra == 'feast'", specifier = "==0.68.0" },
@@ -2177,6 +2189,8 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'prefect'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'scheduler'", specifier = ">=0.27" },
     { name = "jinja2", marker = "extra == 'console'", specifier = ">=3.1" },
+    { name = "keyring", marker = "extra == 'deploy'", specifier = ">=25" },
+    { name = "keyring", marker = "extra == 'secrets-cli'", specifier = ">=25" },
     { name = "keyring", marker = "extra == 'secrets-keychain'", specifier = ">=25" },
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=2.17" },
     { name = "numpy", specifier = ">=2.0" },
@@ -2194,7 +2208,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.30" },
 ]
-provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "scheduler", "lineage", "prefect", "deploy", "secrets-aws", "secrets-azure", "secrets-gcp", "secrets-keychain"]
+provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "scheduler", "lineage", "prefect", "deploy", "secrets-cli", "secrets-aws", "secrets-azure", "secrets-gcp", "secrets-keychain"]
 
 [package.metadata.requires-dev]
 dev = [

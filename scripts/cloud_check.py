@@ -46,9 +46,10 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 
 import httpx
-from make_secrets import PUBLIC_HOST
 
 from peyto.deploy.check import resolve_to_loopback
+from peyto.secrets_cli.catalog import PUBLIC_HOST, ensure_local_secrets
+from peyto.secrets_cli.stores import FileStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
@@ -441,7 +442,7 @@ def _return_url_check(secrets_dir: Path, results: list[tuple[str, bool]]) -> Non
 
 
 def _demo_users() -> tuple[tuple[str, str], ...]:
-    from make_secrets import DEMO_USERS
+    from peyto.secrets_cli.catalog import DEMO_USERS
 
     return DEMO_USERS
 
@@ -655,13 +656,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--keep", action="store_true", help="leave the stack up afterwards")
     args = parser.parse_args(argv)
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    from make_secrets import make_secrets
-
     results: list[tuple[str, bool]] = []
     with scratch_dir("peyto-cloudcheck-", args.keep) as tmp:
         secrets_dir = tmp / "secrets"
-        make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
+        ensure_local_secrets(FileStore(secrets_dir), https_port=int(HTTPS_PORT))
         stack = Stack(secrets_dir)
         try:
             up = stack.run("up", "-d", "--build", *SERVICES)

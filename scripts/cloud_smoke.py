@@ -324,7 +324,8 @@ def _serve_ready(client: httpx.Client, key: str) -> str | None:
 
 def run_cloud(keep: bool = False, timeout: float = 300.0) -> int:
     """Start the overlay, run every check, remove it; returns the process exit code."""
-    from make_secrets import make_secrets
+    from peyto.secrets_cli.catalog import ensure_local_secrets
+    from peyto.secrets_cli.stores import FileStore
 
     report = Report(services=SERVICES)
     print(f"compose project {PROJECT} (cloud overlay)")
@@ -332,7 +333,7 @@ def run_cloud(keep: bool = False, timeout: float = 300.0) -> int:
         secrets_dir = tmp / "secrets"
         workdir = tmp / "obs"
         workdir.mkdir()
-        make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
+        ensure_local_secrets(FileStore(secrets_dir), https_port=int(HTTPS_PORT))
         stack = Stack(secrets_dir, PROJECT, {"PEYTO_SCHEDULER_TICK": "1h"})
         try:
             up = stack.run("up", "-d", "--build")

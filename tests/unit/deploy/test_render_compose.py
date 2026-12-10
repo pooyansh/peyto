@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +14,8 @@ import pytest
 from peyto.deploy.config import DeployConfig, Secrets, load_config
 from peyto.deploy.render import RenderError, render, write_rendered
 from peyto.deploy.render.compose import compose_args
+from peyto.secrets_cli.catalog import ensure_local_secrets
+from peyto.secrets_cli.stores import FileStore
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = ROOT / "deploy" / "examples"
@@ -107,11 +108,8 @@ def _compose_ok() -> bool:
 
 @pytest.mark.skipif(not _compose_ok(), reason="docker compose >= 2.24.4 needed")
 def test_compose_accepts_the_rendered_cloud_files(tmp_path: Path) -> None:
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import make_secrets as ms  # Chunk 2 (Task 9) switches this to peyto.secrets_cli
-
     secrets_dir = tmp_path / "secrets"
-    ms.make_secrets(secrets_dir)
+    ensure_local_secrets(FileStore(secrets_dir))
     config = _example("cloud").model_copy(
         update={"secrets": Secrets(store="file", dir=str(secrets_dir))}
     )
