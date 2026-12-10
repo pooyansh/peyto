@@ -96,12 +96,17 @@ print(json.dumps({"origin": origin.start.isoformat(), "rows": n}))
 """
 
 
+def _display_state(info: dict[str, Any]) -> str:
+    state = str(info.get("State", "missing"))
+    return f"exited({info.get('ExitCode')})" if state == "exited" else state
+
+
 @dataclass
 class Report:
     """Per-service check results."""
 
     checks: dict[str, list[tuple[bool, str]]] = field(default_factory=dict)
-    containers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    containers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     services: tuple[str, ...] = ALL_SERVICES
 
     def record(self, service: str, ok: bool, detail: str) -> bool:
@@ -115,13 +120,13 @@ class Report:
         rows = []
         for service in self.services:
             items = self.checks.get(service, [])
-            info = self.containers.get(service, {})
-            state = info.get("State", "missing")
-            if state == "exited":
-                state = f"exited({info.get('ExitCode')})"
+            infos = self.containers.get(service, [])
+            states = [_display_state(info) for info in infos]
+            state = ",".join(dict.fromkeys(states)) if states else "missing"
+            names = ", ".join(info.get("Name", "-") for info in infos) or "-"
             ok = bool(items) and all(good for good, _ in items)
             failures = "; ".join(text for good, text in items if not good)
-            rows.append((service, info.get("Name", "-"), state, ok, failures))
+            rows.append((service, names, state, ok, failures))
         width = max(len(r[1]) for r in rows)
         print(f"\n{'SERVICE':<12} {'CONTAINER':<{width}} {'STATE':<11} RESULT")
         for service, name, state, ok, failures in rows:
@@ -155,20 +160,45 @@ def check_containers(run: Runner, report: Report, one_shots: tuple[str, ...] = O
     parsed = (
         json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines()]
     )
-    report.containers = {c["Service"]: c for c in parsed}
+    report.containers = group_by_service(parsed)
     ids = [c["ID"] for c in parsed]
     report.record("postgres", len(set(ids)) == len(ids), f"{len(ids)} distinct containers")
     for service in report.services:
-        info = report.containers.get(service)
-        if info is None:
+        infos = report.containers.get(service)
+        if not infos:
             report.record(service, False, "no container")
-        elif service in one_shots:
-            ok = info["State"] == "exited" and info["ExitCode"] == 0
-            report.record(service, ok, f"state={info['State']} exit={info['ExitCode']}")
-        else:
-            health = info.get("Health") or "none"
-            ok = info["State"] == "running" and health in ("healthy", "none")
-            report.record(service, ok, f"state={info['State']} health={health}")
+            continue
+        ok, detail = service_status(infos, one_shot=service in one_shots)
+        report.record(service, ok, detail)
+
+
+def group_by_service(containers: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Group ``docker compose ps`` entries by service (a replicated service has several)."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for info in containers:
+        grouped.setdefault(info["Service"], []).append(info)
+    return grouped
+
+
+def service_status(infos: list[dict[str, Any]], one_shot: bool) -> tuple[bool, str]:
+    """Judge every container of one service: one-shots exited 0, others running and healthy.
+
+    A service passes only when all of its replicas do; the detail names each failing one.
+    """
+    problems: list[str] = []
+    for info in infos:
+        if one_shot:
+            if not (info["State"] == "exited" and info["ExitCode"] == 0):
+                problems.append(
+                    f"{info.get('Name', '-')}: state={info['State']} exit={info['ExitCode']}"
+                )
+            continue
+        health = info.get("Health") or "none"
+        if not (info["State"] == "running" and health in ("healthy", "none")):
+            problems.append(f"{info.get('Name', '-')}: state={info['State']} health={health}")
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"{len(infos)} container(s) {'done' if one_shot else 'running'}"
 
 
 def wait_for(probe: Callable[[], str | None], what: str, timeout: float) -> None:
