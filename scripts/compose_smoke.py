@@ -13,7 +13,7 @@ Bring the stack up first (see docs/deploy.md, "Smoke-test the stack")::
 Environment (defaults match compose.yaml):
     PEYTO_SMOKE_PROJECT  compose project name (peyto-smoke)
     PEYTO_SMOKE_API_URL, PEYTO_SMOKE_SERVE_URL, PEYTO_SMOKE_CONSOLE_URL, PEYTO_SMOKE_MLFLOW_URL
-    PEYTO_SMOKE_MARQUEZ_URL  Marquez API on the host (http://localhost:5002)
+    PEYTO_SMOKE_MARQUEZ_URL  Marquez API on the host (http://127.0.0.1:5002)
     PEYTO_SMOKE_LINEAGE_NAMESPACE  OpenLineage job namespace (forecast-platform)
     PEYTO_SMOKE_TIMEOUT  seconds to wait for each job or readiness probe (240)
 
@@ -520,11 +520,11 @@ def main() -> int:
     env = os.environ.get
     project = env("PEYTO_SMOKE_PROJECT", "peyto-smoke")
     urls = {
-        "api": env("PEYTO_SMOKE_API_URL", "http://localhost:8000"),
-        "serve": env("PEYTO_SMOKE_SERVE_URL", "http://localhost:8001"),
-        "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://localhost:8002"),
-        "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://localhost:5000"),
-        "marquez": env("PEYTO_SMOKE_MARQUEZ_URL", "http://localhost:5002"),
+        "api": env("PEYTO_SMOKE_API_URL", "http://127.0.0.1:8000"),
+        "serve": env("PEYTO_SMOKE_SERVE_URL", "http://127.0.0.1:8001"),
+        "console": env("PEYTO_SMOKE_CONSOLE_URL", "http://127.0.0.1:8002"),
+        "mlflow": env("PEYTO_SMOKE_MLFLOW_URL", "http://127.0.0.1:5000"),
+        "marquez": env("PEYTO_SMOKE_MARQUEZ_URL", "http://127.0.0.1:5002"),
     }
     namespace = env("PEYTO_SMOKE_LINEAGE_NAMESPACE", "forecast-platform")
     timeout = float(env("PEYTO_SMOKE_TIMEOUT", "240"))

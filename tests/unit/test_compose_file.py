@@ -89,7 +89,7 @@ def test_serve_reads_features_as_its_own_read_only_login(
     assert "@postgres:" in env["PEYTO_SERVE_DSN"]
     assert "api_role" not in " ".join(env.values())
     assert "PEYTO_API_DSN" not in env and "PEYTO_FEATURE_SOURCE" not in env
-    assert services["serve"]["ports"] == ["8001:8001"]
+    assert services["serve"]["ports"] == ["127.0.0.1:8001:8001"]
     assert services["serve"]["command"][0] == "peyto-serve"
     deps = services["serve"]["depends_on"]
     assert deps["feast-apply"]["condition"] == "service_completed_successfully"
@@ -148,7 +148,7 @@ def test_marquez_is_always_on_with_its_own_postgres_and_a_healthcheck(
     env = _env(marquez)
     assert env["POSTGRES_HOST"] == "marquez-db"  # its own server, not the platform Postgres
     assert env["POSTGRES_DB"] == "marquez"
-    assert marquez["ports"] == ["5002:5000"]  # MLflow keeps host port 5000
+    assert marquez["ports"] == ["127.0.0.1:5002:5000"]  # MLflow keeps host port 5000
     assert marquez["healthcheck"]["test"][-1].endswith("5001/healthcheck > /dev/null")
     assert marquez["depends_on"]["marquez-db"]["condition"] == "service_healthy"
     assert "healthcheck" in db
