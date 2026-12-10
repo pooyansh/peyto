@@ -273,14 +273,15 @@ def test_caddy_is_reachable_as_peyto_localhost_on_the_app_network(
     assert mounts["/etc/caddy/Caddyfile"]["read_only"] is True
 
 
-def test_caddyfile_balances_replicas_of_api_and_serve_and_checks_their_health() -> None:
+def test_caddyfile_balances_replicas_and_ejects_only_on_connection_failures() -> None:
     text = (ROOT / "deploy/caddy/Caddyfile").read_text()
     assert "dynamic a {args[0]} {args[1]}" in text
-    assert "lb_policy round_robin" in text and "health_uri /healthz" in text
-    for line in (  # failover must not depend on the active probes alone
+    assert "lb_policy round_robin" in text
+    assert "unhealthy_status" not in text  # a business 5xx must not eject a replica
+    assert "health_uri" not in text  # active probes do not apply to dynamic upstreams
+    for line in (
         "fail_duration 30s",
         "max_fails 1",
-        "unhealthy_status 5xx",
         "lb_retries 2",
         "lb_try_duration 5s",
     ):
