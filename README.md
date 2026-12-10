@@ -142,6 +142,7 @@ peyto is in **early development**: the end-to-end pipeline runs (backtest, train
 | ✅ | Scheduler and lineage | M10 |
 | 📋 | Cloud and Kubernetes deployment. AWS first, then Azure and GCP, with each compute unit deployed separately, a pluggable secrets manager and SSO, and `docker compose` kept for local runs. One config file describes a deployment, local Docker or managed cloud services, and `peyto-deploy` renders it for each target | M12 |
 | 📋 | MCP server, so assistants and agents can query forecasts and request runs through the API's own keys and roles (FastMCP is one option) | M11 |
+| 📋 | Access and governance. An SDK that reaches a running peyto with only its URL and a login, per-dataset access checked at one point for every read, and user, group and permission management with an audit of who can access what | Future |
 
 Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
 
