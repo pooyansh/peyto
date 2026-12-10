@@ -8,6 +8,12 @@ optional and starts only with `--profile serve` (see Online serving); the Marque
 (:3000) only with `--profile lineage-ui`. One image serves every peyto service; only the command
 differs.
 
+Every port that `compose.yaml` publishes is bound to the loopback address
+(`127.0.0.1:8002:8002` and so on), because the console, MLflow, Marquez and Prefect have no login
+and the api and serve are meant to sit behind a proxy. Nothing in the plain stack is reachable
+from the network. To reach it from another machine, put the cloud overlay's Caddy in front (see
+Cloud rehearsal) or change a mapping yourself and accept that the service is then open.
+
 `mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
 and `boto3`), so nothing is installed when the container starts; keep its `MLFLOW_VERSION` equal to
 the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
@@ -342,12 +348,12 @@ serve starts before the spec exists and loads the champion on its next refresh (
 from `docker compose exec api peyto-api create-key --principal NAME --roles admin`, and the
 observations are loaded by a script run in the `api` container as `feature_loader`, because
 neither Postgres publishes a host port. Set `PEYTO_SMOKE_PROJECT` and `PEYTO_SMOKE_*_URL`
-(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://localhost:5002`) to test another project or host
+(`PEYTO_SMOKE_MARQUEZ_URL` defaults to `http://127.0.0.1:5002`) to test another project or host
 ports.
 
 ## Generating secrets
 
-`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key and the scheduler's key (`pk_` plus 64 hex characters each), an empty `alert_webhook` file for the optional alert URL (never rotated), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
+`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored; the three files that Dex and oauth2-proxy read as non-root users are 0644). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key and the scheduler's key (`pk_` plus 64 hex characters each), an empty `alert_webhook` file for the optional alert URL (never rotated), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db`, `marquez-db` and `caddy` (the last also names `peyto.localhost`). For single sign-on it writes `demo_password_<user>` and `demo_hash_<user>` for the demo users `viewer`, `approver` and `admin`, and `dex_config`, the complete Dex configuration (client secret, password hashes, issuer). The issuer contains the public HTTPS port, so run `PEYTO_HTTPS_PORT=9443 uv run python scripts/make_secrets.py` (or `--https-port 9443`) after changing `PEYTO_HTTPS_PORT`; only `dex_config` is rewritten. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` and `bcrypt` packages, which are in the dev dependency group.
 
 ## Retrying a failed official predict
 
@@ -435,8 +441,8 @@ exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--
 
 `compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login
 has a password, Postgres only speaks TLS, no secret is an environment value, and the networks are
-private, and Caddy is the only way in. It is a rehearsal on one machine; SSO and MinIO are added by
-later steps.
+private, Caddy is the only way in, and the console and MLflow need a single sign-on login. It is a
+rehearsal on one machine; MinIO is added by a later step.
 
 ```sh
 uv run python scripts/make_secrets.py            # writes ./secrets (see Generating secrets)
@@ -450,6 +456,12 @@ docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
   applied by the Postgres image only when it initialises an empty volume; the dev stack's volumes
   (trust auth, no passwords) must not be reused. To keep the secrets elsewhere set
   `PEYTO_SECRETS_HOST_DIR` (default `./secrets`) for every `docker compose` command.
+- **Bind address:** Caddy publishes on `${PEYTO_BIND_ADDR:-127.0.0.1}`, so the overlay is
+  reachable from this machine only. To let other machines in, set `PEYTO_BIND_ADDR=0.0.0.0` (or a
+  specific interface address) for every `docker compose` command, and make sure the names in the
+  certificate and in the Dex issuer (`peyto.localhost`) are what your users type. This is a
+  deliberate choice: the logins are demo passwords, so do not expose the rehearsal to an untrusted
+  network.
 - **The secret files are plaintext on the host**, which is fine for a local rehearsal only. Keychain
   storage is planned (I-30). On a Linux host the files keep your uid and mode 0600, which the
   peyto image's user (uid 10001) may not be able to read (untested; Docker Desktop maps them). `chmod 0640` plus a group
@@ -501,14 +513,18 @@ sits on `edge` and on `app`, where it also answers to the name `peyto.localhost`
 |---|---|
 | `https://peyto.localhost:8443/v1/online/*` | `serve` (2 replicas) |
 | `https://peyto.localhost:8443/v1/*`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` | `api` (2 replicas) |
-| `https://peyto.localhost:8443/` (anything else) | `console` |
-| `https://peyto.localhost:5000/` | `mlflow` |
+| `https://peyto.localhost:8443/oauth2/*` | `oauth2-proxy` (login flow) |
+| `https://peyto.localhost:8443/dex/*` | `dex` (identity provider) |
+| `https://peyto.localhost:8443/` (anything else), after login | `console` |
+| `https://peyto.localhost:5000/`, after login | `mlflow` |
 
 The routing is by path on one name, because the console already owns `/` and the API and serve
 paths do not overlap (`/v1/online` is serve's). MLflow has no path prefix of its own, so it gets a
 second port instead; whether to give it `--static-prefix` is decided with the MinIO step. The host
 ports are `PEYTO_HTTPS_PORT` (default 8443) and `PEYTO_MLFLOW_PORT` (default 5000), which collides
-with the dev stack's MLflow if both run; set another port then.
+with the dev stack's MLflow if both run; set another port then. Caddy listens on the same HTTPS
+number inside the network, so `https://peyto.localhost:<port>` also works from the containers,
+which is how oauth2-proxy reaches Dex.
 
 - **Replicas:** `api` and `serve` have `deploy.replicas: 2`. Caddy resolves the service name
   through Docker DNS (`dynamic a`, refreshed every 5 s), rotates over the addresses
@@ -516,26 +532,93 @@ with the dev stack's MLflow if both run; set another port then.
   reaches `api` by the same name and gets Docker's own rotation. Every response of both apps carries
   `X-Peyto-Instance: <container hostname>`, so `curl -sI` a few times shows the spread. The
   one-shot jobs, the workers, the monitor and the scheduler stay single.
-- **TLS:** Caddy issues its own certificates (`tls internal`) for `peyto.localhost`; browsers
-  resolve `*.localhost` to the loopback address. Trust the CA with
-  `docker compose -p peyto-cloud cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt`
-  and `curl --cacert caddy-root.crt https://peyto.localhost:8443/healthz` (or `curl -k`). The CA
-  lives in the `caddy-data` volume, so it survives a restart and goes with `down -v`.
-- **Sign-in** is not there yet: the Caddyfile has marked places for `forward_auth` (the SSO
-  step). Until then the console and MLflow are open to anyone who can reach the host ports; the
-  API and serve keep their `X-API-Key` authentication.
+- **TLS:** Caddy serves a certificate for `peyto.localhost` that `make_secrets.py` signs with the
+  local CA (`secrets/ca.crt`, the same CA that signs the database certificates); browsers resolve
+  `*.localhost` to the loopback address. Trust the CA once, or pass it to curl:
+  `curl --cacert secrets/ca.crt https://peyto.localhost:8443/healthz`. oauth2-proxy gets the same
+  file as `--provider-ca-file`, because it fetches Dex's discovery document through Caddy.
+- **Sign-in:** the console and MLflow are behind oauth2-proxy (next section). The API and serve
+  are not: they keep their `X-API-Key` authentication and need no browser login.
 - **Checks:** `caddy validate` of the file is part of the step's verification
   (`docker run --rm -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.10.2-alpine
-  caddy validate --config /etc/caddy/Caddyfile`).
+  caddy validate --config /etc/caddy/Caddyfile`; the Caddyfile reads `PEYTO_HTTPS_PORT`, and the
+  certificate files must be mounted at `/run/secrets/caddy.crt` and `.key`).
 
-To check the overlay live, `uv run python scripts/cloud_check.py` starts the databases, `migrate`,
-`bootstrap-key` and `caddy` (with what it waits for) as project `peyto-cloudcheck` with throw-away
-secrets and asserts that both one-shots exit 0, that a TCP login without TLS or without a password is rejected,
-that a TLS login with the right password works, and that the local socket needs a password. It
-then talks to Caddy only (ports 18443 and 15000): the console, API, serve and MLflow answer, only
-caddy publishes ports, and repeated requests to the API and to serve each show two distinct
-`X-Peyto-Instance` values. It removes everything with `down -v`. `tests/unit/test_compose_cloud_file.py` checks the rendered
-config (no plaintext secrets, no database ports, internal networks, `_FILE` DSNs everywhere).
+### Single sign-on (Dex and oauth2-proxy)
+
+The console and MLflow sit behind a login. Caddy's `forward_auth` asks `oauth2-proxy` about every
+request to them; a 401 becomes a redirect to `/oauth2/start`, which sends the browser to Dex.
+
+- **Dex** (`ghcr.io/dexidp/dex:v2.46.1`) is the identity provider, with in-memory storage, one
+  static client (`peyto`) and static users. Since v2.46 a static password carries `groups`, which
+  Dex puts in the ID token when the client asks for the `groups` scope. The whole configuration is
+  the secret `dex_config`, written by `make_secrets.py`. Dex restarts with empty sessions, so
+  everyone signs in again after a restart.
+- **oauth2-proxy** (`quay.io/oauth2-proxy/oauth2-proxy:v7.15.6`) runs in auth-only mode with
+  `--reverse-proxy`, `--set-xauthrequest`, `--cookie-secure`, `--provider-ca-file` and the issuer
+  `https://peyto.localhost:<port>/dex`. `--approval-prompt=auto` replaces its default `force`, which
+  would make Dex ask for consent on every login. The client and cookie secrets are read from
+  `/run/secrets` by `--client-secret-file` and `--cookie-secret-file`; no secret is an environment
+  value or a command argument.
+- **Caddy** removes any `X-Auth-Request-*` header from the client request, calls
+  `oauth2-proxy:4180/oauth2/auth`, and copies the user, email and groups from its answer to the
+  request for the console. The console trusts them because `PEYTO_CONSOLE_AUTH=proxy` is set in
+  the overlay and nothing else can reach it (docs/console.md, Trusted proxy).
+- **One login for both sites:** the session cookie belongs to `peyto.localhost` and cookies ignore
+  ports, so a login at `:8443` also opens MLflow at `:5000`. MLflow redirects to the login on
+  `:8443` and comes back to its own port.
+
+Demo users (written by `make_secrets.py`; the passwords are in `secrets/demo_password_<user>`
+and are for the rehearsal only):
+
+| User (email) | Group | Console role |
+| --- | --- | --- |
+| `viewer@peyto.localhost` | `peyto-viewer` | viewer |
+| `approver@peyto.localhost` | `peyto-approver` | approver |
+| `admin@peyto.localhost` | `peyto-admin` | admin |
+
+To log in, trust `secrets/ca.crt` in your browser (or accept the warning), open
+`https://peyto.localhost:8443/`, enter the email and the password from the file, for example
+`cat secrets/demo_password_admin`. The console header then shows the user and the role. To log out, open
+`https://peyto.localhost:8443/oauth2/sign_out`, which ends the oauth2-proxy session.
+
+To add a user, append an entry to `staticPasswords` in `secrets/dex_config` and restart Dex
+(`docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml restart dex`):
+
+```yaml
+  - email: "grace@peyto.localhost"
+    username: "grace"
+    userID: "peyto-demo-grace"
+    hash: "<bcrypt hash>"
+    groups: ["peyto-approver"]
+```
+
+Create the hash with `htpasswd -bnBC 10 "" 'the-password' | tr -d ':\n'` or with
+`uv run python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt(10)).decode())"`.
+Re-running `make_secrets.py` keeps the file unless the issuer port changes, and then rewrites it
+from the three demo users, so keep extra users in a copy. Group names that differ from the
+defaults need `PEYTO_CONSOLE_VIEWER_GROUPS`, `..._APPROVER_GROUPS` and `..._ADMIN_GROUPS` on the
+console service. For a real identity provider, replace Dex's static users with a connector
+(`oidc`, `ldap`, `github` and so on) or point `--oidc-issuer-url` at your provider and keep the
+`groups` claim.
+
+### Live check
+
+`uv run python scripts/cloud_check.py` starts the databases, `migrate`, `bootstrap-key`, `caddy`,
+`dex` and `oauth2-proxy` (with what they wait for) as project `peyto-cloudcheck` with throw-away
+secrets and asserts that both one-shots exit 0, that a TCP login without TLS or without a password
+is rejected, that a TLS login with the right password works, and that the local socket needs a
+password. It then talks to Caddy only (ports 18443 and 15000, with `secrets/ca.crt` as the trust
+root). Only caddy publishes ports, and only on 127.0.0.1. The API and serve answer without SSO,
+and repeated requests to them each show two distinct `X-Peyto-Instance` values. An unauthenticated
+request to the console or MLflow is redirected to `/oauth2/start` and on to Dex. A scripted login
+(Dex's form, with a session that follows the redirects) reaches the console as the viewer, the
+approver and the admin, each with its own role. Forged `X-Auth-Request-*` headers change nothing,
+and the same login opens MLflow. No secret appears in the Dex and oauth2-proxy command,
+environment or logs. The script removes everything with `down -v`.
+`tests/unit/test_compose_cloud_file.py` checks the rendered config (no plaintext secrets, no
+database ports, internal networks, `_FILE` DSNs everywhere, the SSO flags) and
+`tests/unit/test_compose_port_binding.py` that every published port names a host address.
 
 ## Production
 

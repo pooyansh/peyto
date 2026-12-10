@@ -25,7 +25,22 @@ queue client); a negative value means the next claim will reap it.
 
 When no DSN is given, or Postgres is unreachable, pages show a banner instead of failing.
 
-## Run
+## Ways in
+
+The console has no login of its own. Choose one of three setups, depending on who can reach the
+machine.
+
+| Setup | Address | Who can reach it | Sign-in |
+| --- | --- | --- | --- |
+| Direct run | `http://127.0.0.1:8002` | This machine | None |
+| Local compose (`docker compose up`) | `http://127.0.0.1:8002` | This machine | None |
+| Cloud overlay (`compose.cloud.yaml`) | `https://peyto.localhost:8443` through Caddy | Whoever can reach Caddy's port | SSO through Dex and oauth2-proxy |
+
+Whenever the console is exposed beyond one machine, put it behind Caddy with SSO as the overlay
+does. Binding it to another interface without a proxy gives every reader the database contents
+the console shows.
+
+### Direct run
 
 ```
 uv sync --extra console
@@ -33,8 +48,53 @@ uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app
 ```
 
 Defaults: `127.0.0.1:8002`. Options: `--host`, `--port`, `--dsn`; environment: `PEYTO_CONSOLE_DSN`,
-`PEYTO_CONSOLE_HOST`, `PEYTO_CONSOLE_PORT`. The console has no authentication; keep it on
-localhost or behind your own access proxy.
+`PEYTO_CONSOLE_HOST`, `PEYTO_CONSOLE_PORT`.
+
+### Local compose
+
+`docker compose up` publishes the console as `127.0.0.1:8002:8002`, like every other published
+port in `compose.yaml`, so it is not reachable from the network. Change the mapping on purpose
+if you need otherwise.
+
+### Cloud overlay with SSO
+
+In the overlay the console publishes nothing. Caddy asks oauth2-proxy about every request, sends
+unauthenticated browsers to the Dex login (`https://peyto.localhost:8443/dex`) and forwards the
+signed-in user to the console in headers. The login steps, demo users and how to add a user are
+in [deploy.md](deploy.md#single-sign-on-dex-and-oauth2-proxy).
+
+## Roles from SSO groups
+
+`PEYTO_CONSOLE_AUTH` decides whether the console trusts those headers.
+
+| Value | Behaviour |
+| --- | --- |
+| `none` (default) | The headers are ignored and no one is signed in. This is the behaviour of a direct run and of local compose. |
+| `proxy` | The console reads `X-Auth-Request-User`, `X-Auth-Request-Email` and `X-Auth-Request-Groups`. A request without a user gets 401, and a user whose groups grant no role gets 403. `/healthz` stays open for container probes. |
+
+Groups map to roles, and the highest matching role wins.
+
+| Role | Environment variable | Default group |
+| --- | --- | --- |
+| viewer | `PEYTO_CONSOLE_VIEWER_GROUPS` | `peyto-viewer` |
+| approver | `PEYTO_CONSOLE_APPROVER_GROUPS` | `peyto-approver` |
+| admin | `PEYTO_CONSOLE_ADMIN_GROUPS` | `peyto-admin` |
+
+Each variable takes a comma-separated list, so one role can come from several groups of your
+identity provider. The header comes from oauth2-proxy, which reads the `groups` claim of the ID
+token. The signed-in user and role are shown in the page header.
+
+The console is read-only, so every role sees the same pages. The approver and admin roles exist
+for the actions that will need them later; the mapping and the 401 and 403 answers are already in
+place.
+
+### Trusted proxy
+
+Header authentication is only safe when no client can set the headers itself. In the overlay that
+holds for two reasons. The console sits on an internal network with no published port, so Caddy
+is the only way to it. Caddy also removes any client-supplied `X-Auth-Request-*` header and then
+sets them from oauth2-proxy's answer. If you run `PEYTO_CONSOLE_AUTH=proxy` elsewhere, keep both
+properties, or anyone who can reach the console can claim the admin role.
 
 The console is optional: `import peyto` never imports it, and the extra adds `fastapi`,
 `uvicorn`, `jinja2` and `psycopg`.

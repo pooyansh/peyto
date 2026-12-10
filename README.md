@@ -166,7 +166,7 @@ The compose file starts Postgres, the feature-store Postgres, MLflow, the migrat
 docker compose up --build
 ```
 
-See [docs/deploy.md](docs/deploy.md) for migrations, the DSN each service uses and production notes.
+Every published port (api, serve, console, MLflow, Marquez, Prefect) is bound to `127.0.0.1` only, so the stack is not reachable from the network. [docs/deploy.md](docs/deploy.md) describes the cloud overlay, which puts Caddy and single sign-on in front of the console and MLflow, and covers migrations, the DSN each service uses and production notes.
 
 ### Watch it work: the web console
 
@@ -183,7 +183,7 @@ uv sync --extra console
 uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app   # http://127.0.0.1:8002
 ```
 
-The time playground works without a database. See [docs/console.md](docs/console.md).
+The time playground works without a database. The console has no login of its own; [docs/console.md](docs/console.md) explains how to run it and how the cloud overlay adds sign-in.
 
 ### Write a model plugin
 
