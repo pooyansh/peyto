@@ -8,8 +8,12 @@ One file per secret is written into the output directory (mode 0600, directory 0
 Postgres superuser and per-role passwords, one DSN per service login (``sslmode=require``), the
 bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, MinIO credentials
 (plus an AWS shared-credentials file for boto3), a local CA and a server certificate per
-database. Existing files are kept unless ``--force`` is given; missing files are filled in and the
-DSN files are rebuilt from the stored passwords. Only file names are printed, never values.
+database and for Caddy. For the SSO of the cloud rehearsal it also writes three demo users
+(viewer, approver, admin): plaintext passwords in ``demo_password_<user>`` (rehearsal only), their
+bcrypt hashes, and the complete Dex configuration ``dex_config``, whose issuer and redirect URL
+carry the public HTTPS port (``--https-port`` or ``PEYTO_HTTPS_PORT``, default 8443). Existing
+files are kept unless ``--force`` is given; missing files are filled in and the derived files are
+rebuilt from the stored values. Only file names are printed, never values.
 """
 
 from __future__ import annotations
@@ -18,12 +22,14 @@ import argparse
 import base64
 import datetime as dt
 import ipaddress
+import json
 import os
 import secrets
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import quote
 
+import bcrypt
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -32,6 +38,7 @@ from cryptography.x509.oid import NameOID
 __all__ = [
     "APP_ROLES",
     "DB_SERVICES",
+    "DEMO_USERS",
     "DSN_FILES",
     "FEATURE_ROLES",
     "main",
@@ -99,16 +106,37 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 MINIO_USER = "peyto-minio"
 
+# SSO of the cloud rehearsal: the public name Caddy serves, the Dex client, and the demo users
+# (name, identity-provider group). The group names are the defaults of the console's role mapping.
+PUBLIC_HOST = "peyto.localhost"
+DEFAULT_HTTPS_PORT = 8443
+OIDC_CLIENT_ID = "peyto"
+DEMO_USERS = (
+    ("viewer", "peyto-viewer"),
+    ("approver", "peyto-approver"),
+    ("admin", "peyto-admin"),
+)
+DEMO_PASSWORD_BYTES = 16
+BCRYPT_ROUNDS = 10
+# Files read by services that run as a non-root user (dex, oauth2-proxy). Compose gives a secret
+# the host file's mode, so these stay world-readable inside the 0700 secrets directory.
+CONTAINER_READABLE = ("oauth2_proxy_cookie_secret", "dex_client_secret", "dex_config")
+SHARED_MODE = 0o644
 
-def _write(path: Path, data: bytes | str) -> None:
-    """Atomically write ``data`` to ``path`` with mode 0600."""
+
+def _write(path: Path, data: bytes | str, mode: int = FILE_MODE) -> None:
+    """Atomically write ``data`` to ``path`` with ``mode`` (0600 unless told otherwise)."""
     raw = data.encode() if isinstance(data, str) else data
     tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "wb") as handle:
         handle.write(raw)
-    tmp.chmod(FILE_MODE)
+    tmp.chmod(mode)
     os.replace(tmp, path)
+
+
+def _mode_of(name: str) -> int:
+    return SHARED_MODE if name in CONTAINER_READABLE else FILE_MODE
 
 
 class _Generator:
@@ -126,8 +154,9 @@ class _Generator:
         """Write a secret unless it exists (or ``--force`` rotates it)."""
         path = self.path(name)
         if path.exists() and not self.force:
+            path.chmod(_mode_of(name))  # secrets made before the mode rule keep their value
             return
-        _write(path, value)
+        _write(path, value, _mode_of(name))
         self.report.append(f"wrote {name}")
 
     def read(self, name: str) -> str:
@@ -138,7 +167,7 @@ class _Generator:
         path = self.path(name)
         if path.exists() and path.read_text() == content:
             return
-        _write(path, content)
+        _write(path, content, _mode_of(name))
         self.report.append(f"wrote {name}")
 
 
@@ -197,15 +226,17 @@ def _make_ca() -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
 
 
 def _make_server_cert(
-    service: str, ca_key: ec.EllipticCurvePrivateKey, ca_cert: x509.Certificate
+    service: str,
+    ca_key: ec.EllipticCurvePrivateKey,
+    ca_cert: x509.Certificate,
+    extra_names: Sequence[str] = (),
 ) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
     key = _new_key()
     now = dt.datetime.now(dt.UTC)
     sans: list[x509.GeneralName] = [
-        x509.DNSName(service),
-        x509.DNSName("localhost"),
-        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+        x509.DNSName(name) for name in dict.fromkeys([service, *extra_names, "localhost"])
     ]
+    sans.append(x509.IPAddress(ipaddress.ip_address("127.0.0.1")))
     cert = (
         x509.CertificateBuilder()
         .subject_name(_name(service))
@@ -238,23 +269,72 @@ def _write_tls(gen: _Generator) -> None:
         if not isinstance(loaded, ec.EllipticCurvePrivateKey):
             raise TypeError(f"{ca_key_name} is not an EC private key")
         ca_key = loaded
-    for service in DB_SERVICES:
+    # Caddy's certificate for the public name, signed by the same CA (oauth2-proxy trusts ca.crt).
+    leaves: dict[str, tuple[str, ...]] = {s: () for s in DB_SERVICES}
+    leaves["caddy"] = (PUBLIC_HOST,)
+    for service, names in leaves.items():
         crt, key_name = f"{service}.crt", f"{service}.key"
         complete = gen.path(crt).exists() and gen.path(key_name).exists()
         if complete and not ca_rebuilt and not gen.force:
             continue
-        key, cert = _make_server_cert(service, ca_key, ca_cert)
+        key, cert = _make_server_cert(service, ca_key, ca_cert, names)
         _write(gen.path(key_name), _key_pem(key))
         _write(gen.path(crt), cert.public_bytes(serialization.Encoding.PEM))
         gen.report.extend([f"wrote {key_name}", f"wrote {crt}"])
 
 
-def make_secrets(out: Path, force: bool = False) -> list[str]:
+def _demo_hash(gen: _Generator, user: str) -> str:
+    """The bcrypt hash of a demo user's password; kept while it still matches the password."""
+    password = gen.read(f"demo_password_{user}").encode()
+    name = f"demo_hash_{user}"
+    path = gen.path(name)
+    if path.exists() and bcrypt.checkpw(password, path.read_bytes().strip()):
+        return path.read_text().strip()
+    hashed = bcrypt.hashpw(password, bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode()
+    _write(path, hashed)
+    gen.report.append(f"wrote {name}")
+    return hashed
+
+
+def _dex_config(gen: _Generator, https_port: int) -> str:
+    """Static Dex configuration: one OIDC client for oauth2-proxy and the demo users.
+
+    JSON scalars are valid YAML, so ``json.dumps`` quotes every value (bcrypt hashes hold ``$``).
+    """
+    origin = f"https://{PUBLIC_HOST}:{https_port}"
+    users = []
+    for user, group in DEMO_USERS:
+        users.append(
+            f"  - email: {json.dumps(f'{user}@{PUBLIC_HOST}')}\n"
+            f"    username: {json.dumps(user)}\n"
+            f"    userID: {json.dumps(f'peyto-demo-{user}')}\n"
+            f"    hash: {json.dumps(_demo_hash(gen, user))}\n"
+            f"    groups: [{json.dumps(group)}]\n"
+        )
+    return (
+        "# Generated by scripts/make_secrets.py. Holds the client secret and the password hashes.\n"
+        f"issuer: {json.dumps(f'{origin}/dex')}\n"
+        "storage:\n  type: memory\n"
+        "web:\n  http: 0.0.0.0:5556\n"
+        "telemetry:\n  http: 0.0.0.0:5558\n"
+        "oauth2:\n  skipApprovalScreen: true\n"
+        "enablePasswordDB: true\n"
+        "staticClients:\n"
+        f"  - id: {json.dumps(OIDC_CLIENT_ID)}\n"
+        f"    name: {json.dumps(OIDC_CLIENT_ID)}\n"
+        f"    secret: {json.dumps(gen.read('dex_client_secret'))}\n"
+        f"    redirectURIs: [{json.dumps(f'{origin}/oauth2/callback')}]\n"
+        "staticPasswords:\n" + "".join(users)
+    )
+
+
+def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS_PORT) -> list[str]:
     """Create or complete the secrets directory.
 
     Args:
         out: Target directory (created with mode 0700).
         force: Rotate every secret and certificate instead of keeping existing files.
+        https_port: Public HTTPS port of Caddy; part of the Dex issuer and redirect URL.
 
     Returns:
         Report lines naming the files written (never their contents).
@@ -279,6 +359,8 @@ def make_secrets(out: Path, force: bool = False) -> list[str]:
         base64.urlsafe_b64encode(secrets.token_bytes(SECRET_BYTES)).decode(),
     )
     gen.secret("dex_client_secret", secrets.token_urlsafe(SECRET_BYTES))
+    for user, _ in DEMO_USERS:
+        gen.secret(f"demo_password_{user}", secrets.token_urlsafe(DEMO_PASSWORD_BYTES))
     gen.secret("minio_root_user", MINIO_USER)
     gen.secret("minio_root_password", secrets.token_urlsafe(SECRET_BYTES))
 
@@ -292,6 +374,8 @@ def make_secrets(out: Path, force: bool = False) -> list[str]:
         f"aws_secret_access_key = {gen.read('minio_root_password')}\n",
     )
 
+    gen.derived("dex_config", _dex_config(gen, https_port))
+
     _write_tls(gen)
     return gen.report
 
@@ -301,8 +385,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--out", type=Path, default=Path("secrets"), help="output directory")
     parser.add_argument("--force", action="store_true", help="rotate existing secrets")
+    parser.add_argument(
+        "--https-port",
+        type=int,
+        default=int(os.environ.get("PEYTO_HTTPS_PORT", DEFAULT_HTTPS_PORT)),
+        help="public HTTPS port of Caddy (default: $PEYTO_HTTPS_PORT or 8443)",
+    )
     args = parser.parse_args(argv)
-    report = make_secrets(args.out, force=args.force)
+    report = make_secrets(args.out, force=args.force, https_port=args.https_port)
     for line in report:
         print(line)
     print(f"{len(report)} file(s) written in {args.out}")

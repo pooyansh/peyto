@@ -7,9 +7,12 @@ import re
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import bcrypt
 import pytest
+import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -106,7 +109,60 @@ def test_server_certificate_verifies_against_ca_with_service_sans(out: Path, ser
 def test_files_are_0600_and_directory_is_0700(out: Path) -> None:
     assert stat.S_IMODE(out.stat().st_mode) == 0o700
     for path in out.iterdir():
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+        wanted = 0o644 if path.name in ms.CONTAINER_READABLE else 0o600
+        assert stat.S_IMODE(path.stat().st_mode) == wanted, path.name
+
+
+def test_only_the_files_read_by_non_root_containers_are_group_readable() -> None:
+    assert set(ms.CONTAINER_READABLE) == {
+        "oauth2_proxy_cookie_secret",
+        "dex_client_secret",
+        "dex_config",
+    }
+
+
+def _dex(out: Path) -> dict[str, Any]:
+    loaded = yaml.safe_load((out / "dex_config").read_text())
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def test_dex_config_has_one_client_and_a_demo_user_per_role(out: Path) -> None:
+    config = _dex(out)
+    assert config["issuer"] == "https://peyto.localhost:8443/dex"
+    (client,) = config["staticClients"]
+    assert client["secret"] == (out / "dex_client_secret").read_text()
+    assert client["redirectURIs"] == ["https://peyto.localhost:8443/oauth2/callback"]
+    users = {u["username"]: u for u in config["staticPasswords"]}
+    assert {n: u["groups"] for n, u in users.items()} == {
+        "viewer": ["peyto-viewer"],
+        "approver": ["peyto-approver"],
+        "admin": ["peyto-admin"],
+    }
+    for name, user in users.items():
+        password = (out / f"demo_password_{name}").read_text().encode()
+        assert bcrypt.checkpw(password, user["hash"].encode())
+        assert user["email"] == f"{name}@peyto.localhost"
+
+
+def test_dex_issuer_follows_the_public_port_and_hashes_stay_stable(out: Path) -> None:
+    hashes = {u["username"]: u["hash"] for u in _dex(out)["staticPasswords"]}
+    report = ms.make_secrets(out, https_port=18443)
+    assert report == ["wrote dex_config"]
+    config = _dex(out)
+    assert config["issuer"] == "https://peyto.localhost:18443/dex"
+    assert config["staticClients"][0]["redirectURIs"] == [
+        "https://peyto.localhost:18443/oauth2/callback"
+    ]
+    assert {u["username"]: u["hash"] for u in config["staticPasswords"]} == hashes
+
+
+def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(out: Path) -> None:
+    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+    cert = x509.load_pem_x509_certificate((out / "caddy.crt").read_bytes())
+    cert.verify_directly_issued_by(ca)
+    sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert "peyto.localhost" in sans.get_values_for_type(x509.DNSName)
 
 
 def test_second_run_changes_nothing(out: Path) -> None:

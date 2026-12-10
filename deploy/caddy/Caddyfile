@@ -1,11 +1,19 @@
 # Front door of the cloud rehearsal (compose.cloud.yaml). Caddy is the only service with host
 # ports; everything else sits on the internal `app` network.
 #
-#   https://peyto.localhost:8443   console, api (/v1/*, /healthz, /docs) and serve (/v1/online/*)
-#   https://peyto.localhost:5000   MLflow
+#   https://peyto.localhost:8443   console (SSO), api (/v1/*, /healthz, /docs) and serve
+#                                  (/v1/online/*), both with X-API-Key auth and no SSO,
+#                                  plus /oauth2/* (oauth2-proxy) and /dex/* (Dex)
+#   https://peyto.localhost:5000   MLflow (SSO)
 #
-# TLS comes from Caddy's own CA (`tls internal`); trust /data/caddy/pki/authorities/local/root.crt
-# (docs/deploy.md). Inside the `app` network the same names work (alias peyto.localhost).
+# The HTTPS port is PEYTO_HTTPS_PORT (compose publishes it on the same number, so the name
+# peyto.localhost:<port> also works from inside the `app` network, where oauth2-proxy reaches
+# Dex's issuer URL). TLS uses a certificate for peyto.localhost that scripts/make_secrets.py signs
+# with the local CA (secrets/ca.crt): trust that file (docs/deploy.md).
+#
+# SSO: the console and MLflow sit behind oauth2-proxy (forward_auth). It answers 202 with the
+# user's identity or 401, and a 401 sends the browser to the login. The identity headers are
+# removed from the client's request first and are only ever set from the proxy's answer.
 
 # One service name, many replicas. The `a` lookup resolves every replica's address (refreshed
 # every 5 s) and requests rotate over them. Failover does not rely on the active `health_*`
@@ -31,12 +39,35 @@
 	}
 }
 
-peyto.localhost {
-	tls internal
+# Sign-in gate for the console and MLflow. The argument is the login origin (the main site), so
+# MLflow on its own port redirects to the same login and the return address stays on its port.
+# The session cookie is host-only, and cookies ignore ports, so one login serves both.
+(sso) {
+	route {
+		request_header -X-Auth-Request-User
+		request_header -X-Auth-Request-Email
+		request_header -X-Auth-Request-Groups
+		forward_auth oauth2-proxy:4180 {
+			uri /oauth2/auth
+			copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				redir * {args[0]}/oauth2/start?rd={scheme}://{http.request.hostport}{uri} 302
+			}
+		}
+	}
+}
 
-	# TODO(8b): forward_auth to oauth2-proxy goes here, before the handlers below, for the
-	# console and mlflow only (the api and serve keep their X-API-Key authentication):
-	#   forward_auth oauth2-proxy:4180 { uri /oauth2/auth ... }
+peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
+	tls /run/secrets/caddy.crt /run/secrets/caddy.key
+
+	handle /oauth2/* {
+		reverse_proxy oauth2-proxy:4180
+	}
+
+	handle /dex/* {
+		reverse_proxy dex:5556
+	}
 
 	handle /v1/online/* {
 		import replicas serve 8001
@@ -51,17 +82,21 @@ peyto.localhost {
 		import replicas api 8000
 	}
 
-	# Everything else is the console (single replica).
+	# Everything else is the console (single replica), behind the sign-in.
 	handle {
+		import sso https://peyto.localhost:{$PEYTO_HTTPS_PORT:8443}
 		reverse_proxy console:8002
 	}
 }
 
 # MLflow has no path prefix of its own (--static-prefix is a 8c decision), so it gets a port.
 peyto.localhost:5000 {
-	tls internal
+	tls /run/secrets/caddy.crt /run/secrets/caddy.key
 
-	# TODO(8b): the same forward_auth as above.
+	import sso https://peyto.localhost:{$PEYTO_HTTPS_PORT:8443}
 
-	reverse_proxy mlflow:5000
+	# MLflow validates the Host header against its allow list; the public port varies.
+	reverse_proxy mlflow:5000 {
+		header_up Host mlflow:5000
+	}
 }

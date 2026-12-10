@@ -31,7 +31,7 @@ PEYTO_DSN_SERVICES = {
     "bootstrap-key": "PEYTO_MIGRATE_APP_DSN_FILE",
 }
 SECRET_NAME_RE = re.compile(r"(DSN|PASSWORD|_PW|SECRET|WEBHOOK|_KEY)(_FILE)?$")
-FRONT_DOOR_PORTS = {443, 5000}  # caddy: the apps and MLflow
+FRONT_DOOR_PORTS = {8443, 5000}  # caddy: the apps and MLflow (HTTPS port is the same inside)
 REPLICATED = ("api", "serve")
 # Who may read which feature-store login, and nobody else.
 FEAST_PASSWORDS = {
@@ -253,7 +253,7 @@ def test_caddyfile_balances_replicas_of_api_and_serve_and_checks_their_health() 
         assert line in text
     assert "import replicas api 8000" in text and "import replicas serve 8001" in text
     assert text.index("/v1/online/*") < text.index("handle /v1/*")  # the specific route first
-    assert "TODO(8b)" in text and "forward_auth" in text
+    assert "TODO" not in text
 
 
 def test_app_and_data_networks_are_internal_and_edge_is_not(
@@ -355,3 +355,73 @@ def test_every_declared_secret_file_exists_in_the_generated_directory(
 def test_the_overlay_renders_without_the_prefect_profile_too(secrets_dir: Path) -> None:
     _, plain = _render(secrets_dir)
     assert "prefect-scheduler" not in plain["services"]
+
+
+def test_caddy_serves_a_certificate_from_the_local_ca_and_knows_its_public_port(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    caddy = services["caddy"]
+    assert {"caddy.crt", "caddy.key"} <= _secrets(caddy)
+    assert "ca.key" not in _secrets(caddy)
+    assert caddy["environment"]["PEYTO_HTTPS_PORT"] == "8443"
+    ports = {(p["published"], p["target"]) for p in caddy["ports"]}
+    assert ports == {("8443", 8443), ("5000", 5000)}  # same number inside: dex's issuer URL
+
+
+def test_dex_and_oauth2_proxy_are_pinned_and_only_on_the_app_network(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in ("dex", "oauth2-proxy"):
+        service = services[name]
+        assert set(service["networks"]) == {"app"}, name
+        assert not service.get("ports"), name
+        assert re.search(r":v\d+\.\d+\.\d+$", service["image"]), service["image"]
+    assert _secrets(services["dex"]) == {"dex_config"}
+    assert _secrets(services["oauth2-proxy"]) == {
+        "ca.crt",
+        "dex_client_secret",
+        "oauth2_proxy_cookie_secret",
+    }
+
+
+def test_oauth2_proxy_reads_its_secrets_from_files_and_trusts_the_proxy_chain(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    proxy = services["oauth2-proxy"]
+    flags = " ".join(proxy["command"])
+    for wanted in (
+        "--client-secret-file=/run/secrets/dex_client_secret",
+        "--cookie-secret-file=/run/secrets/oauth2_proxy_cookie_secret",
+        "--provider-ca-file=/run/secrets/ca.crt",
+        "--oidc-issuer-url=https://peyto.localhost:8443/dex",
+        "--cookie-secure=true",
+        "--reverse-proxy=true",
+        "--set-xauthrequest=true",
+    ):
+        assert wanted in flags, wanted
+    assert "--client-secret=" not in flags and "--cookie-secret=" not in flags
+    assert not proxy.get("environment")
+
+
+def test_the_console_trusts_proxy_headers_and_nothing_else_does(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    assert services["console"]["environment"]["PEYTO_CONSOLE_AUTH"] == "proxy"
+    for name, service in services.items():
+        if name != "console":
+            assert "PEYTO_CONSOLE_AUTH" not in service.get("environment", {}), name
+
+
+def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_headers() -> None:
+    text = (ROOT / "deploy/caddy/Caddyfile").read_text()
+    for header in ("User", "Email", "Groups"):
+        assert f"request_header -X-Auth-Request-{header}" in text
+    assert text.index("request_header -X-Auth-Request-User") < text.index(
+        "forward_auth oauth2-proxy"
+    )
+    assert "copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups" in text
+    assert "handle /oauth2/*" in text and "handle /dex/*" in text
+    assert "/oauth2/start?rd=" in text and "status 401" in text
+    assert text.count("import sso") == 2  # the console's catch-all handle and the MLflow site
+    api_part = text[text.index("handle /v1/online/*") : text.index("# Everything else")]
+    assert "sso" not in api_part  # api and serve keep their X-API-Key authentication

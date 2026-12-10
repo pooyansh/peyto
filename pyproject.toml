@@ -101,6 +101,7 @@ dev = [
     "openlineage-python==1.55.0",
     "jsonschema>=4.26.0",
     "prefect==3.9.6",
+    "bcrypt>=5.1.0",
 ]
 
 [build-system]

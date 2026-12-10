@@ -13,7 +13,9 @@
 #   * no database publishes a port
 #   * caddy (deploy/caddy/Caddyfile) is the only service with host ports; api and serve run two
 #     replicas each behind it
-# Still to come in later steps: SSO (8b), MinIO artifacts (8c).
+#   * SSO: dex and oauth2-proxy sit behind caddy; the console and MLflow need a login
+#   * published ports bind to ${PEYTO_BIND_ADDR:-127.0.0.1}
+# Still to come in a later step: MinIO artifacts (8c).
 #
 # Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of make_secrets.py).
 
@@ -258,6 +260,10 @@ services:
     environment:
       PEYTO_CONSOLE_DSN: !reset null
       PEYTO_CONSOLE_DSN_FILE: /run/secrets/dsn_console
+      # Trust the identity headers Caddy sets from oauth2-proxy's answer: only Caddy can reach
+      # the console (no published port, internal network). Group names: the defaults
+      # peyto-viewer, peyto-approver, peyto-admin (PEYTO_CONSOLE_*_GROUPS, docs/console.md).
+      PEYTO_CONSOLE_AUTH: proxy
     ports: !reset []
     networks: [data, app]
     secrets: [dsn_console]
@@ -279,21 +285,80 @@ services:
   caddy:
     image: caddy:2.10.2-alpine
     restart: unless-stopped
+    environment:
+      PEYTO_HTTPS_PORT: ${PEYTO_HTTPS_PORT:-8443}  # the site address in the Caddyfile
     ports:
-      - "${PEYTO_HTTPS_PORT:-8443}:443"  # https://peyto.localhost:8443
-      - "${PEYTO_MLFLOW_PORT:-5000}:5000"  # MLflow, https://peyto.localhost:5000
+      # Same number inside and out: oauth2-proxy reaches Dex's issuer URL through the alias.
+      # Loopback unless PEYTO_BIND_ADDR says otherwise (a deliberate choice, docs/deploy.md).
+      - "${PEYTO_BIND_ADDR:-127.0.0.1}:${PEYTO_HTTPS_PORT:-8443}:${PEYTO_HTTPS_PORT:-8443}"
+      - "${PEYTO_BIND_ADDR:-127.0.0.1}:${PEYTO_MLFLOW_PORT:-5000}:5000"  # MLflow
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data  # the internal CA and its certificates survive a recreate
+      - caddy-data:/data  # Caddy's own state (autosaved config, locks) survives a recreate
     networks:
       edge: {}
       app:
         aliases: [peyto.localhost]
+    secrets: [caddy.crt, caddy.key]
     depends_on:
       api: {condition: service_healthy}
       serve: {condition: service_healthy}
       console: {condition: service_healthy}
       mlflow: {condition: service_healthy}
+
+  # --- Single sign-on ----------------------------------------------------------------------
+  # Dex is the identity provider (static users and one static client, memory storage), reached
+  # by browsers and by oauth2-proxy at the same URL, https://peyto.localhost:<port>/dex, through
+  # Caddy. Its whole configuration, with the client secret and the password hashes, is the
+  # secret `dex_config` (scripts/make_secrets.py). DEX_EXPAND_ENV=false keeps Dex from
+  # expanding the `$` in bcrypt hashes.
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1
+    restart: unless-stopped
+    entrypoint: ["dex"]
+    command: ["serve", "/run/secrets/dex_config"]
+    environment:
+      DEX_EXPAND_ENV: "false"
+    networks: [app]
+    secrets: [dex_config]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:5558/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Auth-only mode: Caddy asks /oauth2/auth for every console and MLflow request, and the
+  # browser is sent through /oauth2/start and /oauth2/callback. The client and cookie secrets are
+  # read from files by flag (never an env value or an argument). The provider CA file is the
+  # local CA that signed Caddy's certificate. No upstream: it only answers 202, 401 and redirects.
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+    restart: unless-stopped
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}/dex
+      - --provider-ca-file=/run/secrets/ca.crt
+      - --client-id=peyto
+      - --client-secret-file=/run/secrets/dex_client_secret
+      - --cookie-secret-file=/run/secrets/oauth2_proxy_cookie_secret
+      - --cookie-name=_peyto_sso
+      - --cookie-secure=true
+      - --redirect-url=https://peyto.localhost:${PEYTO_HTTPS_PORT:-8443}/oauth2/callback
+      - --whitelist-domain=peyto.localhost:*
+      - --scope=openid email profile groups
+      - --oidc-groups-claim=groups
+      - --email-domain=*
+      - --reverse-proxy=true
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --approval-prompt=auto  # the default `force` makes Dex ask for consent on every login
+      - --upstream=static://202
+      - --http-address=0.0.0.0:4180
+    networks: [app]
+    secrets: [ca.crt, dex_client_secret, oauth2_proxy_cookie_secret]
+    depends_on:
+      dex: {condition: service_healthy}
+      caddy: {condition: service_started}  # the issuer URL goes through Caddy
 
   # --- Optional Prefect profile ------------------------------------------------------------
   prefect-server:
@@ -326,6 +391,14 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/bootstrap_admin_key
   ca.crt:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/ca.crt
+  caddy.crt:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.crt
+  caddy.key:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.key
+  dex_client_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dex_client_secret
+  dex_config:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dex_config
   dsn_api:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dsn_api
   dsn_console:
@@ -358,6 +431,8 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.key
   marquez_db_password:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez_db_password
+  oauth2_proxy_cookie_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/oauth2_proxy_cookie_secret
   postgres.crt:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/postgres.crt
   postgres.key:

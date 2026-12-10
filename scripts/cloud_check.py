@@ -10,10 +10,14 @@ Checks: (a) migrate and bootstrap-key exit 0; (b) a TCP login without TLS is rej
 the right password; (c) a TCP login without a password is rejected; (d) ``sslmode=require`` with
 the right password works for api_role (and a wrong password fails); (e) the local socket needs a
 password for roles other than ``postgres``; (f) both API keys were registered; (g) only caddy
-publishes host ports; (h) through caddy alone (HTTPS with its internal CA, on ports 18443 and
-15000 so a dev stack does not clash) the console, the API, serve and MLflow answer, and repeated
-requests to the API and to serve each show two distinct ``X-Peyto-Instance`` values; (i) with
-one replica of each killed, every request still succeeds and only the survivor answers.
+publishes host ports, on 127.0.0.1; (h) through caddy alone (HTTPS with the local CA ``ca.crt``,
+on ports 18443 and 15000 so a dev stack does not clash) the console and MLflow redirect to the
+login, the API and serve answer without SSO, and repeated requests to the API and to serve each
+show two distinct ``X-Peyto-Instance`` values; (i) with one replica of each killed, every request
+still succeeds and only the survivor answers; (j) SSO: an unauthenticated console request is sent
+to ``/oauth2/start`` and then to Dex, a scripted login reaches the console with the right role for
+each demo user, identity headers forged by the client are not trusted, MLflow needs the same
+login, and no secret value appears in the SSO containers' configuration.
 Needs Docker, curl and Compose >= 2.24.4.
 Exits 0 when every check passes. Passwords are never printed.
 """
@@ -21,19 +25,34 @@ Exits 0 when every check passes. Passwords are never printed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
+
+import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
-SERVICES = ("postgres", "feast-db", "marquez-db", "migrate", "bootstrap-key", "caddy")
+SERVICES = (
+    "postgres",
+    "feast-db",
+    "marquez-db",
+    "migrate",
+    "bootstrap-key",
+    "caddy",
+    "dex",
+    "oauth2-proxy",
+)
 MIN_SECRET_LEN = 8
 WAIT_SECONDS = 120.0
 POLL_SECONDS = 2.0
@@ -42,10 +61,20 @@ HTTPS_PORT = "18443"
 MLFLOW_PORT = "15000"
 FRONT_DOOR = f"https://peyto.localhost:{HTTPS_PORT}"
 MLFLOW_DOOR = f"https://peyto.localhost:{MLFLOW_PORT}"
-CADDY_ROOT_CA = "/data/caddy/pki/authorities/local/root.crt"
+PUBLIC_HOST = "peyto.localhost"
+SSO_SERVICES = ("dex", "oauth2-proxy")
+HTTP_TIMEOUT = 15.0
+REDIRECTS = (301, 302, 303, 307)
 REPLICAS = 2
 SPREAD_ROUNDS = 40
 FAILOVER_REQUESTS = 10
+FORGED = {
+    "X-Auth-Request-User": "mallory@peyto.localhost",
+    "X-Auth-Request-Email": "mallory@peyto.localhost",
+    "X-Auth-Request-Groups": "peyto-admin",
+}
+ROLE_RE = re.compile(r'class="who"[^>]*>([^<]*)<')
+FORM_ACTION_RE = re.compile(r'<form[^>]*action="([^"]*)"')
 SPREAD_WAIT_SECONDS = 60.0
 CURL_TIMEOUT = "10"
 
@@ -228,31 +257,29 @@ def _instances(ca: Path, url: str, *extra: str) -> set[str]:
     return seen
 
 
-def _published_services(stack: Stack) -> set[str]:
+def _published(stack: Stack) -> dict[str, set[str]]:
+    """Service -> host addresses of its published ports (services without any are absent)."""
     shown = stack.run("ps", "--format", "json")
-    services: set[str] = set()
+    found: dict[str, set[str]] = {}
     for line in shown.stdout.splitlines():
         row = json.loads(line)
-        if any(p.get("PublishedPort") for p in row.get("Publishers") or []):
-            services.add(row["Service"])
-    return services
+        for port in row.get("Publishers") or []:
+            if port.get("PublishedPort"):
+                found.setdefault(row["Service"], set()).add(port.get("URL", ""))
+    return found
 
 
-def _front_door_checks(stack: Stack, tmp: Path, results: list[tuple[str, bool]]) -> None:
-    ca = tmp / "caddy-root.crt"
-    copied = stack.run("cp", f"caddy:{CADDY_ROOT_CA}", str(ca))
-    _record(results, "(g1) caddy's root certificate can be fetched", copied.returncode == 0)
-    if copied.returncode != 0:
-        return
+def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    ca = secrets_dir / "ca.crt"
     _record(
         results,
-        "(g2) only caddy publishes host ports",
-        _published_services(stack) == {"caddy"},
+        "(g2) only caddy publishes host ports, on 127.0.0.1",
+        _published(stack) == {"caddy": {"127.0.0.1"}},
     )
     for name, url, wanted in (
-        ("(h1) console through caddy", f"{FRONT_DOOR}/", 200),
-        ("(h2) api /healthz through caddy", f"{FRONT_DOOR}/healthz", 200),
-        ("(h3) mlflow through caddy", f"{MLFLOW_DOOR}/health", 200),
+        ("(h1) console through caddy, no login: redirect", f"{FRONT_DOOR}/", 302),
+        ("(h2) api /healthz through caddy, no SSO", f"{FRONT_DOOR}/healthz", 200),
+        ("(h3) mlflow through caddy, no login: redirect", f"{MLFLOW_DOOR}/health", 302),
         ("(h4) serve through caddy (no key: 401)", f"{FRONT_DOOR}/v1/online/features", 401),
     ):
         status, _ = _curl(ca, url)
@@ -266,7 +293,132 @@ def _front_door_checks(stack: Stack, tmp: Path, results: list[tuple[str, bool]])
     _record(
         results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
     )
+    _sso_checks(stack, secrets_dir, results)
     _failover_checks(stack, ca, results)
+
+
+@contextlib.contextmanager
+def _resolve_public_host() -> Iterator[None]:
+    """Make ``peyto.localhost`` resolve to this machine, where caddy publishes its ports."""
+    real = socket.getaddrinfo
+
+    def patched(host: Any, *args: Any, **kwargs: Any) -> Any:
+        return real("127.0.0.1" if host == PUBLIC_HOST else host, *args, **kwargs)
+
+    socket.getaddrinfo = patched
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = real
+
+
+def _client(ca: Path) -> httpx.Client:
+    context = ssl.create_default_context(cafile=str(ca))
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT  # the local CA has no key identifiers
+    return httpx.Client(verify=context, timeout=HTTP_TIMEOUT)
+
+
+def _login(client: httpx.Client, secrets_dir: Path, user: str) -> httpx.Response:
+    """Open the console, follow the redirects to Dex, post the demo user's password."""
+    page = client.get(f"{FRONT_DOOR}/", follow_redirects=True)
+    action = FORM_ACTION_RE.search(page.text)
+    if action is None:
+        return page  # not a login form: the caller's assertions will fail on it
+    password = (secrets_dir / f"demo_password_{user}").read_text().strip()
+    form = {"login": f"{user}@{PUBLIC_HOST}", "password": password}
+    return client.post(page.url.join(action.group(1).replace("&amp;", "&")), data=form,
+                       follow_redirects=True)  # fmt: skip
+
+
+def _shown_identity(response: httpx.Response) -> str:
+    found = ROLE_RE.search(response.text)
+    return " ".join(found.group(1).replace("&middot;", "-").split()) if found else ""
+
+
+def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    """(j) The console and MLflow need a Dex login; roles come from the Dex groups."""
+    ca = secrets_dir / "ca.crt"
+    with _resolve_public_host(), _client(ca) as anonymous:
+        first = anonymous.get(f"{FRONT_DOOR}/")
+        where = first.headers.get("location", "")
+        _record(
+            results,
+            "(j1) unauthenticated console request is redirected to /oauth2/start",
+            first.status_code == 302 and "/oauth2/start?rd=" in where,
+        )
+        landed = anonymous.get(f"{FRONT_DOOR}/", follow_redirects=True)
+        _record(
+            results,
+            "(j2) following the redirects ends at the Dex login form",
+            landed.status_code == 200 and "/dex/" in str(landed.url) and "password" in landed.text,
+        )
+        forged = anonymous.get(f"{FRONT_DOOR}/", headers=FORGED)
+        _record(
+            results,
+            "(j3) forged identity headers without a login still redirect",
+            forged.status_code == 302 and "mallory" not in forged.text,
+        )
+        mlflow = anonymous.get(f"{MLFLOW_DOOR}/")
+        _record(
+            results,
+            "(j4) MLflow without a login redirects to the same login",
+            mlflow.status_code == 302 and "/oauth2/start?rd=" in mlflow.headers.get("location", ""),
+        )
+        auth = anonymous.get(f"{FRONT_DOOR}/oauth2/auth")
+        _record(results, "(j5) /oauth2/auth without a cookie answers 401", auth.status_code == 401)
+    for user, _group in _demo_users():
+        with _resolve_public_host(), _client(ca) as session:
+            done = _login(session, secrets_dir, user)
+            shown = _shown_identity(done)
+            print(f"      {user}: {done.status_code} shows {shown!r}")
+            _record(
+                results,
+                f"(j6) {user}: scripted login reaches the console as role {user}",
+                done.status_code == 200 and shown == f"{user}@{PUBLIC_HOST} - {user}",
+            )
+            if user == "viewer":
+                _viewer_session_checks(session, results)
+    _sso_secret_checks(stack, secrets_dir, results)
+
+
+def _demo_users() -> tuple[tuple[str, str], ...]:
+    from make_secrets import DEMO_USERS
+
+    return DEMO_USERS
+
+
+def _viewer_session_checks(session: httpx.Client, results: list[tuple[str, bool]]) -> None:
+    again = session.get(f"{FRONT_DOOR}/time", headers=FORGED)
+    shown = _shown_identity(again)
+    _record(
+        results,
+        "(j7) a viewer who forges X-Auth-Request-* headers is still a viewer",
+        again.status_code == 200 and shown.endswith("- viewer") and "mallory" not in again.text,
+    )
+    page = session.get(f"{MLFLOW_DOOR}/", follow_redirects=True)
+    _record(
+        results,
+        "(j8) the same login opens MLflow",
+        page.status_code == 200
+        and "/oauth2/" not in str(page.url)
+        and "mlflow" in page.text.lower(),
+    )
+
+
+def _sso_secret_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    """(j9) No secret value in the SSO containers' command, environment or logs."""
+    ids = [i for s in SSO_SERVICES for i in stack.run("ps", "-q", s).stdout.split()]
+    inspected = subprocess.run(
+        ["docker", "inspect", *ids], capture_output=True, text=True, check=False
+    ).stdout
+    logs = stack.run("logs", "--no-color", *SSO_SERVICES)
+    shown = inspected + logs.stdout + logs.stderr
+    leaked = [p.name for p in _secret_files(secrets_dir) if p.read_text().strip() in shown]
+    _record(
+        results,
+        "(j9) no secret value in the dex and oauth2-proxy command, environment or logs",
+        len(ids) == len(SSO_SERVICES) and not leaked,
+    )
 
 
 def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) -> None:
@@ -312,7 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     results: list[tuple[str, bool]] = []
     with tempfile.TemporaryDirectory(prefix="peyto-cloudcheck-") as tmp:
         secrets_dir = Path(tmp) / "secrets"
-        make_secrets(secrets_dir)
+        make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
         stack = Stack(secrets_dir)
         try:
             up = stack.run("up", "-d", "--build", *SERVICES)
@@ -321,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _record(results, "stack starts", False)
             else:
                 _checks(stack, secrets_dir, results)
-                _front_door_checks(stack, Path(tmp), results)
+                _front_door_checks(stack, secrets_dir, results)
             logs = stack.run("logs", "--no-color", "migrate", "bootstrap-key")
             shown = logs.stdout + logs.stderr
             leaked = [p.name for p in _secret_files(secrets_dir) if p.read_text().strip() in shown]
