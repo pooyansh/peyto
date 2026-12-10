@@ -14,6 +14,11 @@
 # SSO: the console and MLflow sit behind oauth2-proxy (forward_auth). It answers 202 with the
 # user's identity or 401, and a 401 sends the browser to the login. The identity headers are
 # removed from the client's request first and are only ever set from the proxy's answer.
+#
+# The console trusts those headers only on a request that carries the shared secret in
+# X-Peyto-Proxy-Secret. Caddy adds it (from the file /run/secrets/console_proxy_secret, through
+# Caddy's {file.*} placeholder) on its way to the console and nowhere else, and removes any value
+# a client sends, so another container on the network cannot forge an identity.
 
 # One service name, many replicas. The `a` lookup resolves every replica's address (refreshed
 # every 5 s) and requests rotate over them. Active `health_*` probes do not apply to dynamic
@@ -62,6 +67,9 @@
 peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 	tls /run/secrets/caddy.crt /run/secrets/caddy.key
 
+	# Never forward a client's own proxy secret to any upstream.
+	request_header -X-Peyto-Proxy-Secret
+
 	handle /oauth2/* {
 		reverse_proxy oauth2-proxy:4180
 	}
@@ -96,6 +104,8 @@ peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 	# Everything else is the console (single replica), behind the sign-in.
 	handle {
 		import sso
-		reverse_proxy console:8002
+		reverse_proxy console:8002 {
+			header_up X-Peyto-Proxy-Secret {file./run/secrets/console_proxy_secret}
+		}
 	}
 }

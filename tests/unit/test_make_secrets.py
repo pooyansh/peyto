@@ -355,3 +355,10 @@ def test_force_prints_the_warning_about_database_passwords_and_a_plain_run_does_
     ms.main(["--out", str(target), "--force"])
     err = capsys.readouterr().err
     assert "empty volume" in err and "down -v" in err and "ALTER ROLE" in err
+
+
+def test_console_proxy_secret_is_generated_and_survives_a_plain_rerun(out: Path) -> None:
+    value = (out / "console_proxy_secret").read_text()
+    assert len(value) >= 32 and value == value.strip()  # no newline: Caddy reads the file as is
+    ms.make_secrets(out)
+    assert (out / "console_proxy_secret").read_text() == value

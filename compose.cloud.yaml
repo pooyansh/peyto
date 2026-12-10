@@ -391,13 +391,19 @@ services:
     environment:
       PEYTO_CONSOLE_DSN: !reset null
       PEYTO_CONSOLE_DSN_FILE: /run/secrets/dsn_console
-      # Trust the identity headers Caddy sets from oauth2-proxy's answer: only Caddy can reach
-      # the console (no published port, internal network). Group names: the defaults
-      # peyto-viewer, peyto-approver, peyto-admin (PEYTO_CONSOLE_*_GROUPS, docs/console.md).
+      # Trust the identity headers Caddy sets from oauth2-proxy's answer, but only on a request
+      # that carries the shared secret Caddy adds (X-Peyto-Proxy-Secret, compared in constant
+      # time; anything else gets 403 before an identity header is read). The console has no
+      # published port, yet every container on `data` or `app` can reach it, so the secret
+      # (not the network) is what proves the request came through Caddy. The console needs
+      # `data` for its database, so a smaller network would not isolate it. Group names: the
+      # defaults peyto-viewer, peyto-approver, peyto-admin (PEYTO_CONSOLE_*_GROUPS,
+      # docs/console.md).
       PEYTO_CONSOLE_AUTH: proxy
+      PEYTO_CONSOLE_PROXY_TOKEN_FILE: /run/secrets/console_proxy_secret
     ports: !reset []
     networks: [data, app]
-    secrets: [dsn_console]
+    secrets: [dsn_console, console_proxy_secret]
     healthcheck: *fast-start
 
   # The scheduler calls the API only: it holds a `service` key (registered by bootstrap-key
@@ -427,7 +433,7 @@ services:
       edge: {}
       app:
         aliases: [peyto.localhost]
-    secrets: [caddy.crt, caddy.key]
+    secrets: [caddy.crt, caddy.key, console_proxy_secret]  # the secret is added toward the console
     depends_on:
       api: {condition: service_healthy}
       serve: {condition: service_healthy}
@@ -524,6 +530,8 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.crt
   caddy.key:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/caddy.key
+  console_proxy_secret:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/console_proxy_secret
   dex_client_secret:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/dex_client_secret
   dex_config:

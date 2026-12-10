@@ -396,7 +396,44 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
             if user == "viewer":
                 _viewer_session_checks(session, results)
     _return_url_check(secrets_dir, results)
+    _forged_console_check(stack, results)
     _sso_secret_checks(stack, secrets_dir, results)
+
+
+# Runs in the api container (on the network of the console, without the proxy secret): a forged
+# admin identity sent straight to console:8002, with no secret and with a wrong one.
+FORGED_PROBE = """
+import json, urllib.error, urllib.request
+
+def status(extra):
+    headers = {
+        "X-Auth-Request-User": "mallory", "X-Auth-Request-Email": "mallory@peyto.localhost",
+        "X-Auth-Request-Groups": "peyto-admin", **extra,
+    }
+    request = urllib.request.Request("http://console:8002/time", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, "mallory" in response.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, "mallory" in exc.read().decode()
+
+print(json.dumps({"none": status({}), "wrong": status({"X-Peyto-Proxy-Secret": "guess"})}))
+"""
+
+
+def _forged_console_check(stack: Stack, results: list[tuple[str, bool]]) -> None:
+    """(j13) Another container cannot sign in as admin by sending the identity headers itself."""
+    done = stack.run("exec", "-T", "api", "python", "-c", FORGED_PROBE)
+    try:
+        seen = json.loads(done.stdout)
+    except ValueError:
+        seen = {}
+    print(f"      forged headers straight to console:8002 from the api container: {seen}")
+    _record(
+        results,
+        "(j13) forged identity headers sent to the console directly, without the secret: refused",
+        seen.get("none") == [403, False] and seen.get("wrong") == [403, False],
+    )
 
 
 def _return_url_check(secrets_dir: Path, results: list[tuple[str, bool]]) -> None:

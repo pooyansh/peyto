@@ -650,8 +650,14 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
   value or a command argument.
 - **Caddy** removes any `X-Auth-Request-*` header from the client request, calls
   `oauth2-proxy:4180/oauth2/auth`, and copies the user, email and groups from its answer to the
-  request for the console. The console trusts them because `PEYTO_CONSOLE_AUTH=proxy` is set in
-  the overlay and nothing else can reach it (docs/console.md, Trusted proxy).
+  request for the console, together with `X-Peyto-Proxy-Secret`, a secret only Caddy and the
+  console hold (`secrets/console_proxy_secret`; Caddy reads the file through its `{file.*}`
+  placeholder, the console through `PEYTO_CONSOLE_PROXY_TOKEN_FILE`). Caddy also removes any
+  client-supplied `X-Peyto-Proxy-Secret`. With `PEYTO_CONSOLE_AUTH=proxy` the console compares it
+  in constant time and answers 403 to a request without it, before it reads an identity header.
+  The console has no published port but every container on the `data` or `app` network can
+  reach it (it needs `data` for its database), so the network alone proves nothing; the secret
+  does (docs/console.md, Trusted proxy). `--force` rotates it; restart `caddy` and `console`.
 - **One login for the whole site:** MLflow is a path on the same name, so the one session
   cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
   URL it asked for.
@@ -818,8 +824,8 @@ root). Only caddy publishes ports, and only on 127.0.0.1. The API and serve answ
 and repeated requests to them each show two distinct `X-Peyto-Instance` values. An unauthenticated
 request to the console or MLflow is redirected to `/oauth2/start` and on to Dex. A scripted login
 (Dex's form, with a session that follows the redirects) reaches the console as the viewer, the
-approver and the admin, each with its own role. Forged `X-Auth-Request-*` headers change nothing,
-and the same login opens MLflow under `/mlflow/`, where a REST POST with the browser's origin
+approver and the admin, each with its own role. Forged `X-Auth-Request-*` headers change nothing, including headers sent straight to
+`console:8002` from the `api` container without the proxy secret (403), and the same login opens MLflow under `/mlflow/`, where a REST POST with the browser's origin
 and the UI script both work. No secret appears in the Dex and oauth2-proxy command, environment
 or logs. For artifacts, `scripts/cloud_register_probe.py` runs inside `worker-exp` (no storage
 credentials there; it fails if it finds any) and registers a model through peyto's own MLflow

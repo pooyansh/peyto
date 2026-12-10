@@ -7,7 +7,8 @@ Run from the repository root::
 One file per secret is written into the output directory (directory 0700; files 0644 where a
 non-root container must read them, 0600 for the rest, see the mode rule in the source):
 Postgres superuser and per-role passwords, one DSN per service login (``sslmode=require``), the
-bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, MinIO credentials
+bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, the shared secret
+between Caddy and the console (``console_proxy_secret``), MinIO credentials
 (the root login, plus a bucket-scoped login for MLflow in an AWS shared-credentials file), a
 local CA and a server certificate per database and for Caddy. For the SSO of the cloud rehearsal
 it also writes three demo users (viewer, approver, admin): plaintext passwords in
@@ -436,6 +437,8 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
         base64.urlsafe_b64encode(secrets.token_bytes(SECRET_BYTES)).decode(),
     )
     gen.secret("dex_client_secret", secrets.token_urlsafe(SECRET_BYTES))
+    # Shared by Caddy and the console only: proves a console request came through Caddy.
+    gen.secret("console_proxy_secret", secrets.token_urlsafe(SECRET_BYTES))
     for user, _ in DEMO_USERS:
         gen.secret(f"demo_password_{user}", secrets.token_urlsafe(DEMO_PASSWORD_BYTES))
     gen.secret("minio_root_user", MINIO_USER)

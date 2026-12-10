@@ -25,10 +25,12 @@ from psycopg.conninfo import conninfo_to_dict
 from peyto.config.secrets import resolve_or_exit
 from peyto.console import queries
 from peyto.console.auth import (
+    PROXY_SECRET_ENV,
     AuthMode,
     AuthRejectedError,
     RoleGroups,
     auth_mode_from_env,
+    check_proxy_secret,
     principal_from_headers,
 )
 from peyto.console.timepreview import preview
@@ -172,6 +174,7 @@ def create_app(
     *,
     auth_mode: AuthMode | None = None,
     role_groups: RoleGroups | None = None,
+    proxy_secret: str | None = None,
 ) -> FastAPI:
     """Build the console app.
 
@@ -181,15 +184,24 @@ def create_app(
             ignores them. Falls back to ``PEYTO_CONSOLE_AUTH`` (default ``none``).
         role_groups: Group names that grant each role; falls back to the
             ``PEYTO_CONSOLE_*_GROUPS`` variables.
+        proxy_secret: The secret the proxy sends in ``X-Peyto-Proxy-Secret``; required in proxy
+            mode, where a request without it is refused (403) before any identity header is
+            read. Falls back to ``PEYTO_CONSOLE_PROXY_TOKEN`` (or ``..._FILE``).
 
     Raises:
-        ValueError: If the auth environment variables hold invalid values.
+        ValueError: If the auth environment variables hold invalid values, or proxy mode has
+            no proxy secret.
     """
     app = FastAPI(title="peyto console", docs_url=None, redoc_url=None, openapi_url=None)
     db = _Db(dsn if dsn is not None else os.environ.get(DSN_ENV))
     env = _environment()
     mode = auth_mode if auth_mode is not None else auth_mode_from_env(os.environ)
     groups_map = role_groups if role_groups is not None else RoleGroups.from_env(os.environ)
+    secret = (proxy_secret if proxy_secret is not None else os.environ.get(PROXY_SECRET_ENV)) or ""
+    if mode is AuthMode.PROXY and not secret:
+        raise ValueError(
+            f"{PROXY_SECRET_ENV} (or {PROXY_SECRET_ENV}_FILE) is required in proxy mode"
+        )
 
     async def sign_in(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -198,6 +210,7 @@ def create_app(
         if request.url.path == HEALTHZ_PATH:
             return await call_next(request)
         try:
+            check_proxy_secret(request.headers, secret)  # before any identity header is read
             request.state.principal = principal_from_headers(request.headers, groups_map)
         except AuthRejectedError as exc:
             page = env.get_template("message.html").render(

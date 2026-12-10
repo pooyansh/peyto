@@ -161,7 +161,7 @@ def test_every_peyto_service_reads_its_dsn_from_a_mounted_secret(
 
 def test_each_service_mounts_only_its_own_secrets(services: dict[str, dict[str, Any]]) -> None:
     assert _secrets(services["api"]) == {"dsn_api"}
-    assert _secrets(services["console"]) == {"dsn_console"}
+    assert _secrets(services["console"]) == {"dsn_console", "console_proxy_secret"}
     assert _secrets(services["scheduler"]) == {"scheduler_api_key"}
     assert _secrets(services["worker-exp"]) == {"dsn_exp", "role_password_feast_worker"}
     assert _secrets(services["worker-inf"]) == {"dsn_inf", "role_password_feast_worker"}
@@ -443,6 +443,11 @@ def test_the_console_trusts_proxy_headers_and_nothing_else_does(
     services: dict[str, dict[str, Any]],
 ) -> None:
     assert services["console"]["environment"]["PEYTO_CONSOLE_AUTH"] == "proxy"
+    env = services["console"]["environment"]
+    assert env["PEYTO_CONSOLE_PROXY_TOKEN_FILE"] == "/run/secrets/console_proxy_secret"
+    # only the console and Caddy (which adds it toward the console) hold the shared secret
+    holders = {n for n, s in services.items() if "console_proxy_secret" in _secrets(s)}
+    assert holders == {"console", "caddy"}
     for name, service in services.items():
         if name != "console":
             assert "PEYTO_CONSOLE_AUTH" not in service.get("environment", {}), name
@@ -466,6 +471,14 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     assert text.count("import sso") == 2  # the console's catch-all handle and the /mlflow handle
     api_part = text[text.index("handle /v1/online/*") : text.index("# MLflow runs")]
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication
+
+
+def test_caddy_adds_the_proxy_secret_to_the_console_and_strips_the_clients_own() -> None:
+    text = (ROOT / "deploy/caddy/Caddyfile").read_text()
+    assert "request_header -X-Peyto-Proxy-Secret" in text  # a client value is never forwarded
+    console = text[text.index("# Everything else is the console") :]
+    assert "header_up X-Peyto-Proxy-Secret {file./run/secrets/console_proxy_secret}" in console
+    assert text.count("X-Peyto-Proxy-Secret {file.") == 1  # added toward no other upstream
 
 
 PINNED_RE = re.compile(r":RELEASE\.\d{4}-\d{2}-\d{2}T[\d-]+Z@sha256:[0-9a-f]{64}$")

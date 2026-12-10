@@ -2,13 +2,16 @@
 
 With ``PEYTO_CONSOLE_AUTH=proxy`` the console takes the signed-in user from the headers that
 oauth2-proxy sets (``X-Auth-Request-User``, ``-Email`` and ``-Groups``) and maps the groups to a
-role. The headers are trusted only in that mode, and only because the proxy overwrites whatever
-the client sent and the console is unreachable except through the proxy (docs/console.md). With
-the default ``none`` the headers are ignored and no one is signed in.
+role. The headers are trusted only in that mode, and only from a request that carries the shared
+secret in ``X-Peyto-Proxy-Secret`` (``PEYTO_CONSOLE_PROXY_TOKEN``, normally read from a file):
+the proxy sets it, and any other container that can reach the console's port does not know it.
+The proxy also overwrites whatever identity headers the client sent (docs/console.md). With the
+default ``none`` the headers are ignored and no one is signed in.
 """
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -23,10 +26,14 @@ __all__ = [
     "Role",
     "RoleGroups",
     "auth_mode_from_env",
+    "check_proxy_secret",
     "principal_from_headers",
 ]
 
 AUTH_ENV = "PEYTO_CONSOLE_AUTH"
+# Not ..._SECRET: peyto.config.secrets reads NAME_SECRET as a reference to a secret provider.
+PROXY_SECRET_ENV = "PEYTO_CONSOLE_PROXY_TOKEN"
+PROXY_SECRET_HEADER = "X-Peyto-Proxy-Secret"
 USER_HEADER = "X-Auth-Request-User"
 EMAIL_HEADER = "X-Auth-Request-Email"
 GROUPS_HEADER = "X-Auth-Request-Groups"
@@ -135,6 +142,18 @@ class RoleGroups:
             if names.intersection(groups):
                 return role
         return None
+
+
+def check_proxy_secret(headers: Headers, expected: str) -> None:
+    """Require the proxy's shared secret, before any identity header is read.
+
+    Raises:
+        AuthRejectedError: 403 when the header is missing or does not match ``expected``.
+    """
+    supplied = headers.get(PROXY_SECRET_HEADER, "")
+    # Compare bytes: compare_digest raises TypeError for a non-ASCII str.
+    if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise AuthRejectedError(HTTP_FORBIDDEN, "this request did not come through the sign-in")
 
 
 def _header(headers: Headers, name: str) -> str | None:
