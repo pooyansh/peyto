@@ -4,7 +4,8 @@ Run from the repository root::
 
     uv run python scripts/make_secrets.py [--out secrets] [--force]
 
-One file per secret is written into the output directory (mode 0600, directory 0700):
+One file per secret is written into the output directory (directory 0700; files 0644 where a
+non-root container must read them, 0600 for the rest, see the mode rule in the source):
 Postgres superuser and per-role passwords, one DSN per service login (``sslmode=require``), the
 bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, MinIO credentials
 (the root login, plus a bucket-scoped login for MLflow in an AWS shared-credentials file), a
@@ -120,15 +121,22 @@ DEMO_USERS = (
 )
 DEMO_PASSWORD_BYTES = 16
 BCRYPT_ROUNDS = 10
-# Files read by services that run as a non-root user (dex, oauth2-proxy). Compose gives a secret
-# the host file's mode, so these stay world-readable inside the 0700 secrets directory.
-CONTAINER_READABLE = ("oauth2_proxy_cookie_secret", "dex_client_secret", "dex_config")
+# Modes. Compose bind-mounts a secret with the host file's mode and owner, and the peyto services
+# (uid 10001), Dex, oauth2-proxy and the database images run as other users than the host user,
+# so on a Linux host the files they read must be world-readable. The secrets directory itself is
+# 0700 and owned by the host user, and that is what keeps other host users out. Only files no
+# container reads as a non-root user stay 0600: the CA key (never mounted), the demo passwords
+# and their hashes (only the finished dex_config is mounted) and the TLS private keys (read by
+# root: the Postgres shim copies them, Caddy runs as root).
+PRIVATE_PREFIXES = ("demo_password_", "demo_hash_")
+PRIVATE_SUFFIXES = (".key",)
 SHARED_MODE = 0o644
 
 
-def _write(path: Path, data: bytes | str, mode: int = FILE_MODE) -> None:
-    """Atomically write ``data`` to ``path`` with ``mode`` (0600 unless told otherwise)."""
+def _write(path: Path, data: bytes | str, mode: int | None = None) -> None:
+    """Atomically write ``data`` to ``path`` with ``mode`` (the rule for its name by default)."""
     raw = data.encode() if isinstance(data, str) else data
+    mode = _mode_of(path.name) if mode is None else mode
     tmp = path.with_name(f".{path.name}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "wb") as handle:
@@ -138,7 +146,17 @@ def _write(path: Path, data: bytes | str, mode: int = FILE_MODE) -> None:
 
 
 def _mode_of(name: str) -> int:
-    return SHARED_MODE if name in CONTAINER_READABLE else FILE_MODE
+    """0600 for the files no non-root container reads, else 0644 (see the comment above)."""
+    if name.startswith(PRIVATE_PREFIXES) or name.endswith(PRIVATE_SUFFIXES):
+        return FILE_MODE
+    return SHARED_MODE
+
+
+def _apply_modes(out: Path) -> None:
+    """Bring every file to its mode, so a directory made by an older version is fixed too."""
+    for path in out.iterdir():
+        if path.is_file():
+            path.chmod(_mode_of(path.name))
 
 
 class _Generator:
@@ -156,9 +174,8 @@ class _Generator:
         """Write a secret unless it exists (or ``--force`` rotates it)."""
         path = self.path(name)
         if path.exists() and not self.force:
-            path.chmod(_mode_of(name))  # secrets made before the mode rule keep their value
             return
-        _write(path, value, _mode_of(name))
+        _write(path, value)
         self.report.append(f"wrote {name}")
 
     def read(self, name: str) -> str:
@@ -169,7 +186,7 @@ class _Generator:
         path = self.path(name)
         if path.exists() and path.read_text() == content:
             return
-        _write(path, content, _mode_of(name))
+        _write(path, content)
         self.report.append(f"wrote {name}")
 
 
@@ -429,6 +446,7 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
     gen.derived("dex_config", _dex_config(gen, https_port))
 
     _write_tls(gen)
+    _apply_modes(out)
     return gen.report
 
 

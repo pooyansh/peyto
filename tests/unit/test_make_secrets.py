@@ -126,19 +126,43 @@ def test_server_certificate_verifies_against_ca_with_service_sans(
     assert (generated / f"{service}.key").read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
 
 
-def test_files_are_0600_and_directory_is_0700(generated: Path) -> None:
+PRIVATE = ("ca.key", "caddy.key", "postgres.key", "feast-db.key", "marquez-db.key")
+
+
+def test_directory_is_0700_and_mounted_files_are_readable_by_other_container_users(
+    generated: Path,
+) -> None:
     assert stat.S_IMODE(generated.stat().st_mode) == 0o700
     for path in generated.iterdir():
-        wanted = 0o644 if path.name in ms.CONTAINER_READABLE else 0o600
+        private = path.name in PRIVATE or path.name.startswith(("demo_password_", "demo_hash_"))
+        wanted = 0o600 if private else 0o644
         assert stat.S_IMODE(path.stat().st_mode) == wanted, path.name
 
 
-def test_only_the_files_read_by_non_root_containers_are_group_readable() -> None:
-    assert set(ms.CONTAINER_READABLE) == {
-        "oauth2_proxy_cookie_secret",
-        "dex_client_secret",
+@pytest.mark.parametrize(
+    "name",
+    [
+        "dsn_api",
+        "role_password_api_role",
+        "bootstrap_admin_key",
+        "scheduler_api_key",
+        "alert_webhook",
+        "postgres_password",
+        "minio_aws_credentials",
+        "ca.crt",
         "dex_config",
-    }
+    ],
+)
+def test_files_the_peyto_services_and_databases_read_are_0644(generated: Path, name: str) -> None:
+    assert stat.S_IMODE((generated / name).stat().st_mode) == 0o644
+
+
+def test_modes_of_an_older_directory_are_brought_in_line_on_the_next_run(out: Path) -> None:
+    (out / "dsn_api").chmod(0o600)
+    (out / "demo_password_admin").chmod(0o644)
+    assert ms.make_secrets(out) == []
+    assert stat.S_IMODE((out / "dsn_api").stat().st_mode) == 0o644
+    assert stat.S_IMODE((out / "demo_password_admin").stat().st_mode) == 0o600
 
 
 def _dex(out: Path) -> dict[str, Any]:

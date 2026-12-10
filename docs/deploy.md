@@ -369,10 +369,15 @@ docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
   certificate and in the Dex issuer (`peyto.localhost`) are what your users type. This is a
   deliberate choice: the logins are demo passwords, so do not expose the rehearsal to an untrusted
   network.
-- **The secret files are plaintext on the host**, which is fine for a local rehearsal only. Keychain
-  storage is planned (I-30). On a Linux host the files keep your uid and mode 0600, which the
-  peyto image's user (uid 10001) may not be able to read (untested; Docker Desktop maps them).
-  `chmod 0640` plus a group the container uses, or the cloud secret managers (see Resolving secrets), solve that.
+- **The secret files are plaintext on the host**, which is fine for a local rehearsal only.
+  Keychain storage is planned (I-30). Compose mounts a secret with the host file's owner and mode,
+  and the peyto services (uid 10001), Dex, oauth2-proxy and Postgres do not run as your user. So
+  `make_secrets.py` makes the `secrets/` directory itself mode 0700 and owned by you, which keeps
+  other users of the host out, and writes the files the containers read as 0644 (DSNs, keys,
+  passwords, the alert webhook, certificates). Only the files no non-root container reads stay
+  0600: the TLS private keys (read by root), `ca.key` and the demo passwords and hashes. On a
+  Linux host this is the supported setup, but it has only been exercised on Docker Desktop. The
+  cloud secret managers (see Resolving secrets) are the way beyond a local rehearsal.
 
 What the overlay adds, with the section that has the details:
 
@@ -435,8 +440,9 @@ variable name (never the value) to stderr and exits with code 2.
 ### Generating secrets
 
 `uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/`. The
-directory is mode 0700, the files 0600 and git-ignored, except the three files that Dex and
-oauth2-proxy read as non-root users (0644). It creates:
+directory is mode 0700 and git-ignored. The files are 0644, so that the containers' non-root users
+can read them (the directory is what protects them on the host), except the TLS private keys,
+`ca.key` and the demo passwords and hashes, which are 0600. It creates:
 
 - the superuser passwords of the app, `feast-db` and `marquez-db` servers, and a password for every
   login role (including `feature_reader`, `feature_loader` and `mlflow_role`);
