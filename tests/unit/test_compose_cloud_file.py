@@ -7,16 +7,15 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+from peyto.secrets_cli import catalog as ms
+from peyto.secrets_cli.stores import FileStore
 
-import make_secrets as ms  # noqa: E402
+ROOT = Path(__file__).resolve().parents[2]
 
 MIN_COMPOSE = (2, 24, 4)  # `!reset` / `!override`
 DATABASES = ("postgres", "feast-db", "marquez-db")
@@ -74,8 +73,9 @@ def _render(secrets_dir: Path, *profiles: str) -> tuple[str, dict[str, Any]]:
 @pytest.fixture(scope="module")
 def secrets_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     target = tmp_path_factory.mktemp("cloud") / "secrets"
-    ms.make_secrets(target)
-    (target / "alert_webhook").write_text(WEBHOOK_URL)  # make_secrets leaves an existing file
+    ms.ensure_local_secrets(FileStore(target))
+    # The generator keeps an existing alert_webhook, so the test URL survives.
+    (target / "alert_webhook").write_text(WEBHOOK_URL)
     return target
 
 
@@ -582,3 +582,29 @@ def test_polling_healthchecks_probe_fast_while_starting(
         check = service.get("healthcheck", {})
         if "interval" in check:
             assert "start_period" in check and "start_interval" in check, name
+
+
+def test_a_keychain_rendered_deployment_keeps_the_postgres_key_shim(tmp_path: Path) -> None:
+    """The shim copies /run/secrets/<db>.key whatever its source, so no host file is needed."""
+    from peyto.deploy.config import load_config
+    from peyto.deploy.render import render, write_rendered
+
+    out = tmp_path / "rendered"
+    config = load_config(ROOT / "deploy" / "examples" / "cloud-keychain.peyto.deploy.yaml")
+    files = render(config, out_rel=str(out))
+    write_rendered(files, out)
+    args = files["command.txt"].split(" -- ", 1)[1].split()[2:-3]
+    env = {**os.environ, "PEYTO_SECRETS_HOST_DIR": str(tmp_path / "nowhere")}
+    done = subprocess.run(
+        ["docker", "compose", *args, "config", "--format", "json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    services = json.loads(done.stdout)["services"]
+    for name in DATABASES:
+        assert services[name]["entrypoint"] == ["sh", "/usr/local/bin/peyto-pg-entrypoint.sh"]
+        assert f"{name}.key" in _secrets(services[name])

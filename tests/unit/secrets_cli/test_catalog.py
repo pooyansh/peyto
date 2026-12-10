@@ -1,11 +1,10 @@
-"""Unit tests for scripts/make_secrets.py (formats, modes, idempotence, certificates)."""
+"""Unit tests for the secrets catalog (formats, modes, idempotence, certificates, stores)."""
 
 from __future__ import annotations
 
 import base64
 import re
 import stat
-import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -17,19 +16,23 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from peyto.secrets_cli import catalog as ms
+from peyto.secrets_cli.stores import FileStore
 
-import make_secrets as ms
-
+ROOT = Path(__file__).resolve().parents[3]
 KEY_RE = re.compile(r"^pk_[0-9a-f]{64}$")
 COMPOSE_SERVICES = ("postgres", "feast-db", "marquez-db")
+
+
+def make(out: Path, **kwargs: Any) -> list[str]:
+    return ms.ensure_local_secrets(FileStore(out), **kwargs)
 
 
 @pytest.fixture(scope="module")
 def generated(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """One generated secrets directory shared by the tests that only read it."""
     target = tmp_path_factory.mktemp("generated") / "secrets"
-    ms.make_secrets(target)
+    make(target)
     return target
 
 
@@ -37,7 +40,7 @@ def generated(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def out(tmp_path: Path) -> Path:
     """A fresh secrets directory for the tests that change it."""
     target = tmp_path / "secrets"
-    ms.make_secrets(target)
+    make(target)
     return target
 
 
@@ -87,7 +90,7 @@ def test_dsn_names_user_host_database_and_requires_ssl(
 
 def test_dsn_password_is_the_stored_url_encoded_password(out: Path) -> None:
     (out / "role_password_api_role").write_text("p@ss/w:rd#1")
-    ms.make_secrets(out)
+    make(out)
     parts = urlsplit((out / "dsn_api").read_text())
     assert unquote(parts.password or "") == "p@ss/w:rd#1"
     assert parts.hostname == "postgres"
@@ -160,7 +163,7 @@ def test_files_the_peyto_services_and_databases_read_are_0644(generated: Path, n
 def test_modes_of_an_older_directory_are_brought_in_line_on_the_next_run(out: Path) -> None:
     (out / "dsn_api").chmod(0o600)
     (out / "demo_password_admin").chmod(0o644)
-    assert ms.make_secrets(out) == []
+    assert make(out) == []
     assert stat.S_IMODE((out / "dsn_api").stat().st_mode) == 0o644
     assert stat.S_IMODE((out / "demo_password_admin").stat().st_mode) == 0o600
 
@@ -191,7 +194,7 @@ def test_dex_config_has_one_client_and_a_demo_user_per_role(generated: Path) -> 
 
 def test_dex_issuer_follows_the_public_port_and_hashes_stay_stable(out: Path) -> None:
     hashes = {u["username"]: u["hash"] for u in _dex(out)["staticPasswords"]}
-    report = ms.make_secrets(out, https_port=18443)
+    report = make(out, https_port=18443)
     assert report == ["wrote dex_config"]
     config = _dex(out)
     assert config["issuer"] == "https://peyto.localhost:18443/dex"
@@ -204,7 +207,7 @@ def test_dex_issuer_follows_the_public_port_and_hashes_stay_stable(out: Path) ->
 @pytest.mark.parametrize("garbage", ["", "not-a-bcrypt-hash", "$2b$10$short"])
 def test_a_malformed_demo_hash_is_regenerated_instead_of_crashing(out: Path, garbage: str) -> None:
     (out / "demo_hash_viewer").write_text(garbage)
-    report = ms.make_secrets(out)
+    report = make(out)
     assert "wrote demo_hash_viewer" in report
     password = (out / "demo_password_viewer").read_bytes().strip()
     assert bcrypt.checkpw(password, (out / "demo_hash_viewer").read_bytes().strip())
@@ -221,7 +224,7 @@ def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(generated:
 def test_second_run_changes_nothing(out: Path) -> None:
     before = _snapshot(out)
     mtimes = {p.name: p.stat().st_mtime_ns for p in out.iterdir()}
-    report = ms.make_secrets(out)
+    report = make(out)
     assert report == []
     assert _snapshot(out) == before
     assert {p.name: p.stat().st_mtime_ns for p in out.iterdir()} == mtimes
@@ -229,7 +232,7 @@ def test_second_run_changes_nothing(out: Path) -> None:
 
 def test_force_rotates_everything(out: Path) -> None:
     before = _snapshot(out)
-    ms.make_secrets(out, force=True)
+    make(out, force=True)
     after = _snapshot(out)
     assert after.keys() == before.keys()
     for name in ("postgres_password", "bootstrap_admin_key", "dex_client_secret", "ca.crt"):
@@ -240,7 +243,7 @@ def test_force_rotates_everything(out: Path) -> None:
 def test_missing_password_is_filled_in_and_dsn_follows(out: Path) -> None:
     before = _snapshot(out)
     (out / "role_password_serve_role").unlink()
-    ms.make_secrets(out)
+    make(out)
     after = _snapshot(out)
     assert after["role_password_serve_role"] != b""
     assert after["dsn_serve"] != before["dsn_serve"]
@@ -250,7 +253,7 @@ def test_missing_password_is_filled_in_and_dsn_follows(out: Path) -> None:
 def test_missing_server_certificate_is_reissued_under_the_same_ca(out: Path) -> None:
     before = _snapshot(out)
     (out / "feast-db.crt").unlink()
-    ms.make_secrets(out)
+    make(out)
     after = _snapshot(out)
     assert after["ca.crt"] == before["ca.crt"]
     assert after["postgres.crt"] == before["postgres.crt"]
@@ -260,25 +263,12 @@ def test_missing_server_certificate_is_reissued_under_the_same_ca(out: Path) -> 
 
 def test_missing_ca_reissues_every_server_certificate(out: Path) -> None:
     (out / "ca.key").unlink()
-    ms.make_secrets(out)
+    make(out)
     ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
     for service in COMPOSE_SERVICES:
         x509.load_pem_x509_certificate(
             (out / f"{service}.crt").read_bytes()
         ).verify_directly_issued_by(ca)
-
-
-def test_cli_prints_file_names_but_no_secret_values(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    target = tmp_path / "s"
-    assert ms.main(["--out", str(target)]) == 0
-    shown = capsys.readouterr().out
-    assert "bootstrap_admin_key" in shown
-    for path in target.iterdir():
-        content = path.read_text().strip()
-        if content and path.suffix not in {".crt", ".key"}:
-            assert content not in shown
 
 
 def test_scheduler_key_has_the_api_key_format_and_differs_from_the_admin_key(
@@ -293,7 +283,7 @@ def test_alert_webhook_starts_empty_and_a_set_url_survives_force(out: Path) -> N
     hook = out / "alert_webhook"
     assert hook.read_text() == ""
     hook.write_text("https://hooks.example/abc")
-    ms.make_secrets(out, force=True)
+    make(out, force=True)
     assert hook.read_text() == "https://hooks.example/abc"
 
 
@@ -334,7 +324,7 @@ def test_a_ca_without_key_identifiers_is_regenerated_with_a_message(out: Path) -
     )
     (out / "ca.crt").write_bytes(old.public_bytes(serialization.Encoding.PEM))
     before = _snapshot(out)
-    report = ms.make_secrets(out)
+    report = make(out)
     assert any("no key identifiers" in line for line in report)
     after = _snapshot(out)
     assert after["ca.crt"] != before["ca.crt"]
@@ -346,19 +336,92 @@ def test_a_ca_without_key_identifiers_is_regenerated_with_a_message(out: Path) -
     assert after["dsn_api"] == before["dsn_api"]  # passwords are not rotated
 
 
-def test_force_prints_the_warning_about_database_passwords_and_a_plain_run_does_not(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    target = tmp_path / "s"
-    ms.main(["--out", str(target)])
-    assert "--force" not in capsys.readouterr().err
-    ms.main(["--out", str(target), "--force"])
-    err = capsys.readouterr().err
-    assert "empty volume" in err and "down -v" in err and "ALTER ROLE" in err
-
-
 def test_console_proxy_secret_is_generated_and_survives_a_plain_rerun(out: Path) -> None:
     value = (out / "console_proxy_secret").read_text()
     assert len(value) >= 32 and value == value.strip()  # no newline: Caddy reads the file as is
-    ms.make_secrets(out)
+    make(out)
     assert (out / "console_proxy_secret").read_text() == value
+
+
+class MemoryStore:
+    label = "memory"
+
+    def __init__(self) -> None:
+        self.items: dict[str, str] = {}
+
+    def get(self, name: str) -> str | None:
+        return self.items.get(name)
+
+    def put(self, name: str, value: str) -> None:
+        self.items[name] = value
+
+    def names(self) -> list[str]:
+        return sorted(self.items)
+
+
+def test_any_store_gets_the_same_names_as_the_file_store(tmp_path: Path) -> None:
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory)
+    make(tmp_path / "s")
+    assert memory.names() == FileStore(tmp_path / "s").names()
+
+
+def test_a_second_run_on_a_store_changes_nothing() -> None:
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory)
+    before = dict(memory.items)
+    assert ms.ensure_local_secrets(memory) == []
+    assert memory.items == before
+
+
+def test_compose_secrets_are_exactly_what_the_overlay_declares() -> None:
+    from peyto.deploy.check import compose_secret_names
+
+    assert list(ms.COMPOSE_SECRETS) == compose_secret_names(ROOT)
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory)
+    assert set(ms.COMPOSE_SECRETS) <= set(memory.names())
+
+
+def test_env_var_names_are_unique_and_shell_safe() -> None:
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory)
+    names = [ms.env_var_for(n) for n in memory.names()]
+    assert len(set(names)) == len(names)
+    assert all(re.fullmatch(r"PEYTO_SECRET_[A-Z0-9_]+", n) for n in names)
+    assert ms.env_var_for("feast-db.key") == "PEYTO_SECRET_FEAST_DB_KEY"
+
+
+def test_keychain_items_fit_windows_credential_manager() -> None:
+    """A Windows item is 2560 bytes of UTF-16: about 1280 characters."""
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory, materialize=False)
+    assert not set(ms.DERIVED_AT_USE) & set(memory.names())
+    longest = max(memory.items, key=lambda n: len(memory.items[n]))
+    assert len(memory.items[longest]) <= ms.WINDOWS_ITEM_CHARS, longest
+
+
+def test_dex_config_is_derived_at_use_from_stored_values() -> None:
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory, materialize=False)
+    derived = ms.derived_at_use(memory, https_port=18443)
+    assert set(derived) == set(ms.DERIVED_AT_USE)
+    assert "peyto.localhost:18443/dex" in derived["dex_config"]
+    assert memory.items["dex_client_secret"] in derived["dex_config"]
+    assert memory.items["demo_hash_viewer"] in derived["dex_config"]
+
+
+def test_a_missing_derivation_input_is_named_without_values() -> None:
+    memory = MemoryStore()
+    ms.ensure_local_secrets(memory, materialize=False)
+    del memory.items["dex_client_secret"]
+    with pytest.raises(KeyError, match="dex_client_secret"):
+        ms.derived_at_use(memory, https_port=8443)
+
+
+def test_the_file_store_still_gets_dex_config_and_it_matches_the_derived_one(
+    tmp_path: Path,
+) -> None:
+    store = FileStore(tmp_path / "s")
+    ms.ensure_local_secrets(store, https_port=8443)
+    assert store.get("dex_config") == ms.derived_at_use(store, https_port=8443)["dex_config"]

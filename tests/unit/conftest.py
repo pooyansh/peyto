@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-
-import make_secrets as ms
+from peyto.secrets_cli import catalog as ms
 
 TEST_BCRYPT_ROUNDS = 4  # the lowest cost bcrypt accepts
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _cheap_bcrypt() -> Iterator[None]:
-    """Hash the demo passwords of ``make_secrets`` at the lowest cost, for every test.
+    """Hash the demo passwords of the secrets catalog at the lowest cost, for every test.
 
     The tests check behaviour, not hash strength; the production default is unchanged.
     """

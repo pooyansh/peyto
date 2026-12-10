@@ -1,37 +1,30 @@
-"""Generate the local secrets and TLS material for the cloud rehearsal.
+"""What secrets a deployment has and how they are made.
 
-Run from the repository root::
-
-    uv run python scripts/make_secrets.py [--out secrets] [--force]
-
-One file per secret is written into the output directory (directory 0700; files 0644 where a
-non-root container must read them, 0600 for the rest, see the mode rule in the source):
-Postgres superuser and per-role passwords, one DSN per service login (``sslmode=require``), the
-bootstrap admin key, the oauth2-proxy cookie secret, the Dex client secret, the shared secret
-between Caddy and the console (``console_proxy_secret``), MinIO credentials
-(the root login, plus a bucket-scoped login for MLflow in an AWS shared-credentials file), a
-local CA and a server certificate per database and for Caddy. For the SSO of the cloud rehearsal
-it also writes three demo users (viewer, approver, admin): plaintext passwords in
-``demo_password_<user>`` (rehearsal only), their bcrypt hashes, and the complete Dex
-configuration ``dex_config``, whose issuer and redirect URL carry the public HTTPS port
-(``--https-port`` or ``PEYTO_HTTPS_PORT``, default 8443). Existing files are kept unless
-``--force`` is given (which does not change the passwords of a database that already has a
-volume, see docs/deploy.md); missing files are filled in and the derived files are rebuilt from the
-stored values. Only file names are printed, never values.
+``ensure_local_secrets`` fills any ``SecretStore`` (a folder of files or the OS keychain) with the
+secrets of the cloud rehearsal: Postgres superuser and per-role passwords, one DSN per service
+login (``sslmode=require``), the bootstrap admin key, the oauth2-proxy cookie secret, the Dex
+client secret, the shared secret between Caddy and the console (``console_proxy_secret``), MinIO
+credentials (the root login, plus a bucket-scoped login for MLflow in an AWS shared-credentials
+file), a local CA and a server certificate per database and for Caddy. For the SSO of the cloud
+rehearsal it also stores three demo users (viewer, approver, admin): plaintext passwords in
+``demo_password_<user>`` (rehearsal only) and their bcrypt hashes. The complete Dex configuration
+``dex_config`` carries the public HTTPS port in its issuer and redirect URL, and holds more than a
+Windows Credential Manager item can (see ``WINDOWS_ITEM_CHARS``), so it is derived at use
+(``derived_at_use``) and only stored for the file store, where Compose reads it as a file.
+Existing values are kept unless ``force`` is given (which does not change the passwords of a
+database that already has a volume, see docs/deploy.md); missing values are filled in and the
+derived ones are rebuilt from the stored values. Only names are reported, never values.
 """
 
 from __future__ import annotations
 
-import argparse
 import base64
 import datetime as dt
 import ipaddress
 import json
-import os
+import re
 import secrets
-import sys
-from collections.abc import Sequence
-from pathlib import Path
+from collections.abc import Callable, Sequence
 from urllib.parse import quote
 
 import bcrypt
@@ -40,14 +33,23 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from peyto.secrets_cli.stores import SecretStore
+
 __all__ = [
     "APP_ROLES",
+    "COMPOSE_SECRETS",
     "DB_SERVICES",
+    "DEFAULT_HTTPS_PORT",
     "DEMO_USERS",
+    "DERIVED_AT_USE",
     "DSN_FILES",
-    "FEATURE_ROLES",
-    "main",
-    "make_secrets",
+    "FORCE_WARNING",
+    "PUBLIC_HOST",
+    "WINDOWS_ITEM_CHARS",
+    "derived_at_use",
+    "dex_config_text",
+    "ensure_local_secrets",
+    "env_var_for",
 ]
 
 APP_ROLES = (
@@ -107,8 +109,6 @@ SECRET_BYTES = 32
 KEY_HEX_BYTES = 32  # 64 hex characters after the "pk_" prefix
 CERT_DAYS = 825
 CA_DAYS = 3650
-DIR_MODE = 0o700
-FILE_MODE = 0o600
 MINIO_USER = "peyto-minio"
 MINIO_MLFLOW_USER = "peyto-mlflow"  # scoped to the mlflow bucket by minio-init
 
@@ -124,16 +124,63 @@ DEMO_USERS = (
 )
 DEMO_PASSWORD_BYTES = 16
 BCRYPT_ROUNDS = 10
-# Modes. Compose bind-mounts a secret with the host file's mode and owner, and the peyto services
-# (uid 10001), Dex, oauth2-proxy and the database images run as other users than the host user,
-# so on a Linux host the files they read must be world-readable. The secrets directory itself is
-# 0700 and owned by the host user, and that is what keeps other host users out. Only files no
-# container reads as a non-root user stay 0600: the CA key (never mounted), the demo passwords
-# and their hashes (only the finished dex_config is mounted) and the TLS private keys (read by
-# root: the Postgres shim copies them, Caddy runs as root).
-PRIVATE_PREFIXES = ("demo_password_", "demo_hash_")
-PRIVATE_SUFFIXES = (".key",)
-SHARED_MODE = 0o644
+# The sorted names compose.cloud.yaml declares (a test keeps this equal to the file).
+COMPOSE_SECRETS = (
+    "alert_webhook",
+    "bootstrap_admin_key",
+    "ca.crt",
+    "caddy.crt",
+    "caddy.key",
+    "console_proxy_secret",
+    "dex_client_secret",
+    "dex_config",
+    "dsn_api",
+    "dsn_console",
+    "dsn_exp",
+    "dsn_features_loader",
+    "dsn_features_reader",
+    "dsn_inf",
+    "dsn_migrate_app",
+    "dsn_migrate_features",
+    "dsn_mlflow_backend",
+    "dsn_monitor",
+    "dsn_monitor_api",
+    "dsn_serve",
+    "feast-db.crt",
+    "feast-db.key",
+    "feast_db_password",
+    "marquez-db.crt",
+    "marquez-db.key",
+    "marquez_db_password",
+    "minio_aws_credentials",
+    "minio_mlflow_password",
+    "minio_mlflow_user",
+    "minio_root_password",
+    "minio_root_user",
+    "oauth2_proxy_cookie_secret",
+    "postgres.crt",
+    "postgres.key",
+    "postgres_password",
+    "role_password_api_role",
+    "role_password_console_role",
+    "role_password_exp_role",
+    "role_password_feast",
+    "role_password_feast_serve",
+    "role_password_feast_worker",
+    "role_password_feature_loader",
+    "role_password_feature_reader",
+    "role_password_inf_role",
+    "role_password_marquez_role",
+    "role_password_mlflow_role",
+    "role_password_monitor_role",
+    "role_password_serve_role",
+    "scheduler_api_key",
+)
+# Never stored in a keychain: built from stored values when the environment is assembled.
+DERIVED_AT_USE = ("dex_config",)
+# A Windows Credential Manager item is 2560 bytes of UTF-16: about 1280 characters.
+WINDOWS_ITEM_CHARS = 1280
+ENV_PREFIX = "PEYTO_SECRET_"
 
 
 FORCE_WARNING = (
@@ -144,60 +191,37 @@ FORCE_WARNING = (
 )
 
 
-def _write(path: Path, data: bytes | str, mode: int | None = None) -> None:
-    """Atomically write ``data`` to ``path`` with ``mode`` (the rule for its name by default)."""
-    raw = data.encode() if isinstance(data, str) else data
-    mode = _mode_of(path.name) if mode is None else mode
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(raw)
-    tmp.chmod(mode)
-    os.replace(tmp, path)
-
-
-def _mode_of(name: str) -> int:
-    """0600 for the files no non-root container reads, else 0644 (see the comment above)."""
-    if name.startswith(PRIVATE_PREFIXES) or name.endswith(PRIVATE_SUFFIXES):
-        return FILE_MODE
-    return SHARED_MODE
-
-
-def _apply_modes(out: Path) -> None:
-    """Bring every file to its mode, so a directory made by an older version is fixed too."""
-    for path in out.iterdir():
-        if path.is_file():
-            path.chmod(_mode_of(path.name))
+def env_var_for(name: str) -> str:
+    """The environment variable ``peyto-secrets exec`` uses for the secret ``name``."""
+    return ENV_PREFIX + re.sub(r"[^A-Z0-9]", "_", name.upper())
 
 
 class _Generator:
-    """Writes the secret files, remembering what it did (names only)."""
+    """Writes secrets into a store, remembering what it did (names only)."""
 
-    def __init__(self, out: Path, force: bool) -> None:
-        self.out = out
+    def __init__(self, store: SecretStore, force: bool) -> None:
+        self.store = store
         self.force = force
         self.report: list[str] = []
 
-    def path(self, name: str) -> Path:
-        return self.out / name
+    def has(self, name: str) -> bool:
+        return self.store.get(name) is not None
 
     def secret(self, name: str, value: str) -> None:
-        """Write a secret unless it exists (or ``--force`` rotates it)."""
-        path = self.path(name)
-        if path.exists() and not self.force:
+        """Store a secret unless it exists (or ``force`` rotates it)."""
+        if self.has(name) and not self.force:
             return
-        _write(path, value)
+        self.store.put(name, value)
         self.report.append(f"wrote {name}")
 
     def read(self, name: str) -> str:
-        return self.path(name).read_text().strip()
+        return (self.store.get(name) or "").strip()
 
     def derived(self, name: str, content: str) -> None:
-        """Write a derived file only when its content differs."""
-        path = self.path(name)
-        if path.exists() and path.read_text() == content:
+        """Store a derived value only when it differs."""
+        if self.store.get(name) == content:
             return
-        _write(path, content)
+        self.store.put(name, content)
         self.report.append(f"wrote {name}")
 
 
@@ -212,12 +236,12 @@ def _new_key() -> ec.EllipticCurvePrivateKey:
     return ec.generate_private_key(ec.SECP256R1())
 
 
-def _key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
+def _key_pem(key: ec.EllipticCurvePrivateKey) -> str:
     return key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
-    )
+    ).decode()
 
 
 def _name(common_name: str) -> x509.Name:
@@ -306,43 +330,58 @@ def _make_server_cert(
     return key, cert
 
 
+def _pem(cert: x509.Certificate) -> str:
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _load_cert(pem: str | None) -> x509.Certificate:
+    return x509.load_pem_x509_certificate((pem or "").encode())
+
+
+def _load_ca_key(pem: str | None) -> ec.EllipticCurvePrivateKey:
+    loaded = serialization.load_pem_private_key((pem or "").encode(), None)
+    if not isinstance(loaded, ec.EllipticCurvePrivateKey):
+        raise TypeError(f"{CA_NAME}.key is not an EC private key")
+    return loaded
+
+
+def _ca_is_stale(gen: _Generator, ca_crt: str) -> bool:
+    """A CA without key identifiers is rejected by strict verifiers: it is reissued."""
+    old = _load_cert(gen.store.get(ca_crt))
+    try:
+        old.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+    except x509.ExtensionNotFound:
+        gen.report.append(
+            f"regenerating {ca_crt}: the existing CA has no key identifiers (strict "
+            "verifiers reject it); every server certificate is reissued under the new CA"
+        )
+        return True
+    return False
+
+
 def _write_tls(gen: _Generator) -> None:
     ca_crt, ca_key_name = f"{CA_NAME}.crt", f"{CA_NAME}.key"
-    present = gen.path(ca_crt).exists() and gen.path(ca_key_name).exists()
-    stale = False
-    if present and not gen.force:
-        old = x509.load_pem_x509_certificate(gen.path(ca_crt).read_bytes())
-        try:
-            old.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
-        except x509.ExtensionNotFound:
-            stale = True
-            gen.report.append(
-                f"regenerating {ca_crt}: the existing CA has no key identifiers (strict "
-                "verifiers reject it); every server certificate is reissued under the new CA"
-            )
+    present = gen.has(ca_crt) and gen.has(ca_key_name)
+    stale = present and not gen.force and _ca_is_stale(gen, ca_crt)
     ca_rebuilt = gen.force or not present or stale
     if ca_rebuilt:
         ca_key, ca_cert = _make_ca()
-        _write(gen.path(ca_key_name), _key_pem(ca_key))
-        _write(gen.path(ca_crt), ca_cert.public_bytes(serialization.Encoding.PEM))
+        gen.store.put(ca_key_name, _key_pem(ca_key))
+        gen.store.put(ca_crt, _pem(ca_cert))
         gen.report.extend([f"wrote {ca_key_name}", f"wrote {ca_crt}"])
     else:
-        ca_cert = x509.load_pem_x509_certificate(gen.path(ca_crt).read_bytes())
-        loaded = serialization.load_pem_private_key(gen.path(ca_key_name).read_bytes(), None)
-        if not isinstance(loaded, ec.EllipticCurvePrivateKey):
-            raise TypeError(f"{ca_key_name} is not an EC private key")
-        ca_key = loaded
+        ca_cert = _load_cert(gen.store.get(ca_crt))
+        ca_key = _load_ca_key(gen.store.get(ca_key_name))
     # Caddy's certificate for the public name, signed by the same CA (oauth2-proxy trusts ca.crt).
     leaves: dict[str, tuple[str, ...]] = {s: () for s in DB_SERVICES}
     leaves["caddy"] = (PUBLIC_HOST,)
     for service, names in leaves.items():
         crt, key_name = f"{service}.crt", f"{service}.key"
-        complete = gen.path(crt).exists() and gen.path(key_name).exists()
-        if complete and not ca_rebuilt and not gen.force:
+        if gen.has(crt) and gen.has(key_name) and not ca_rebuilt and not gen.force:
             continue
         key, cert = _make_server_cert(service, ca_key, ca_cert, names)
-        _write(gen.path(key_name), _key_pem(key))
-        _write(gen.path(crt), cert.public_bytes(serialization.Encoding.PEM))
+        gen.store.put(key_name, _key_pem(key))
+        gen.store.put(crt, _pem(cert))
         gen.report.extend([f"wrote {key_name}", f"wrote {crt}"])
 
 
@@ -354,25 +393,34 @@ def _hash_matches(password: bytes, stored: bytes) -> bool:
         return False
 
 
-def _demo_hash(gen: _Generator, user: str) -> str:
-    """The bcrypt hash of a demo user's password; kept while it still matches the password."""
+def _demo_hash(gen: _Generator, user: str) -> None:
+    """Store the bcrypt hash of a demo user's password; kept while it still matches."""
     password = gen.read(f"demo_password_{user}").encode()
     name = f"demo_hash_{user}"
-    path = gen.path(name)
-    if path.exists() and _hash_matches(password, path.read_bytes().strip()):
-        return path.read_text().strip()
-    hashed = bcrypt.hashpw(password, bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode()
-    _write(path, hashed)
+    stored = gen.store.get(name)
+    if stored is not None and _hash_matches(password, stored.strip().encode()):
+        return
+    gen.store.put(name, bcrypt.hashpw(password, bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode())
     gen.report.append(f"wrote {name}")
-    return hashed
 
 
-def _dex_config(gen: _Generator, https_port: int) -> str:
+def dex_config_text(get: Callable[[str], str | None], https_port: int) -> str:
     """Static Dex configuration: one OIDC client for oauth2-proxy and the demo users.
 
     Built as a dict and written with ``json.dumps``: JSON is valid YAML, and it quotes every
-    value (bcrypt hashes hold ``$``).
+    value (bcrypt hashes hold ``$``). It reads the stored client secret and demo hashes through
+    ``get`` and never hashes anything, so it is cheap.
+
+    Raises:
+        KeyError: An input is missing; the message names it, never a value.
     """
+
+    def need(name: str) -> str:
+        value = get(name)
+        if value is None:
+            raise KeyError(name)
+        return value.strip()
+
     origin = f"https://{PUBLIC_HOST}:{https_port}"
     config = {
         "issuer": f"{origin}/dex",
@@ -385,7 +433,7 @@ def _dex_config(gen: _Generator, https_port: int) -> str:
             {
                 "id": OIDC_CLIENT_ID,
                 "name": OIDC_CLIENT_ID,
-                "secret": gen.read("dex_client_secret"),
+                "secret": need("dex_client_secret"),
                 "redirectURIs": [f"{origin}/oauth2/callback"],
             }
         ],
@@ -394,32 +442,45 @@ def _dex_config(gen: _Generator, https_port: int) -> str:
                 "email": f"{user}@{PUBLIC_HOST}",
                 "username": user,
                 "userID": f"peyto-demo-{user}",
-                "hash": _demo_hash(gen, user),
+                "hash": need(f"demo_hash_{user}"),
                 "groups": [group],
             }
             for user, group in DEMO_USERS
         ],
     }
-    header = (
-        "# Generated by scripts/make_secrets.py. Holds the client secret and the password hashes."
-    )
+    header = "# Generated by peyto-secrets. Holds the client secret and the password hashes."
     return f"{header}\n{json.dumps(config, indent=2)}\n"
 
 
-def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS_PORT) -> list[str]:
-    """Create or complete the secrets directory.
+def derived_at_use(store: SecretStore, *, https_port: int) -> dict[str, str]:
+    """The ``DERIVED_AT_USE`` values, built from what ``store`` holds.
+
+    Raises:
+        KeyError: An input is missing; the message names it, never a value.
+    """
+    return {"dex_config": dex_config_text(store.get, https_port)}
+
+
+def ensure_local_secrets(
+    store: SecretStore,
+    *,
+    force: bool = False,
+    https_port: int = DEFAULT_HTTPS_PORT,
+    materialize: bool = True,
+) -> list[str]:
+    """Create or complete the secrets in ``store``.
 
     Args:
-        out: Target directory (created with mode 0700).
-        force: Rotate every secret and certificate instead of keeping existing files.
+        store: Where the values go.
+        force: Rotate every secret and certificate instead of keeping existing ones.
         https_port: Public HTTPS port of Caddy; part of the Dex issuer and redirect URL.
+        materialize: Also store the ``DERIVED_AT_USE`` items (the file store: Compose reads
+            ``dex_config`` as a file). The keychain derives them at use instead.
 
     Returns:
-        Report lines naming the files written (never their contents).
+        Report lines naming what was written (never values).
     """
-    out.mkdir(parents=True, exist_ok=True)
-    out.chmod(DIR_MODE)
-    gen = _Generator(out, force)
+    gen = _Generator(store, force)
 
     for name in DB_SERVICES.values():
         gen.secret(name, secrets.token_urlsafe(SECRET_BYTES))
@@ -428,9 +489,9 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
 
     gen.secret("bootstrap_admin_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
     gen.secret("scheduler_api_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
-    # Optional alert webhook URL: an empty file keeps alerts "recorded only"; never rotated.
-    if not gen.path("alert_webhook").exists():
-        _write(gen.path("alert_webhook"), "")
+    # Optional alert webhook URL: an empty value keeps alerts "recorded only"; never rotated.
+    if not gen.has("alert_webhook"):
+        store.put("alert_webhook", "")
         gen.report.append("wrote alert_webhook")
     gen.secret(
         "oauth2_proxy_cookie_secret",
@@ -456,33 +517,10 @@ def make_secrets(out: Path, force: bool = False, https_port: int = DEFAULT_HTTPS
         f"aws_secret_access_key = {gen.read('minio_mlflow_password')}\n",
     )
 
-    gen.derived("dex_config", _dex_config(gen, https_port))
+    for user, _ in DEMO_USERS:
+        _demo_hash(gen, user)
+    if materialize:
+        gen.derived("dex_config", derived_at_use(store, https_port=https_port)["dex_config"])
 
     _write_tls(gen)
-    _apply_modes(out)
     return gen.report
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Command-line entry point; prints the names of the files it wrote."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument("--out", type=Path, default=Path("secrets"), help="output directory")
-    parser.add_argument("--force", action="store_true", help="rotate existing secrets")
-    parser.add_argument(
-        "--https-port",
-        type=int,
-        default=int(os.environ.get("PEYTO_HTTPS_PORT", DEFAULT_HTTPS_PORT)),
-        help="public HTTPS port of Caddy (default: $PEYTO_HTTPS_PORT or 8443)",
-    )
-    args = parser.parse_args(argv)
-    if args.force:
-        print(FORCE_WARNING, file=sys.stderr)
-    report = make_secrets(args.out, force=args.force, https_port=args.https_port)
-    for line in report:
-        print(line)
-    print(f"{len(report)} file(s) written in {args.out}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -10,13 +10,78 @@
 
 <p align="center">
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-3776AB">
+  <img alt="Typed: mypy strict" src="https://img.shields.io/badge/typed-mypy%20strict-2A6DB2">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
   <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange">
 </p>
 
 ---
 
-Most forecasting code starts as a notebook and ends up as a tangle of cron jobs, ad-hoc tables and "which model is live?" questions. **peyto** is the platform layer underneath: you describe *what* to forecast and *when*, plug in *any* model, and the platform takes care of the time logic, runs, retries, publishing and safe promotion to production.
+Most forecasting code starts as a notebook and ends up as a tangle of cron jobs, ad-hoc tables and "which model is live?" questions. **peyto** is the layer underneath. You describe *what* to forecast and *when*, plug in *any* model, and peyto takes care of the time logic, runs, retries, publishing and safe promotion to production.
+
+peyto is a typed Python 3.12 package. Its building blocks (time grids, the model contract, backtests, the conformance gate) are plain Python you can import in a notebook or a test. The same package also ships the services that run them around the clock. An HTTP API, queue workers, online serving, monitoring and a scheduler run from one image, deployed with Docker Compose today and on AWS next.
+
+## Highlights
+
+- 🗄️ **Feature-store first.** Every model reads its inputs from one feature store, as of a point in time. A backtest therefore sees exactly what was known on that day and nothing later, so the accuracy you measure is the accuracy you get. Training and serving share the same feature definitions, and any past forecast can be rebuilt to explain what the model saw.
+- 🕒 **Time you define.** Forecast every 10 minutes, every day, on market days or on your own calendar. You describe the grid once, and the origin, the target periods, run times and deadlines all follow from it. Holidays, daylight-saving changes and late data are handled in one place, so the same platform serves a high-frequency and a daily forecast without special cases.
+- 🧩 **Any model.** Bring a model by implementing four methods and registering an entry point. Before it is accepted, a conformance gate checks that it doesn't look past the origin, returns the right shape and saves and loads without loss. Plugin bugs show up at registration rather than as a strange forecast in production, which keeps the door open to new libraries without lowering the bar.
+- 🛡️ **Runs you can rely on.** Workers hold fenced leases, retry patiently when data arrives late, and publish through a ledger that allows exactly one forecast per spec and origin. A crashed or stalled worker can never overwrite a newer result, and consumers never read a half-written batch, so downstream systems can trust whatever they find.
+- 🚦 **Safe promotion.** A new model version has to beat a seasonal-naive benchmark and the current champion on the same backtest origins, and then a person approves it. Rollback is a single call, and every change is audited. Production only moves on evidence, and a bad release costs minutes rather than a postmortem.
+- 📈 **Scales out, not up.** The API keeps no state, workers are added per queue, and each component connects with its own connection string. When load grows you add processes, split databases onto their own servers or shard forecasts by spec, all through configuration. Because the feature store has its own server, its heavy point-in-time joins never slow down the job queue.
+- 🧱 **Few moving parts.** State and queues live in Postgres; there is no message broker. A job and its forecast are committed in the same transaction, so "done" always means the forecast exists, and there is one system to back up, monitor and reason about.
+
+## Quick start
+
+### Install
+
+```bash
+uv add "peyto @ git+https://github.com/pooyansh/peyto"
+# with pip
+pip install "peyto @ git+https://github.com/pooyansh/peyto"
+```
+
+The core install is the library (time grids, contracts, plugins, conformance). Services and integrations are optional extras.
+
+| Extra | Adds |
+|---|---|
+| `api`, `worker`, `monitor`, `scheduler` | the control-plane API, queue workers, monitoring and the built-in scheduler |
+| `console` | the read-only web console |
+| `feast` | the Feast-backed feature store |
+| `mlflow` | the MLflow model registry |
+| `lineage`, `prefect` | OpenLineage events and the Prefect scheduler |
+| `deploy` | live checks for `peyto-deploy` |
+| `secrets-aws`, `secrets-azure`, `secrets-gcp` | cloud secret managers |
+
+### Use it from Python
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from peyto.conformance import run_conformance
+from peyto.plugins.seasonal_naive import SeasonalNaive, SeasonalNaiveParams
+from peyto.testing.synthetic import make_inputs
+from peyto.timegrid import FixedGrid, last_complete, target_periods
+
+# A 10-minute grid whose data is complete 2 minutes after each period ends.
+grid = FixedGrid(every=timedelta(minutes=10), tz="UTC")
+now = datetime(2026, 12, 8, 10, 23, tzinfo=timezone.utc)
+origin = last_complete(grid, at=now, data_lag=timedelta(minutes=2))
+print(origin.start)  # 2026-12-08 10:10:00+00:00
+print([p.start.strftime("%H:%M") for p in target_periods(grid, origin.start, steps=3)])
+# ['10:20', '10:30', '10:40']
+
+# Fit and forecast with the reference model on synthetic data.
+inputs = make_inputs(grid=grid, n_series=2, n_periods=288, horizon=6)
+model = SeasonalNaive(SeasonalNaiveParams(season_length=144)).fit(inputs)
+forecast = model.predict(inputs, quantiles=(0.1, 0.5, 0.9))
+print(forecast.table.select(["series_id", "ds", "h", "mean", "q10", "q90"]))
+
+# The same gate a model must pass before the platform accepts it.
+print(run_conformance(SeasonalNaive).passed)
+```
+
+To try a model on exactly the inputs production would see, against a real feature store, use the notebook SDK `peyto.experiment` ([docs/experiment.md](docs/experiment.md)).
 
 ## How it works
 
@@ -90,25 +155,7 @@ The path from a new class to production:
 | **Backtest** | A worker runs a walk-forward backtest that scores the model against seasonal-naive and the current champion on the same origins. |
 | **Promotion** | If it clears the spec's gate and is approved, it becomes champion, and inference workers load it from the registry. |
 
-You can try a model on exactly the inputs production would see before any of this, from a notebook with `peyto.experiment` ([docs/experiment.md](docs/experiment.md)). The reference implementation is [`seasonal_naive`](src/peyto/plugins/seasonal_naive.py).
-
-## Highlights
-
-- 🗄️ **Feature-store first.** Every model reads its inputs from one feature store, as of a point in time. A backtest therefore sees exactly what was known on that day and nothing later, so the accuracy you measure is the accuracy you get. Training and serving share the same feature definitions, and any past forecast can be rebuilt to explain what the model saw.
-- 🕒 **Time you define.** Forecast every 10 minutes, every day, on market days or on your own calendar. You describe the grid once, and the origin, the target periods, run times and deadlines all follow from it. Holidays, daylight-saving changes and late data are handled in one place, so the same platform serves a high-frequency and a daily forecast without special cases.
-- 🧩 **Any model.** Bring a model by implementing four methods and registering an entry point. Before it is accepted, a conformance gate checks that it doesn't look past the origin, returns the right shape and saves and loads without loss. Plugin bugs show up at registration rather than as a strange forecast in production, which keeps the door open to new libraries without lowering the bar.
-- 🛡️ **Runs you can rely on.** Workers hold fenced leases, retry patiently when data arrives late, and publish through a ledger that allows exactly one forecast per spec and origin. A crashed or stalled worker can never overwrite a newer result, and consumers never read a half-written batch, so downstream systems can trust whatever they find.
-- 🚦 **Safe promotion.** A new model version has to beat a seasonal-naive benchmark and the current champion on the same backtest origins, and then a person approves it. Rollback is a single call, and every change is audited. Production only moves on evidence, and a bad release costs minutes rather than a postmortem.
-- 📈 **Scales out, not up.** The API keeps no state, workers are added per queue, and each component connects with its own connection string. When load grows you add processes, split databases onto their own servers or shard forecasts by spec, all through configuration. Because the feature store has its own server, its heavy point-in-time joins never slow down the job queue.
-- 🧱 **Few moving parts.** State and queues live in Postgres; there is no message broker. A job and its forecast are committed in the same transaction, so "done" always means the forecast exists, and there is one system to back up, monitor and reason about.
-
-## Architecture
-
-<p align="center">
-  <img src="docs/architecture.svg" alt="peyto v0 architecture" width="100%">
-</p>
-
-The platform Postgres holds specs, jobs, forecasts and the model registry's backend. The feature store runs on its own Postgres server, so heavy point-in-time joins never slow the job queue. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
+The reference implementation is [`seasonal_naive`](src/peyto/plugins/seasonal_naive.py).
 
 ## Feature-store first
 
@@ -123,43 +170,15 @@ No model, worker or notebook reads source tables directly. Every input goes thro
 | **Versioned** | Feature services in use are never edited. Changes ship as `_v2`, so old models keep running. |
 | **Own storage, swappable** | The feature store runs on its own Postgres. Its offline store can move to Parquet or a warehouse, and its online store to Redis, by configuration. |
 
-## Status
+## Architecture
 
-peyto is in **early development**: the end-to-end pipeline runs (backtest, train, promote, predict, publish); the feature store is Feast-backed and online serving answers from the online store with the same numbers as batch; monitoring scores forecasts, raises alerts and retrains on decay; a scheduler creates the runs and every run emits lineage. Cloud and Kubernetes deployment is in progress, and an MCP server follows.
+<p align="center">
+  <img src="docs/architecture.svg" alt="peyto v0 architecture" width="100%">
+</p>
 
-| | Milestone | |
-|---|---|---|
-| ✅ | Time model, model contracts, conformance gate, `seasonal_naive` and `ar_recursive` | M1 |
-| ✅ | Postgres job queue with fenced leases, chains and tick collapse | M2 |
-| ✅ | Exactly-once publishing with a (spec, origin) ledger | M3 |
-| ✅ | Model registry (filesystem and MLflow), promotion gate and audited rollback | M5 |
-| ✅ | Specs with validation and retrain rules, and the HTTP control-plane API (API keys and roles) | M4 |
-| ✅ | Lightweight read-only web console | |
-| ✅ | Workers and the first end-to-end run: backtest → train → promote → predict → publish | M6 |
-| ✅ | Feast-backed feature store: point-in-time reads, incremental materialize | M7 |
-| ✅ | Online serving: low-latency forecasts from the champion and the online store, with the same numbers as batch | M8 |
-| ✅ | Monitoring: accuracy scoring, data and job checks, alerts, decay-triggered retrain | M9 |
-| ✅ | Scheduler and lineage | M10 |
-| 📋 | Cloud and Kubernetes deployment. AWS first, then Azure and GCP, with each compute unit deployed separately, a pluggable secrets manager and SSO, and `docker compose` kept for local runs. One config file describes a deployment, local Docker or managed cloud services, and `peyto-deploy` renders it for each target | M12 |
-| 📋 | MCP server, so assistants and agents can query forecasts and request runs through the API's own keys and roles (FastMCP is one option) | M11 |
-| 📋 | Access and governance. An SDK that reaches a running peyto with only its URL and a login, per-dataset access checked at one point for every read, and user, group and permission management with an audit of who can access what | Future |
+The platform Postgres holds specs, jobs, forecasts and the model registry's backend. The feature store runs on its own Postgres server, so heavy point-in-time joins never slow the job queue. Three queues (experiment, inference, monitoring) are served by separate workers that share one image. The full design is in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html).
 
-Open design questions: a flexible quantile model (any levels, such as a 95% interval), and the health-monitoring stack.
-
-## Getting started
-
-You need Python 3.12 and [uv](https://docs.astral.sh/uv/). Docker is only needed for the integration tests.
-
-```bash
-git clone git@github.com:pooyansh/peyto.git && cd peyto
-uv sync
-
-uv run pytest -m "not integration"   # fast unit suite, no Docker
-uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow on SQLite
-uv run ruff check . && uv run mypy src
-```
-
-### Run the stack
+## Run the full stack
 
 A plain `docker compose up --build` starts the platform Postgres, the feature-store Postgres, MLflow and Marquez with its own Postgres. The `migrate` and `feast-apply` jobs then set up the schemas and the feature definitions and exit. The long-running services are the `api`, the experiment and inference workers (`worker-exp`, `worker-inf`), the `monitor`, the built-in `scheduler` and the `console`.
 
@@ -184,7 +203,7 @@ Every published port (api, serve, console, MLflow, Marquez, Prefect) is bound to
 
 To run the stack from a deployment file instead, see [Deployment file](docs/deploy.md#deployment-file).
 
-### Watch it work: the web console
+### Web console
 
 A small read-only console shows the system live. Pages:
 - **Queue:** depth by queue and state, runnable versus blocked work, live leases with heartbeat ages.
@@ -202,35 +221,42 @@ uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app
 
 The time playground works without a database. The console has no login of its own; [docs/console.md](docs/console.md) explains how to run it and how the cloud overlay adds sign-in.
 
-### Write a model plugin
+### Command-line tools
 
-```python
-from peyto.contracts import Capabilities, ForecastInputs, ForecastOutput
+| Command | What it does |
+|---|---|
+| `peyto-api` | HTTP control-plane API for specs, runs, models and schedules |
+| `peyto-worker` | queue worker for backtest, train, predict and materialize jobs |
+| `peyto-serve` | low-latency online forecasts from the champion model |
+| `peyto-monitor` | accuracy scoring, data and job checks, alerts and decay-triggered retrain |
+| `peyto-scheduler` | creates runs from each spec's schedule |
+| `peyto-console` | read-only web console |
+| `peyto-migrate` | applies the Postgres schema and roles |
+| `peyto-load` | loads observations into the feature store |
+| `peyto-feast-apply` | registers the Feast feature definitions |
+| `peyto-deploy` | renders and checks a deployment from one `peyto.deploy.yaml` |
 
+## Roadmap
 
-class MyModel:
-    name = "my_model"  # must match the entry-point name
-    version = "0.1.0"
-    capabilities = Capabilities(
-        requires_fit=True,
-        global_model=True,
-        past_covariates=False,
-        future_covariates=False,
-        static_covariates=False,
-        output="quantile",
-    )
-    params_schema = MyParams  # a pydantic model
+The full pipeline runs today, from backtest and training through promotion, batch and online prediction, publishing, monitoring and scheduled runs with lineage. Work in progress and next:
 
-    def fit(self, inputs: ForecastInputs, *, seed=None): ...
-    def predict(self, inputs: ForecastInputs, *, quantiles=(0.5,)) -> ForecastOutput: ...
-    def save(self, directory): ...
-    @classmethod
-    def load(cls, directory, manifest): ...
+- **Cloud deployment.** One deployment file renders a local Compose stack, a cloud rehearsal with single sign-on, or AWS (ECS Fargate, RDS, S3 and Cognito), with Kubernetes, Azure and GCP after that. Secrets stay in the OS keychain or the cloud's secret manager, never in files.
+- **MCP server.** Assistants and agents query forecasts and request runs through the API's own keys and roles.
+- **Access and governance.** An SDK that reaches a running peyto with only its URL and a login, per-dataset access checks, and user, group and permission management.
+
+## Development
+
+```bash
+git clone git@github.com:pooyansh/peyto.git && cd peyto
+uv sync
+
+uv run pytest -m "not integration"   # fast unit suite, no Docker
+uv run pytest -m integration         # Postgres 16 (testcontainers) and MLflow on SQLite
+uv run ruff check . && uv run mypy src
 ```
 
-Register it under the `peyto.models` entry point. `run_conformance(MyModel)` then tells you whether it is ready.
-
-## Project layout
+<details>
+<summary>Project layout</summary>
 
 ```
 src/peyto/timegrid/     periods, grids, origin, run and lag rules
@@ -267,6 +293,8 @@ scripts/                compose smoke test and secrets generator
 notebooks/              example experiment notebook
 docs/                   design document, decisions log, architecture diagram
 ```
+
+</details>
 
 ## Documentation
 

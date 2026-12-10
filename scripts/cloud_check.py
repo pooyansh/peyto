@@ -1,10 +1,11 @@
 """Live check of the cloud overlay (compose.cloud.yaml): databases and front door.
 
-Generates throw-away secrets, starts the databases, ``migrate``, ``bootstrap-key``, MinIO,
+Generates throw-away secrets (``--store file``, the default, or ``--store keychain``: a throw-away
+keychain service, deleted at the end), starts the databases, ``migrate``, ``bootstrap-key``, MinIO,
 MLflow, one worker and ``caddy`` (with everything caddy waits for) under the project
 ``peyto-cloudcheck``, asserts what the overlay promises, then removes everything (``down -v``)::
 
-    uv run python scripts/cloud_check.py [--keep]
+    uv run python scripts/cloud_check.py [--keep] [--store file|keychain]
 
 Checks: (a) migrate and bootstrap-key exit 0; (b) a TCP login without TLS is rejected even with
 the right password; (c) a TCP login without a password is rejected; (d) ``sslmode=require`` with
@@ -24,7 +25,11 @@ credentials lands in the MinIO ``mlflow`` bucket, MinIO has no host port and sit
 network only, the MLflow UI and REST work behind the login, and no database or MinIO secret value
 appears in the command, environment, process list or logs of mlflow, minio and the peyto services;
 MLflow's MinIO login is a bucket-scoped user (it lists its bucket, cannot create buckets or
-administer) and the MLflow container has no MinIO root credential.
+administer) and the MLflow container has no MinIO root credential; (n) no secret value in the
+output of ``docker compose config`` (n3) or in any container's ``docker inspect`` (n4), and, with
+``--store keychain``, no file under the repository holds a value (n1) and ``secrets/`` was not
+touched (n2). The guarantee stops at Docker's own VM disk (container environment and writable
+layer), which these checks do not see.
 Needs Docker and Compose >= 2.24.4.
 Exits 0 when every check passes. Passwords are never printed.
 """
@@ -46,9 +51,14 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 
 import httpx
-from make_secrets import PUBLIC_HOST
 
 from peyto.deploy.check import resolve_to_loopback
+from peyto.deploy.config import DeployConfig
+from peyto.deploy.render import render, write_rendered
+from peyto.deploy.render.compose import compose_args
+from peyto.secrets_cli.catalog import PUBLIC_HOST, ensure_local_secrets
+from peyto.secrets_cli.cli import secret_env
+from peyto.secrets_cli.stores import FileStore, KeychainStore, SecretStore, open_keychain
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
@@ -65,8 +75,12 @@ SERVICES = (
     "minio-init",
     "mlflow",
     "worker-exp",
+    "monitor",
 )
 MIN_SECRET_LEN = 8
+SCAN_MIN_LEN = 16  # shorter values are too common in files to mean a leak
+SCAN_MAX_BYTES = 10 * 1024 * 1024
+SCAN_SKIP = (".venv", ".git", "node_modules")
 WAIT_SECONDS = 120.0
 POLL_SECONDS = 2.0
 PSQL_TARGET = "host=postgres dbname=forecast_app user=api_role"
@@ -99,31 +113,30 @@ ROLE_RE = re.compile(r'class="who"[^>]*>([^<]*)<')
 FORM_ACTION_RE = re.compile(r'<form[^>]*action="([^"]*)"')
 SPREAD_WAIT_SECONDS = 60.0
 
-__all__ = ["FRONT_DOOR", "HTTPS_PORT", "Stack", "main"]
+__all__ = [
+    "FRONT_DOOR",
+    "HTTPS_PORT",
+    "Stack",
+    "file_stack",
+    "files_containing",
+    "keychain_stack",
+    "main",
+]
 
 
 class Stack:
     """A thin wrapper around ``docker compose`` for one project (the check's by default)."""
 
     def __init__(
-        self, secrets_dir: Path, project: str = PROJECT, env: dict[str, str] | None = None
+        self,
+        project: str = PROJECT,
+        env: dict[str, str] | None = None,
+        args: Sequence[str] | None = None,
     ) -> None:
-        self.env = {
-            **os.environ,
-            "PEYTO_SECRETS_HOST_DIR": str(secrets_dir),
-            "PEYTO_HTTPS_PORT": HTTPS_PORT,
-            **(env or {}),
-        }
-        self.base = [
-            "docker",
-            "compose",
-            "-p",
-            project,
-            "-f",
-            "compose.yaml",
-            "-f",
-            "compose.cloud.yaml",
-        ]
+        """``env`` is added to this process's environment; ``args`` follow ``docker compose``."""
+        self.env = {**os.environ, "PEYTO_HTTPS_PORT": HTTPS_PORT, **(env or {})}
+        default = ["-p", project, "-f", "compose.yaml", "-f", "compose.cloud.yaml"]
+        self.base = ["docker", "compose", *(default if args is None else args)]
 
     def run(
         self, *args: str, extra_env: dict[str, str] | None = None, stdin: str | None = None
@@ -168,6 +181,39 @@ class Stack:
         return self.run("exec", "-T", *flags, "postgres", "psql", "-w", "-Atc", sql, conninfo)
 
 
+def file_stack(
+    store: FileStore, project: str = PROJECT, env: dict[str, str] | None = None
+) -> Stack:
+    """A stack whose compose secrets are the files of ``store``."""
+    return Stack(project, {"PEYTO_SECRETS_HOST_DIR": str(store.root), **(env or {})})
+
+
+def _keychain_config(namespace: str) -> DeployConfig:
+    return DeployConfig.model_validate(
+        {
+            "version": 1,
+            "name": PROJECT,
+            "target": "compose-cloud",
+            "secrets": {"store": "keychain", "namespace": namespace},
+            "sso": {"provider": "dex"},
+            "front_door": {"host": PUBLIC_HOST, "https_port": int(HTTPS_PORT), "bind": "127.0.0.1"},
+            "services": {"api": {"replicas": REPLICAS}, "serve": {"replicas": REPLICAS}},
+        }
+    )
+
+
+def keychain_stack(store: SecretStore, namespace: str, out: str) -> Stack:
+    """A stack whose compose secrets come from the environment, as ``peyto-deploy`` renders it.
+
+    The rendered overlay goes into the folder ``out``; the secrets only into the child
+    environment (``secret_env``), never into a file.
+    """
+    config = _keychain_config(namespace)
+    write_rendered(render(config, out_rel=out), Path(out))
+    env = secret_env(store, https_port=int(HTTPS_PORT))
+    return Stack(PROJECT, env, compose_args(config, out))
+
+
 def _record(results: list[tuple[str, bool]], name: str, ok: bool) -> None:
     results.append((name, ok))
     print(f"{'PASS' if ok else 'FAIL'}  {name}")
@@ -178,22 +224,60 @@ def _docker(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
 
 
-def _secret_values(secrets_dir: Path) -> dict[str, str]:
-    """Secret name -> value, for files long enough that finding one in a log means a leak."""
-    return {
-        p.name: p.read_text().strip()
-        for p in secrets_dir.iterdir()
-        if p.is_file() and p.stat().st_size > MIN_SECRET_LEN
-    }
+def _need(store: SecretStore, name: str) -> str:
+    """The stored value of ``name``; exits naming the secret (never a value) when it is missing."""
+    value = store.get(name)
+    if value is None:
+        raise SystemExit(f"secret {name!r} is missing from {store.label}")
+    return value.strip()
 
 
-def _leaked(secrets_dir: Path, shown: str) -> list[str]:
+def _secret_values(store: SecretStore) -> dict[str, str]:
+    """Secret name -> value, for values long enough that finding one in a log means a leak."""
+    values = {name: (store.get(name) or "").strip() for name in store.names()}
+    return {name: value for name, value in values.items() if len(value) > MIN_SECRET_LEN}
+
+
+def _leaked(store: SecretStore, shown: str) -> list[str]:
     """Names of the secrets whose value appears in ``shown``."""
-    return [name for name, value in _secret_values(secrets_dir).items() if value in shown]
+    return [name for name, value in _secret_values(store).items() if value in shown]
 
 
-def _checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
-    password = (secrets_dir / "role_password_api_role").read_text().strip()
+def files_containing(
+    root: Path,
+    values: Sequence[str],
+    *,
+    min_len: int = SCAN_MIN_LEN,
+    skip: Sequence[str] = SCAN_SKIP,
+) -> list[Path]:
+    """Files under ``root`` (up to 10 MB each) whose bytes contain one of ``values``.
+
+    Values shorter than ``min_len`` are ignored and the ``skip`` folders are not entered. Only
+    paths are returned: a value is never printed.
+    """
+    needles = [v.encode() for v in values if len(v) >= min_len]
+    found: list[Path] = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for name in files:
+            path = Path(folder) / name
+            if not path.is_file() or path.is_symlink() or path.stat().st_size > SCAN_MAX_BYTES:
+                continue
+            data = path.read_bytes()
+            if any(needle in data for needle in needles):
+                found.append(path)
+    return sorted(found)
+
+
+def folder_state(root: Path) -> list[tuple[str, int]]:
+    """(name, mtime) of every entry under ``root``; empty when it does not exist."""
+    if not root.exists():
+        return []
+    return sorted((str(p.relative_to(root)), p.stat().st_mtime_ns) for p in root.rglob("*"))
+
+
+def _checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
+    password = _need(store, "role_password_api_role")
     for service in ("migrate", "bootstrap-key"):
         _record(results, f"(a) {service} exits 0", stack.exit_code(service) == 0)
     no_tls = stack.psql(f"{PSQL_TARGET} sslmode=disable", "select 1", password)
@@ -283,8 +367,8 @@ def _published(stack: Stack) -> dict[str, set[str]]:
     return found
 
 
-def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
-    ca = secrets_dir / "ca.crt"
+def _front_door_checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
+    ca = _need(store, "ca.crt")
     _record(
         results,
         "(g2) only caddy publishes host ports, on 127.0.0.1",
@@ -310,8 +394,8 @@ def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str,
         _record(
             results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
         )
-    _sso_checks(stack, secrets_dir, results)
-    _artifact_checks(stack, secrets_dir, results)
+    _sso_checks(stack, store, results)
+    _artifact_checks(stack, store, results)
     _failover_checks(stack, ca, results)
 
 
@@ -320,19 +404,19 @@ def _resolve_public_host() -> AbstractContextManager[None]:
     return resolve_to_loopback(PUBLIC_HOST)
 
 
-def _client(ca: Path) -> httpx.Client:
-    context = ssl.create_default_context(cafile=str(ca))
+def _client(ca_pem: str) -> httpx.Client:
+    context = ssl.create_default_context(cadata=ca_pem)
     context.verify_flags |= ssl.VERIFY_X509_STRICT  # the local CA must pass a strict verifier
     return httpx.Client(verify=context, timeout=HTTP_TIMEOUT)
 
 
-def _login(client: httpx.Client, secrets_dir: Path, user: str, path: str = "/") -> httpx.Response:
+def _login(client: httpx.Client, store: SecretStore, user: str, path: str = "/") -> httpx.Response:
     """Open a console URL, follow the redirects to Dex, post the demo user's password."""
     page = client.get(f"{FRONT_DOOR}{path}", follow_redirects=True)
     action = FORM_ACTION_RE.search(page.text)
     if action is None:
         return page  # not a login form: the caller's assertions will fail on it
-    password = (secrets_dir / f"demo_password_{user}").read_text().strip()
+    password = _need(store, f"demo_password_{user}")
     form = {"login": f"{user}@{PUBLIC_HOST}", "password": password}
     return client.post(page.url.join(action.group(1).replace("&amp;", "&")), data=form,
                        follow_redirects=True)  # fmt: skip
@@ -343,9 +427,9 @@ def _shown_identity(response: httpx.Response) -> str:
     return " ".join(found.group(1).replace("&middot;", "-").split()) if found else ""
 
 
-def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+def _sso_checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
     """(j) The console and MLflow need a Dex login; roles come from the Dex groups."""
-    ca = secrets_dir / "ca.crt"
+    ca = _need(store, "ca.crt")
     with _resolve_public_host(), _client(ca) as anonymous:
         first = anonymous.get(f"{FRONT_DOOR}/")
         where = first.headers.get("location", "")
@@ -376,7 +460,7 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
         _record(results, "(j5) /oauth2/auth without a cookie answers 401", auth.status_code == 401)
     for user, _group in _demo_users():
         with _resolve_public_host(), _client(ca) as session:
-            done = _login(session, secrets_dir, user)
+            done = _login(session, store, user)
             shown = _shown_identity(done)
             print(f"      {user}: {done.status_code} shows {shown!r}")
             _record(
@@ -386,9 +470,9 @@ def _sso_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]
             )
             if user == "viewer":
                 _viewer_session_checks(session, results)
-    _return_url_check(secrets_dir, results)
+    _return_url_check(store, results)
     _forged_console_check(stack, results)
-    _sso_secret_checks(stack, secrets_dir, results)
+    _sso_secret_checks(stack, store, results)
 
 
 # Runs in the api container (on the network of the console, without the proxy secret): a forged
@@ -427,11 +511,11 @@ def _forged_console_check(stack: Stack, results: list[tuple[str, bool]]) -> None
     )
 
 
-def _return_url_check(secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+def _return_url_check(store: SecretStore, results: list[tuple[str, bool]]) -> None:
     """(j10) After the login the browser is back on the exact URL it asked for."""
     wanted = f"{FRONT_DOOR}/time?a=1&b=2"
-    with _resolve_public_host(), _client(secrets_dir / "ca.crt") as session:
-        done = _login(session, secrets_dir, "viewer", "/time?a=1&b=2")
+    with _resolve_public_host(), _client(_need(store, "ca.crt")) as session:
+        done = _login(session, store, "viewer", "/time?a=1&b=2")
         print(f"      returned to {done.url}")
         _record(
             results,
@@ -441,7 +525,7 @@ def _return_url_check(secrets_dir: Path, results: list[tuple[str, bool]]) -> Non
 
 
 def _demo_users() -> tuple[tuple[str, str], ...]:
-    from make_secrets import DEMO_USERS
+    from peyto.secrets_cli.catalog import DEMO_USERS
 
     return DEMO_USERS
 
@@ -483,13 +567,13 @@ def _viewer_session_checks(session: httpx.Client, results: list[tuple[str, bool]
     )
 
 
-def _sso_secret_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+def _sso_secret_checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
     """(j9) No secret value in the SSO containers' command, environment or logs."""
     count, shown = _inspect_text(stack, SSO_SERVICES)
     _record(
         results,
         "(j9) no secret value in the dex and oauth2-proxy command, environment or logs",
-        count == len(SSO_SERVICES) and not _leaked(secrets_dir, shown),
+        count == len(SSO_SERVICES) and not _leaked(store, shown),
     )
 
 
@@ -513,7 +597,7 @@ def _bucket_listing(stack: Stack) -> str:
     return done.stdout
 
 
-def _artifact_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+def _artifact_checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
     """(k) Artifacts travel through MLflow into MinIO; no storage or database secret leaks."""
     probe = stack.run("exec", "-T", "worker-exp", "python", "-", stdin=PROBE.read_text())
     last = probe.stdout.strip().splitlines()[-1:] or [""]
@@ -544,7 +628,7 @@ def _artifact_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, b
         len(minio_ids) == 1 and ports == "{}|{}" and networks == [f"{PROJECT}_data"],
     )
     _storage_scope_checks(stack, results)
-    _secret_leak_checks(stack, secrets_dir, results)
+    _secret_leak_checks(stack, store, results)
 
 
 SCOPE_SCRIPT = (
@@ -577,14 +661,14 @@ def _storage_scope_checks(stack: Stack, results: list[tuple[str, bool]]) -> None
     )
 
 
-def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
-    """(k4-k6) No secret file's value in the config, process list or logs where it must not be."""
-    secret_values = _secret_values(secrets_dir)
+def _secret_leak_checks(stack: Stack, store: SecretStore, results: list[tuple[str, bool]]) -> None:
+    """(k4-k6) No secret value in the config, process list or logs where it must not be."""
+    secret_values = _secret_values(store)
     count, shown = _inspect_text(stack, STORAGE_SERVICES)
     _record(
         results,
         "(k4) no secret value in the mlflow and minio command, environment or logs",
-        count == len(STORAGE_SERVICES) and not _leaked(secrets_dir, shown),
+        count == len(STORAGE_SERVICES) and not _leaked(store, shown),
     )
     processes = stack.run(
         "exec", "-T", "mlflow", "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"
@@ -592,7 +676,7 @@ def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str
     _record(
         results,
         "(k5) no secret value in the mlflow process list (ps)",
-        "mlflow server" in processes and not _leaked(secrets_dir, processes),
+        "mlflow server" in processes and not _leaked(store, processes),
     )
     count, shown = _inspect_text(stack, CLIENT_SERVICES)
     minio_values = [secret_values[name] for name in MINIO_SECRETS]
@@ -606,7 +690,7 @@ def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str
     )
 
 
-def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) -> None:
+def _failover_checks(stack: Stack, ca_pem: str, results: list[tuple[str, bool]]) -> None:
     """(i) Kill one replica: every request still succeeds, answered by the survivor only."""
     for service, path, wanted in (
         ("api", "/healthz", 200),
@@ -621,7 +705,7 @@ def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) ->
         _docker("kill", victim)
         seen: set[str] = set()
         statuses: list[int] = []
-        with _resolve_public_host(), _client(ca) as client:
+        with _resolve_public_host(), _client(ca_pem) as client:
             for _ in range(FAILOVER_REQUESTS):
                 status, headers = _get(client, f"{FRONT_DOOR}{path}")
                 statuses.append(status)
@@ -650,37 +734,115 @@ def scratch_dir(prefix: str, keep: bool) -> Iterator[Path]:
     yield path
 
 
+def _compose_and_inspect_checks(
+    stack: Stack, store: SecretStore, results: list[tuple[str, bool]]
+) -> None:
+    """(n3, n4) No secret value in the rendered compose config or in any container's inspect."""
+    config = stack.run("config")
+    _record(
+        results,
+        "(n3) no secret value in the output of docker compose config",
+        config.returncode == 0 and not _leaked(store, config.stdout + config.stderr),
+    )
+    ids = stack.run("ps", "-a", "-q").stdout.split()
+    inspected = _docker("inspect", *ids).stdout if ids else ""
+    _record(
+        results,
+        "(n4) no secret value in the docker inspect of any container",
+        bool(ids) and not _leaked(store, inspected),
+    )
+
+
+def _no_plaintext_checks(
+    stack: Stack,
+    store: SecretStore,
+    before: list[tuple[str, int]],
+    results: list[tuple[str, bool]],
+) -> None:
+    """(n1, n2) Nothing under the repository holds a secret value, and ``secrets/`` is as it was."""
+    hits = files_containing(REPO_ROOT, list(_secret_values(store).values()))
+    for path in hits:
+        print(f"      secret value found in {path}")
+    _record(results, "(n1) no file under the repository holds a secret value", not hits)
+    _record(
+        results,
+        "(n2) the secrets/ folder was not created or touched",
+        folder_state(REPO_ROOT / "secrets") == before,
+    )
+
+
+def _open_store(kind: str, work: str) -> SecretStore:
+    """The throw-away store: files in ``work``, or an empty keychain service named for this run."""
+    if kind == "keychain":
+        return open_keychain(f"peyto/{PROJECT}-{os.getpid()}")
+    return FileStore(Path(work) / "secrets")
+
+
+def _with_store(
+    store: SecretStore, kind: str, work: str, keep: bool, results: list[tuple[str, bool]]
+) -> None:
+    """Fill ``store``, start the stack on it, run the checks and clean up.
+
+    The keychain service is cleared however the run ends, unless ``keep`` leaves the stack (and
+    so its secrets) in place: then its name is printed so it can be cleared later.
+    """
+    try:
+        ensure_local_secrets(
+            store, https_port=int(HTTPS_PORT), materialize=isinstance(store, FileStore)
+        )
+        if isinstance(store, KeychainStore):
+            stack = keychain_stack(store, store.service, str(Path(work) / "rendered"))
+        elif isinstance(store, FileStore):
+            stack = file_stack(store)
+        else:
+            raise TypeError(f"no stack for {store.label}")
+        try:
+            _run_checks(stack, store, kind, results)
+        finally:
+            if not keep:
+                stack.run("down", "-v", "--remove-orphans")
+    finally:
+        if isinstance(store, KeychainStore):
+            if keep:
+                print(f"--keep: the keychain service {store.service} still holds the secrets")
+            else:
+                store.clear()  # the throw-away service never outlives the run
+
+
+def _run_checks(
+    stack: Stack, store: SecretStore, kind: str, results: list[tuple[str, bool]]
+) -> None:
+    before = folder_state(REPO_ROOT / "secrets")
+    up = stack.run("up", "-d", "--build", *SERVICES)
+    if up.returncode != 0:
+        print(up.stderr[-3000:], file=sys.stderr)
+        _record(results, "stack starts", False)
+        return
+    _checks(stack, store, results)
+    _front_door_checks(stack, store, results)
+    logs = stack.run("logs", "--no-color", "migrate", "bootstrap-key")
+    shown = logs.stdout + logs.stderr
+    _record(results, "no secret value appears in the one-shot logs", not _leaked(store, shown))
+    _compose_and_inspect_checks(stack, store, results)
+    if kind == "keychain":
+        _no_plaintext_checks(stack, store, before, results)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the live check; returns 0 when every check passes."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--keep", action="store_true", help="leave the stack up afterwards")
+    parser.add_argument(
+        "--store",
+        choices=["file", "keychain"],
+        default="file",
+        help="where the throw-away secrets live (file for CI, keychain for developers)",
+    )
     args = parser.parse_args(argv)
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    from make_secrets import make_secrets
-
     results: list[tuple[str, bool]] = []
     with scratch_dir("peyto-cloudcheck-", args.keep) as tmp:
-        secrets_dir = tmp / "secrets"
-        make_secrets(secrets_dir, https_port=int(HTTPS_PORT))
-        stack = Stack(secrets_dir)
-        try:
-            up = stack.run("up", "-d", "--build", *SERVICES)
-            if up.returncode != 0:
-                print(up.stderr[-3000:], file=sys.stderr)
-                _record(results, "stack starts", False)
-            else:
-                _checks(stack, secrets_dir, results)
-                _front_door_checks(stack, secrets_dir, results)
-            logs = stack.run("logs", "--no-color", "migrate", "bootstrap-key")
-            shown = logs.stdout + logs.stderr
-            _record(
-                results,
-                "no secret value appears in the one-shot logs",
-                not _leaked(secrets_dir, shown),
-            )
-        finally:
-            if not args.keep:
-                stack.run("down", "-v", "--remove-orphans")
+        store = _open_store(args.store, str(tmp))
+        _with_store(store, args.store, str(tmp), args.keep, results)
     failed = [name for name, ok in results if not ok]
     print(f"{len(results) - len(failed)}/{len(results)} checks passed")
     return 1 if failed else 0

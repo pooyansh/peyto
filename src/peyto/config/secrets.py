@@ -10,8 +10,10 @@ scheduler re-reads every tick (the key may appear later), not a secret to resolv
 
 * ``NAME_FILE=/path`` sets ``NAME`` to the file content minus one trailing newline.
 * ``NAME_SECRET=ref`` sets ``NAME`` to ``provider.get(ref)``; the provider comes from
-  ``PEYTO_SECRETS`` (``env`` default, ``file``, ``aws``, ``azure``, ``gcp``) and is only built when
-  some ``_SECRET`` variable is present.
+  ``PEYTO_SECRETS`` (``env`` default, ``file``, ``keychain``, ``aws``, ``azure``, ``gcp``) and is
+  only built when some ``_SECRET`` variable is present.
+* Variables starting with ``PEYTO_SECRET_`` are never references: ``peyto-secrets exec`` exports
+  values under that prefix.
 * Setting ``NAME`` together with ``NAME_FILE``/``NAME_SECRET``, or both suffixes, is an error.
   An EMPTY ``NAME`` counts as unset (compose interpolation such as ``${NAME:-}`` yields one).
 
@@ -42,6 +44,9 @@ FILE_SUFFIX = "_FILE"
 SECRET_SUFFIX = "_SECRET"
 DEFAULT_SECRETS_ROOT = "/run/secrets"
 CLOUD_BACKENDS = ("aws", "azure", "gcp")
+# Variables `peyto-secrets exec` exports; their names may end in `_SECRET` but they are values,
+# not references.
+RESERVED_PREFIX = "PEYTO_SECRET_"
 
 
 class SecretError(Exception):
@@ -98,10 +103,13 @@ def build_provider(env: MutableMapping[str, str]) -> SecretProvider:
         return EnvProvider(env)
     if name == "file":
         return FileProvider(env.get("PEYTO_SECRETS_DIR", DEFAULT_SECRETS_ROOT))
+    if name == "keychain":
+        keychain = importlib.import_module("peyto.config.keychain")
+        return cast(SecretProvider, keychain.build_keychain_provider(env))
     if name in CLOUD_BACKENDS:
         cloud = importlib.import_module("peyto.config.cloud_secrets")
         return cast(SecretProvider, cloud.build_cloud_provider(name, env))
-    raise SecretError(f"PEYTO_SECRETS={name!r} is not one of env, file, aws, azure, gcp")
+    raise SecretError(f"PEYTO_SECRETS={name!r} is not one of env, file, keychain, aws, azure, gcp")
 
 
 def _prefixes(env: MutableMapping[str, str]) -> tuple[str, ...]:
@@ -110,6 +118,8 @@ def _prefixes(env: MutableMapping[str, str]) -> tuple[str, ...]:
 
 
 def _target(key: str, prefixes: tuple[str, ...]) -> tuple[str, str] | None:
+    if key.startswith(RESERVED_PREFIX):
+        return None
     for suffix in (FILE_SUFFIX, SECRET_SUFFIX):
         name = key[: -len(suffix)]
         if key.endswith(suffix) and any(key.startswith(p) and len(name) > len(p) for p in prefixes):
