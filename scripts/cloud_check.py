@@ -22,7 +22,9 @@ login, and no secret value appears in the SSO containers' configuration; (k) art
 registered by peyto's own MLflow registry from a worker container that holds no storage
 credentials lands in the MinIO ``mlflow`` bucket, MinIO has no host port and sits on the data
 network only, the MLflow UI and REST work behind the login, and no database or MinIO secret value
-appears in the command, environment, process list or logs of mlflow, minio and the peyto services.
+appears in the command, environment, process list or logs of mlflow, minio and the peyto services;
+MLflow's MinIO login is a bucket-scoped user (it lists its bucket, cannot create buckets or
+administer) and the MLflow container has no MinIO root credential.
 Needs Docker, curl and Compose >= 2.24.4.
 Exits 0 when every check passes. Passwords are never printed.
 """
@@ -72,6 +74,13 @@ MLFLOW_DOOR = f"{FRONT_DOOR}/mlflow"
 PUBLIC_HOST = "peyto.localhost"
 SSO_SERVICES = ("dex", "oauth2-proxy")
 STORAGE_SERVICES = ("mlflow", "minio")
+MINIO_SECRETS = (
+    "minio_root_user",
+    "minio_root_password",
+    "minio_mlflow_user",
+    "minio_mlflow_password",
+    "minio_aws_credentials",
+)
 CLIENT_SERVICES = ("api", "worker-exp")  # they talk to MLflow only, never to MinIO
 PROBE = REPO_ROOT / "scripts" / "cloud_register_probe.py"
 PROBE_TIMEOUT = 300.0
@@ -90,23 +99,26 @@ FORM_ACTION_RE = re.compile(r'<form[^>]*action="([^"]*)"')
 SPREAD_WAIT_SECONDS = 60.0
 CURL_TIMEOUT = "10"
 
-__all__ = ["main"]
+__all__ = ["FRONT_DOOR", "HTTPS_PORT", "Stack", "main"]
 
 
 class Stack:
-    """A thin wrapper around ``docker compose`` for the check project."""
+    """A thin wrapper around ``docker compose`` for one project (the check's by default)."""
 
-    def __init__(self, secrets_dir: Path) -> None:
+    def __init__(
+        self, secrets_dir: Path, project: str = PROJECT, env: dict[str, str] | None = None
+    ) -> None:
         self.env = {
             **os.environ,
             "PEYTO_SECRETS_HOST_DIR": str(secrets_dir),
             "PEYTO_HTTPS_PORT": HTTPS_PORT,
+            **(env or {}),
         }
         self.base = [
             "docker",
             "compose",
             "-p",
-            PROJECT,
+            project,
             "-f",
             "compose.yaml",
             "-f",
@@ -536,7 +548,38 @@ def _artifact_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, b
         "(k3) minio has no host port and is only on the data network",
         len(minio_ids) == 1 and ports == "{}|{}" and networks == [f"{PROJECT}_data"],
     )
+    _storage_scope_checks(stack, results)
     _secret_leak_checks(stack, secrets_dir, results)
+
+
+SCOPE_SCRIPT = (
+    'export MC_HOST_ml="http://$(cat /run/secrets/minio_mlflow_user):'
+    '$(cat /run/secrets/minio_mlflow_password)@minio:9000"; '
+    "mc ls ml/mlflow >/dev/null 2>&1 && echo bucket=ok; "
+    "mc mb ml/other-bucket >/dev/null 2>&1 || echo mb=denied; "
+    "mc admin user list ml >/dev/null 2>&1 || echo admin=denied"
+)
+
+
+def _storage_scope_checks(stack: Stack, results: list[tuple[str, bool]]) -> None:
+    """(k7, k8) MLflow's MinIO login is limited to its bucket, and MLflow lacks the root login."""
+    done = stack.run(
+        "run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", "minio-init", "-c", SCOPE_SCRIPT
+    )
+    seen = set(done.stdout.split())
+    print(f"      mlflow login: {sorted(seen)}")
+    _record(
+        results,
+        "(k7) the MinIO login MLflow uses reads its bucket but cannot create buckets or administer",
+        seen == {"bucket=ok", "mb=denied", "admin=denied"},
+    )
+    listing = stack.run("exec", "-T", "mlflow", "ls", "/run/secrets").stdout.split()
+    _record(
+        results,
+        "(k8) the mlflow container holds no MinIO root credential",
+        "minio_aws_credentials" in listing
+        and not {"minio_root_user", "minio_root_password"} & set(listing),
+    )
 
 
 def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
@@ -559,10 +602,7 @@ def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str
         "mlflow server" in processes and not leaked,
     )
     count, shown = _inspect_text(stack, CLIENT_SERVICES)
-    minio_values = [
-        secret_values[name]
-        for name in ("minio_root_user", "minio_root_password", "minio_aws_credentials")
-    ]
+    minio_values = [secret_values[name] for name in MINIO_SECRETS]
     env_names = re.findall(r'"(?:AWS|MINIO)[A-Z_0-9]*=', shown)
     _record(
         results,
