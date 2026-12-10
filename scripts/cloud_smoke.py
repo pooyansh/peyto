@@ -249,7 +249,9 @@ def check_scheduler(stack: Stack, report: Report) -> None:
     The daemon keeps its long tick, so nothing races the flow; the one-off tick runs in the
     same container, with the same key and environment.
     """
-    done = stack.run("exec", "-T", "scheduler", "peyto-scheduler", "--once")
+    done = stack.run(
+        "exec", "-T", "scheduler", "peyto-scheduler", "--api", "http://api:8000", "--once"
+    )  # the daemon gets --api from its command line, so a one-off tick needs it too
     fired = f"fired spec={SPEC_NAME}" in done.stdout + done.stderr
     report.record(
         "scheduler",
