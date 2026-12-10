@@ -1,8 +1,8 @@
 """Live check of the cloud overlay (compose.cloud.yaml): databases and front door.
 
-Generates throw-away secrets, starts the databases, ``migrate``, ``bootstrap-key`` and ``caddy``
-(with everything caddy waits for) under the project ``peyto-cloudcheck``, asserts what the
-overlay promises, then removes everything (``down -v``)::
+Generates throw-away secrets, starts the databases, ``migrate``, ``bootstrap-key``, MinIO,
+MLflow, one worker and ``caddy`` (with everything caddy waits for) under the project
+``peyto-cloudcheck``, asserts what the overlay promises, then removes everything (``down -v``)::
 
     uv run python scripts/cloud_check.py [--keep]
 
@@ -11,13 +11,18 @@ the right password; (c) a TCP login without a password is rejected; (d) ``sslmod
 the right password works for api_role (and a wrong password fails); (e) the local socket needs a
 password for roles other than ``postgres``; (f) both API keys were registered; (g) only caddy
 publishes host ports, on 127.0.0.1; (h) through caddy alone (HTTPS with the local CA ``ca.crt``,
-on ports 18443 and 15000 so a dev stack does not clash) the console and MLflow redirect to the
-login, the API and serve answer without SSO, and repeated requests to the API and to serve each
+on port 18443 so a dev stack does not clash) the console and MLflow redirect to the
+login (MLflow lives under ``/mlflow`` on the main site), the API and serve answer without SSO,
+and repeated requests to the API and to serve each
 show two distinct ``X-Peyto-Instance`` values; (i) with one replica of each killed, every request
 still succeeds and only the survivor answers; (j) SSO: an unauthenticated console request is sent
 to Dex, a scripted login reaches the console with the right role for
 each demo user, identity headers forged by the client are not trusted, MLflow needs the same
-login, and no secret value appears in the SSO containers' configuration.
+login, and no secret value appears in the SSO containers' configuration; (k) artifacts: a model
+registered by peyto's own MLflow registry from a worker container that holds no storage
+credentials lands in the MinIO ``mlflow`` bucket, MinIO has no host port and sits on the data
+network only, the MLflow UI and REST work behind the login, and no database or MinIO secret value
+appears in the command, environment, process list or logs of mlflow, minio and the peyto services.
 Needs Docker, curl and Compose >= 2.24.4.
 Exits 0 when every check passes. Passwords are never printed.
 """
@@ -52,17 +57,24 @@ SERVICES = (
     "caddy",
     "dex",
     "oauth2-proxy",
+    "minio",
+    "minio-init",
+    "mlflow",
+    "worker-exp",
 )
 MIN_SECRET_LEN = 8
 WAIT_SECONDS = 120.0
 POLL_SECONDS = 2.0
 PSQL_TARGET = "host=postgres dbname=forecast_app user=api_role"
 HTTPS_PORT = "18443"
-MLFLOW_PORT = "15000"
 FRONT_DOOR = f"https://peyto.localhost:{HTTPS_PORT}"
-MLFLOW_DOOR = f"https://peyto.localhost:{MLFLOW_PORT}"
+MLFLOW_DOOR = f"{FRONT_DOOR}/mlflow"
 PUBLIC_HOST = "peyto.localhost"
 SSO_SERVICES = ("dex", "oauth2-proxy")
+STORAGE_SERVICES = ("mlflow", "minio")
+CLIENT_SERVICES = ("api", "worker-exp")  # they talk to MLflow only, never to MinIO
+PROBE = REPO_ROOT / "scripts" / "cloud_register_probe.py"
+PROBE_TIMEOUT = 300.0
 HTTP_TIMEOUT = 15.0
 REDIRECTS = (301, 302, 303, 307)
 REPLICAS = 2
@@ -89,7 +101,6 @@ class Stack:
             **os.environ,
             "PEYTO_SECRETS_HOST_DIR": str(secrets_dir),
             "PEYTO_HTTPS_PORT": HTTPS_PORT,
-            "PEYTO_MLFLOW_PORT": MLFLOW_PORT,
         }
         self.base = [
             "docker",
@@ -103,7 +114,7 @@ class Stack:
         ]
 
     def run(
-        self, *args: str, extra_env: dict[str, str] | None = None
+        self, *args: str, extra_env: dict[str, str] | None = None, stdin: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         """Run ``docker compose`` with ``args``; never raises on a non-zero exit."""
         env = {**self.env, **(extra_env or {})}
@@ -111,9 +122,11 @@ class Stack:
             [*self.base, *args],
             cwd=REPO_ROOT,
             env=env,
+            input=stdin,
             text=True,
             capture_output=True,
             check=False,
+            timeout=PROBE_TIMEOUT if stdin is not None else None,
         )
 
     def exit_code(self, service: str) -> int | None:
@@ -294,6 +307,7 @@ def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str,
         results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
     )
     _sso_checks(stack, secrets_dir, results)
+    _artifact_checks(stack, secrets_dir, results)
     _failover_checks(stack, ca, results)
 
 
@@ -417,6 +431,25 @@ def _viewer_session_checks(session: httpx.Client, results: list[tuple[str, bool]
         and "/oauth2/" not in str(page.url)
         and "mlflow" in page.text.lower(),
     )
+    rest = session.post(
+        f"{MLFLOW_DOOR}/api/2.0/mlflow/experiments/search",
+        json={"max_results": 5},
+        headers={"Origin": FRONT_DOOR},
+    )
+    _record(
+        results,
+        "(j11) MLflow REST (POST, browser origin) works behind the login under /mlflow",
+        rest.status_code == 200 and "experiments" in rest.json(),
+    )
+    script = re.search(r'src="(static-files/[^"]+\.js)"', page.text)
+    asset = session.get(f"{MLFLOW_DOOR}/{script.group(1)}") if script else None
+    _record(
+        results,
+        "(j12) MLflow serves its health check and UI script under the prefix",
+        session.get(f"{MLFLOW_DOOR}/health").status_code == 200
+        and asset is not None
+        and asset.status_code == 200,
+    )
 
 
 def _sso_secret_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
@@ -432,6 +465,111 @@ def _sso_secret_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str,
         results,
         "(j9) no secret value in the dex and oauth2-proxy command, environment or logs",
         len(ids) == len(SSO_SERVICES) and not leaked,
+    )
+
+
+def _inspect_text(stack: Stack, services: Sequence[str]) -> tuple[int, str]:
+    """(containers found, ``docker inspect`` plus logs of every container of ``services``)."""
+    ids = [i for s in services for i in stack.run("ps", "-a", "-q", s).stdout.split()]
+    inspected = subprocess.run(
+        ["docker", "inspect", *ids], capture_output=True, text=True, check=False
+    ).stdout
+    logs = stack.run("logs", "--no-color", *services)
+    return len(ids), inspected + logs.stdout + logs.stderr
+
+
+def _bucket_listing(stack: Stack) -> str:
+    """Object keys in the MinIO ``mlflow`` bucket, listed with ``mc`` in a one-off container."""
+    script = (
+        'export MC_HOST_local="http://$(cat /run/secrets/minio_root_user):'
+        '$(cat /run/secrets/minio_root_password)@minio:9000"; mc ls --recursive local/mlflow'
+    )
+    done = stack.run(
+        "run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", "minio-init", "-c", script
+    )
+    return done.stdout
+
+
+def _artifact_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    """(k) Artifacts travel through MLflow into MinIO; no storage or database secret leaks."""
+    probe = stack.run("exec", "-T", "worker-exp", "python", "-", stdin=PROBE.read_text())
+    last = probe.stdout.strip().splitlines()[-1:] or [""]
+    print(f"      probe: {last[0]!r}")
+    _record(
+        results,
+        "(k1) a model registered from a worker with no storage credentials loads back",
+        probe.returncode == 0 and last[0].startswith("registered "),
+    )
+    listing = _bucket_listing(stack)
+    _record(
+        results,
+        "(k2) the model's artifacts exist in the MinIO mlflow bucket",
+        "/artifacts/model/MLmodel" in listing and "/artifacts/model/python_model.pkl" in listing,
+    )
+    minio_ids = stack.run("ps", "-q", "minio").stdout.split()
+    ports = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "-f",
+            "{{json .NetworkSettings.Ports}}|{{json .HostConfig.PortBindings}}",
+            *minio_ids,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    networks = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "-f",
+            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            *minio_ids,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    _record(
+        results,
+        "(k3) minio has no host port and is only on the data network",
+        len(minio_ids) == 1 and ports == "{}|{}" and networks == [f"{PROJECT}_data"],
+    )
+    _secret_leak_checks(stack, secrets_dir, results)
+
+
+def _secret_leak_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str, bool]]) -> None:
+    """(k4-k6) No secret file's value in the config, process list or logs where it must not be."""
+    secret_values = {p.name: p.read_text().strip() for p in _secret_files(secrets_dir)}
+    count, shown = _inspect_text(stack, STORAGE_SERVICES)
+    leaked = [name for name, value in secret_values.items() if value in shown]
+    _record(
+        results,
+        "(k4) no secret value in the mlflow and minio command, environment or logs",
+        count == len(STORAGE_SERVICES) and not leaked,
+    )
+    processes = stack.run(
+        "exec", "-T", "mlflow", "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"
+    ).stdout
+    leaked = [name for name, value in secret_values.items() if value in processes]
+    _record(
+        results,
+        "(k5) no secret value in the mlflow process list (ps)",
+        "mlflow server" in processes and not leaked,
+    )
+    count, shown = _inspect_text(stack, CLIENT_SERVICES)
+    minio_values = [
+        secret_values[name]
+        for name in ("minio_root_user", "minio_root_password", "minio_aws_credentials")
+    ]
+    env_names = re.findall(r'"(?:AWS|MINIO)[A-Z_0-9]*=', shown)
+    _record(
+        results,
+        "(k6) api and worker hold no MinIO credential and no AWS variable",
+        count >= len(CLIENT_SERVICES)
+        and not env_names
+        and not any(value in shown for value in minio_values),
     )
 
 
