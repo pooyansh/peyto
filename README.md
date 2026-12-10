@@ -67,7 +67,7 @@ from peyto.timegrid import FixedGrid, last_complete, target_periods
 grid = FixedGrid(every=timedelta(minutes=10), tz="UTC")
 now = datetime(2026, 12, 8, 10, 23, tzinfo=timezone.utc)
 origin = last_complete(grid, at=now, data_lag=timedelta(minutes=2))
-print(origin.start)                                        # 2026-12-08 10:10:00+00:00
+print(origin.start)  # 2026-12-08 10:10:00+00:00
 print([p.start.strftime("%H:%M") for p in target_periods(grid, origin.start, steps=3)])
 # ['10:20', '10:30', '10:40']
 
