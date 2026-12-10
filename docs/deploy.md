@@ -465,8 +465,41 @@ The Dex issuer contains the public HTTPS port, so run
 `PEYTO_HTTPS_PORT=9443 uv run python scripts/make_secrets.py` (or `--https-port 9443`) after
 changing `PEYTO_HTTPS_PORT`; only `dex_config` is rewritten. Existing files are kept, missing ones
 are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes
-nothing; `--force` rotates everything. It prints file names only, never values. The script needs
-the `cryptography` and `bcrypt` packages, which are in the dev dependency group.
+nothing; `--force` regenerates every file (see below before using it on a stack that has data).
+It prints file names only, never values. The script needs the `cryptography` and `bcrypt`
+packages, which are in the dev dependency group.
+
+#### Rotating with `--force`
+
+`--force` writes new files, but a restart does not apply all of them. The role passwords of the
+application and feature logins are set by `migrate` on every start, and the certificates and the
+DSN files are read at start, so those follow a restart. The **database superuser passwords**
+(`postgres_password`, `feast_db_password`, `marquez_db_password`) and the **`marquez_role`
+password** are only applied when Postgres initialises an empty volume. After `--force` on a stack
+with data, the files and the databases disagree and `migrate`, and everything else, fail to log
+in. Either start from scratch, which deletes the data:
+
+```sh
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml down -v
+uv run python scripts/make_secrets.py --force
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
+```
+
+or, to keep the data, set the new passwords in the databases with the `postgres` OS user (the
+local socket uses peer authentication, so the old password is not needed) before restarting:
+
+```sh
+P="docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml"
+$P exec -T -u postgres postgres psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/postgres_password)'"
+$P exec -T -u postgres feast-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/feast_db_password)'"
+$P exec -T -u postgres marquez-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/marquez_db_password)'"
+$P exec -T -u postgres marquez-db psql -c "ALTER ROLE marquez_role PASSWORD '$(cat secrets/role_password_marquez_role)'"
+$P up -d --force-recreate
+```
+
+The generated passwords use only letters, digits, `-` and `_`, so they are safe inside the quotes.
+Automatic rotation is not part of the rehearsal (planned for a later phase). `make_secrets.py
+--force` prints this warning too.
 
 The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain
 storage is planned (I-30).

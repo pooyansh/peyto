@@ -344,3 +344,14 @@ def test_a_ca_without_key_identifiers_is_regenerated_with_a_message(out: Path) -
         assert after[f"{service}.crt"] != before[f"{service}.crt"]
         x509.load_pem_x509_certificate(after[f"{service}.crt"]).verify_directly_issued_by(new_ca)
     assert after["dsn_api"] == before["dsn_api"]  # passwords are not rotated
+
+
+def test_force_prints_the_warning_about_database_passwords_and_a_plain_run_does_not(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "s"
+    ms.main(["--out", str(target)])
+    assert "--force" not in capsys.readouterr().err
+    ms.main(["--out", str(target), "--force"])
+    err = capsys.readouterr().err
+    assert "empty volume" in err and "down -v" in err and "ALTER ROLE" in err

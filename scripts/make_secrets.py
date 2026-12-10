@@ -14,7 +14,8 @@ it also writes three demo users (viewer, approver, admin): plaintext passwords i
 ``demo_password_<user>`` (rehearsal only), their bcrypt hashes, and the complete Dex
 configuration ``dex_config``, whose issuer and redirect URL carry the public HTTPS port
 (``--https-port`` or ``PEYTO_HTTPS_PORT``, default 8443). Existing files are kept unless
-``--force`` is given; missing files are filled in and the derived files are rebuilt from the
+``--force`` is given (which does not change the passwords of a database that already has a
+volume, see docs/deploy.md); missing files are filled in and the derived files are rebuilt from the
 stored values. Only file names are printed, never values.
 """
 
@@ -27,6 +28,7 @@ import ipaddress
 import json
 import os
 import secrets
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import quote
@@ -131,6 +133,14 @@ BCRYPT_ROUNDS = 10
 PRIVATE_PREFIXES = ("demo_password_", "demo_hash_")
 PRIVATE_SUFFIXES = (".key",)
 SHARED_MODE = 0o644
+
+
+FORCE_WARNING = (
+    "warning: --force rotates the database superuser passwords and marquez_role, which Postgres "
+    "only applies when it initialises an empty volume. On a stack that already has data, run "
+    "`docker compose ... down -v` (this deletes the data) or ALTER ROLE by hand; see "
+    "docs/deploy.md, 'Rotating with --force'."
+)
 
 
 def _write(path: Path, data: bytes | str, mode: int | None = None) -> None:
@@ -462,6 +472,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="public HTTPS port of Caddy (default: $PEYTO_HTTPS_PORT or 8443)",
     )
     args = parser.parse_args(argv)
+    if args.force:
+        print(FORCE_WARNING, file=sys.stderr)
     report = make_secrets(args.out, force=args.force, https_port=args.https_port)
     for line in report:
         print(line)
