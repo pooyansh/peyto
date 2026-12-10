@@ -1,0 +1,312 @@
+"""Checks of the cloud overlay (compose.cloud.yaml) as rendered by `docker compose config`."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import make_secrets as ms  # noqa: E402
+
+MIN_COMPOSE = (2, 24, 4)  # `!reset` / `!override`
+DATABASES = ("postgres", "feast-db", "marquez-db")
+PEYTO_DSN_SERVICES = {
+    "api": "PEYTO_API_DSN_FILE",
+    "worker-exp": "PEYTO_APP_DSN_FILE",
+    "worker-inf": "PEYTO_APP_DSN_FILE",
+    "monitor": "PEYTO_MONITOR_DSN_FILE",
+    "serve": "PEYTO_SERVE_DSN_FILE",
+    "console": "PEYTO_CONSOLE_DSN_FILE",
+    "migrate": "PEYTO_MIGRATE_APP_DSN_FILE",
+    "bootstrap-key": "PEYTO_MIGRATE_APP_DSN_FILE",
+}
+SECRET_NAME_RE = re.compile(r"(DSN|PASSWORD|_PW|SECRET|WEBHOOK|_KEY)(_FILE)?$")
+PUBLISHING = {"api": 8000, "serve": 8001, "console": 8002, "mlflow": 5000}  # removed in 8a
+# Who may read which feature-store login, and nobody else.
+FEAST_PASSWORDS = {
+    "feast-apply": "role_password_feast",
+    "worker-exp": "role_password_feast_worker",
+    "worker-inf": "role_password_feast_worker",
+    "monitor": "role_password_feast_worker",
+    "serve": "role_password_feast_serve",
+}
+
+
+def _compose_version() -> tuple[int, ...] | None:
+    if shutil.which("docker") is None:
+        return None
+    probe = subprocess.run(
+        ["docker", "compose", "version", "--short"], capture_output=True, text=True, check=False
+    )
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", probe.stdout)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+_VERSION = _compose_version()
+pytestmark = pytest.mark.skipif(
+    _VERSION is None or _VERSION < MIN_COMPOSE, reason="docker compose >= 2.24.4 needed"
+)
+
+
+def _render(secrets_dir: Path, *profiles: str) -> tuple[str, dict[str, Any]]:
+    cmd = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.cloud.yaml"]
+    for profile in profiles:
+        cmd += ["--profile", profile]
+    cmd += ["config", "--format", "json"]
+    env = {**os.environ, "PEYTO_SECRETS_HOST_DIR": str(secrets_dir)}
+    done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    return done.stdout, json.loads(done.stdout)
+
+
+@pytest.fixture(scope="module")
+def secrets_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    target = tmp_path_factory.mktemp("cloud") / "secrets"
+    ms.make_secrets(target)
+    return target
+
+
+@pytest.fixture(scope="module")
+def rendered(secrets_dir: Path) -> tuple[str, dict[str, Any]]:
+    return _render(secrets_dir, "prefect", "lineage-ui")
+
+
+@pytest.fixture(scope="module")
+def services(rendered: tuple[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return dict(rendered[1]["services"])
+
+
+def _secrets(service: dict[str, Any]) -> set[str]:
+    return {entry["source"] for entry in service.get("secrets", [])}
+
+
+def _needs(services: dict[str, dict[str, Any]], name: str) -> set[str]:
+    """Every service ``name`` transitively waits for."""
+    seen: set[str] = set()
+    todo = [name]
+    while todo:
+        for dep in services[todo.pop()].get("depends_on", {}):
+            if dep not in seen:
+                seen.add(dep)
+                todo.append(dep)
+    return seen
+
+
+def test_no_secret_value_appears_in_the_rendered_config(
+    rendered: tuple[str, dict[str, Any]], secrets_dir: Path
+) -> None:
+    text = rendered[0]
+    for path in secrets_dir.iterdir():
+        value = path.read_text().strip()
+        if len(value) >= ms.SECRET_BYTES:
+            assert value not in text, path.name
+
+
+def test_secret_like_variables_are_only_ever_file_references(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name, service in services.items():
+        for var, value in service.get("environment", {}).items():
+            if SECRET_NAME_RE.search(var):
+                assert var.endswith("_FILE"), f"{name}: {var} is a plain value"
+                assert str(value).startswith("/run/secrets/"), f"{name}: {var}"
+
+
+@pytest.mark.parametrize(("name", "var"), sorted(PEYTO_DSN_SERVICES.items()))
+def test_every_peyto_service_reads_its_dsn_from_a_mounted_secret(
+    services: dict[str, dict[str, Any]], name: str, var: str
+) -> None:
+    path = services[name]["environment"][var]
+    assert path.startswith("/run/secrets/dsn_")
+    assert path.rsplit("/", 1)[1] in _secrets(services[name])
+
+
+def test_each_service_mounts_only_its_own_secrets(services: dict[str, dict[str, Any]]) -> None:
+    assert _secrets(services["api"]) == {"dsn_api"}
+    assert _secrets(services["console"]) == {"dsn_console"}
+    assert _secrets(services["scheduler"]) == {"scheduler_api_key"}
+    assert _secrets(services["worker-exp"]) == {"dsn_exp", "role_password_feast_worker"}
+    assert _secrets(services["worker-inf"]) == {"dsn_inf", "role_password_feast_worker"}
+    assert _secrets(services["serve"]) == {"dsn_serve", "role_password_feast_serve"}
+    assert _secrets(services["mlflow"]) == {"dsn_mlflow_backend"}
+    assert _secrets(services["marquez"]) == {"role_password_marquez_role"}
+    assert _secrets(services["bootstrap-key"]) == {
+        "dsn_migrate_app",
+        "bootstrap_admin_key",
+        "scheduler_api_key",
+    }
+    for name, secret in FEAST_PASSWORDS.items():
+        assert secret in _secrets(services[name])
+    holders = {
+        n for n, s in services.items() if any("role_password_feast" in x for x in _secrets(s))
+    }
+    assert "api" not in holders and "console" not in holders
+
+
+def test_only_the_migrate_service_holds_the_superuser_dsns_and_role_passwords(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name, service in services.items():
+        mounted = _secrets(service)
+        if name not in {"migrate", "bootstrap-key"}:
+            assert not mounted & {"dsn_migrate_app", "dsn_migrate_features"}, name
+            assert "postgres_password" not in mounted or name == "postgres"
+
+
+def test_migrate_sets_every_role_password_without_shell_expansion(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    migrate = services["migrate"]
+    command = " ".join(migrate["command"])
+    assert "$" not in command and "--dsn" not in command
+    assert command.count("--set-passwords") == 2
+    roles = (*ms.APP_ROLES, *ms.FEATURE_ROLES)
+    env = migrate["environment"]
+    for role in roles:
+        assert re.search(rf"\b{role}\b", command), role
+        assert env[f"PEYTO_ROLE_PASSWORD_{role.upper()}_FILE"] == (
+            f"/run/secrets/role_password_{role}"
+        )
+    assert env["PEYTO_MIGRATE_FEATURES_DSN_FILE"] == "/run/secrets/dsn_migrate_features"
+
+
+def test_everything_that_logs_in_waits_for_the_passwords(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in ("api", "console", "mlflow", "bootstrap-key", "feast-apply", "serve"):
+        assert "migrate" in _needs(services, name), name
+    for name in ("worker-exp", "worker-inf", "monitor"):
+        assert "migrate" in _needs(services, name), name
+    assert "bootstrap-key" in _needs(services, "scheduler")
+
+
+def test_databases_publish_nothing_and_sit_on_the_data_network_only(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in DATABASES:
+        assert not services[name].get("ports"), name
+        assert set(services[name]["networks"]) == {"data"}, name
+
+
+def test_only_the_temporary_edge_services_publish_ports(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    published = {
+        name: {int(p["target"]) for p in service["ports"]}
+        for name, service in services.items()
+        if service.get("ports")
+    }
+    assert published == {name: {port} for name, port in PUBLISHING.items()}
+    for name in PUBLISHING:
+        assert "edge" in services[name]["networks"]  # internal networks cannot publish ports
+
+
+def test_app_and_data_networks_are_internal_and_edge_is_not(
+    rendered: tuple[str, dict[str, Any]],
+) -> None:
+    networks = rendered[1]["networks"]
+    assert networks["app"]["internal"] is True
+    assert networks["data"]["internal"] is True
+    assert not networks["edge"].get("internal")
+
+
+def test_only_services_that_need_a_database_join_the_data_network(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    on_data = {n for n, s in services.items() if "data" in s["networks"]}
+    assert on_data == {
+        *DATABASES, "migrate", "bootstrap-key", "feast-apply", "mlflow", "marquez", "api",
+        "worker-exp", "worker-inf", "monitor", "serve", "console",
+    }  # fmt: skip
+    for name in ("scheduler", "marquez-web", "prefect-scheduler", "prefect-server"):
+        assert set(services[name]["networks"]) == {"app"}, name
+
+
+def test_databases_have_no_trust_auth_and_use_scram_with_tls(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in DATABASES:
+        env = services[name]["environment"]
+        assert "POSTGRES_HOST_AUTH_METHOD" not in env
+        assert env["POSTGRES_INITDB_ARGS"] == "--auth-host=scram-sha-256"
+        assert env["POSTGRES_PASSWORD_FILE"].startswith("/run/secrets/")
+        assert {f"{name}.key", f"{name}.crt", "ca.crt"} <= _secrets(services[name])
+        assert "ca.key" not in _secrets(services[name])
+        assert services[name]["entrypoint"][0] == "sh"
+
+
+def test_pg_hba_has_no_plain_tcp_and_no_trust_line() -> None:
+    lines = [
+        line.split()
+        for line in (ROOT / "deploy/postgres/pg_hba.conf").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert ["hostssl", "all", "all", "all", "scram-sha-256"] in lines
+    assert all(line[0] in {"local", "hostssl"} for line in lines)
+    assert all(line[-1] != "trust" for line in lines)
+
+
+def test_postgres_shim_hands_the_key_to_the_postgres_user_before_starting() -> None:
+    script = ROOT / "deploy/postgres/entrypoint.sh"
+    text = script.read_text()
+    assert "-o postgres" in text and "-m 0600" in text
+    for flag in ("ssl=on", "ssl_cert_file", "ssl_key_file", "ssl_ca_file", "hba_file"):
+        assert flag in text
+    assert text.index("install -m 0600") < text.index("exec docker-entrypoint.sh")
+    assert subprocess.run(["sh", "-n", str(script)], check=False).returncode == 0
+
+
+def test_marquez_logs_in_as_its_own_role_over_tls(services: dict[str, dict[str, Any]]) -> None:
+    env = services["marquez"]["environment"]
+    assert env["POSTGRES_USER"] == "marquez_role"
+    assert "POSTGRES_PASSWORD" not in env
+    assert env["POSTGRES_URL_PARAMS"] == "?sslmode=require"
+
+
+def test_feast_clients_use_tls_and_the_monitor_holds_no_serve_login(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in FEAST_PASSWORDS:
+        env = services[name]["environment"]
+        assert env["FEAST_PG_SSLMODE"] == "require"
+        assert env["FEAST_PG_PW_FILE"] == f"/run/secrets/{FEAST_PASSWORDS[name]}"
+    assert services["monitor"]["environment"]["PEYTO_MONITOR_ONLINE_USER"] == "feast_worker"
+
+
+def test_scheduler_uses_its_service_key_not_the_admin_key(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    env = services["scheduler"]["environment"]
+    assert env["PEYTO_SCHEDULER_KEY_FILE"] == "/run/secrets/scheduler_api_key"
+    assert "PEYTO_SCHEDULER_KEY" not in env
+    assert "bootstrap_admin_key" not in _secrets(services["scheduler"])
+    assert "--roles service" in " ".join(services["bootstrap-key"]["command"])
+
+
+def test_serve_is_always_on_and_discovers_specs_by_default(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    assert not services["serve"].get("profiles")
+    assert services["serve"]["environment"]["PEYTO_SERVE_SPECS"] == "*"
+
+
+def test_every_declared_secret_file_exists_in_the_generated_directory(
+    rendered: tuple[str, dict[str, Any]], secrets_dir: Path
+) -> None:
+    for name, spec in rendered[1]["secrets"].items():
+        assert Path(spec["file"]) == secrets_dir / name
+
+
+def test_the_overlay_renders_without_the_prefect_profile_too(secrets_dir: Path) -> None:
+    _, plain = _render(secrets_dir)
+    assert "prefect-scheduler" not in plain["services"]

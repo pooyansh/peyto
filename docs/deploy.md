@@ -347,7 +347,7 @@ ports.
 
 ## Generating secrets
 
-`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key (`pk_` plus 64 hex characters), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
+`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/` (directory mode 0700, files mode 0600, git-ignored). It creates the Postgres superuser passwords for the app, feast-db and marquez-db servers, a password for every login role, one DSN file per service with `sslmode=require` and the compose service name as host, the bootstrap admin key and the scheduler's key (`pk_` plus 64 hex characters each), an empty `alert_webhook` file for the optional alert URL (never rotated), the oauth2-proxy cookie secret, the Dex client secret, the MinIO root credentials with an AWS shared-credentials file for MLflow, and a local CA with a server certificate and key for `postgres`, `feast-db` and `marquez-db`. Existing files are kept, missing ones are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes nothing; `--force` rotates everything. It prints file names only, never values. Postgres refuses a server key that is group- or world-readable and not owned by its own user, so the cloud overlay has to mount the key so that uid 999 (the postgres image user) owns it with mode 0600, for example by copying it in an entrypoint step. The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain storage is planned. The script needs the `cryptography` package, which is in the dev dependency group.
 
 ## Retrying a failed official predict
 
@@ -430,6 +430,72 @@ new key lives as long as the principal's newest active key was meant to (its `ex
 the ones shared by all active keys of `P`; if they differ, the command exits 2 naming the principal
 and you must pass `--roles` to say which roles the new key gets. A principal with no active key
 exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--roles`).
+
+## Cloud rehearsal (compose.cloud.yaml)
+
+`compose.cloud.yaml` is an overlay that runs the same stack the way production does: every login
+has a password, Postgres only speaks TLS, no secret is an environment value, and the networks are
+private. It is a rehearsal on one machine; Caddy, SSO and MinIO are added by later steps.
+
+```sh
+uv run python scripts/make_secrets.py            # writes ./secrets (see Generating secrets)
+docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
+```
+
+- **Compose 2.24.4 or newer** is required: the overlay uses `!reset` and `!override` to remove the
+  base file's trust auth, plain DSNs and published database ports (`docker compose version`).
+- **Use a fresh project and fresh volumes** (`-p peyto-cloud`; `docker compose -p peyto-cloud ...
+  down -v` to start over). `POSTGRES_PASSWORD_FILE`, the TLS settings and the Marquez role are
+  applied by the Postgres image only when it initialises an empty volume; the dev stack's volumes
+  (trust auth, no passwords) must not be reused. To keep the secrets elsewhere set
+  `PEYTO_SECRETS_HOST_DIR` (default `./secrets`) for every `docker compose` command.
+- **The secret files are plaintext on the host**, which is fine for a local rehearsal only. Keychain
+  storage is planned (I-30). On a Linux host the files keep your uid and mode 0600, which the
+  peyto image's user (uid 10001) may not be able to read (untested; Docker Desktop maps them). `chmod 0640` plus a group
+  the container uses, or the cloud secret managers (see Secrets), solve that.
+
+What the overlay changes:
+
+- **Postgres** (`postgres`, `feast-db`, `marquez-db`): `POSTGRES_PASSWORD_FILE`, no
+  `POSTGRES_HOST_AUTH_METHOD`, `--auth-host=scram-sha-256`, TLS on, and `deploy/postgres/pg_hba.conf`
+  (`hostssl ... scram-sha-256` only: a TCP connection without TLS is rejected, there is no trust
+  line; the postgres OS user uses `peer` on the local socket, which the image's init scripts need).
+  Compose ignores `uid`/`gid`/`mode` on secrets, so `deploy/postgres/entrypoint.sh` first copies
+  `<service>.key`, `.crt` and `ca.crt` to a private directory, gives them to the postgres user with
+  mode 0600, and then starts the official entrypoint with `-c ssl=on -c ssl_cert_file=...`.
+  The connection is encrypted, not authenticated: clients use `sslmode=require`.
+- **Passwords:** `migrate` runs `peyto-migrate --set-passwords` for the roles of each cluster
+  (lists under Role passwords) with `PEYTO_ROLE_PASSWORD_<ROLE>_FILE`, and reads both superuser DSNs
+  from `PEYTO_MIGRATE_APP_DSN_FILE` / `PEYTO_MIGRATE_FEATURES_DSN_FILE` (no shell expansion).
+  Everything that logs in as one of those roles waits for `migrate` to complete.
+- **Keys:** the one-shot `bootstrap-key` registers `bootstrap_admin_key` (role `admin`, principal
+  `admin`) and `scheduler_api_key` (role `service`, principal `scheduler`) after `migrate`, as the
+  superuser. The scheduler gets only the `service` key, through `PEYTO_SCHEDULER_KEY_FILE`
+  (read once at start: after rotating it, restart the scheduler), never the admin key.
+- **DSNs:** each peyto service gets `<VAR>_FILE=/run/secrets/dsn_<name>` and mounts only its own
+  secrets (table under One DSN per component). Feast logins use `FEAST_PG_PW_FILE` with
+  `FEAST_PG_SSLMODE=require`; only the peyto CLIs read feast, so no shim is needed there. The
+  monitor's skew check reads the online store as `feast_worker` (it holds one `FEAST_PG_PW` per
+  process, so it cannot also hold `feast_serve`). `PEYTO_ALERT_WEBHOOK_FILE` points at
+  `secrets/alert_webhook`, an empty file until you put the webhook URL in it.
+- **Images that read no `*_FILE`:** `mlflow` exports its backend URI (`dsn_mlflow_backend`, login
+  `mlflow_role`) from the secret in its command; `marquez` exports `POSTGRES_PASSWORD` from
+  `role_password_marquez_role` in its entrypoint and logs in as `marquez_role` with
+  `POSTGRES_URL_PARAMS=?sslmode=require` (appended to the JDBC url in `deploy/marquez.yml`).
+  `marquez_role` is created by `deploy/postgres/marquez-init.sh` and owns the `marquez` database.
+- **Networks:** `data` (internal): the three databases and only the services that connect to
+  one; `app` (internal): the services and nothing else; `edge`: for now `api`, `serve`, `console`
+  and `mlflow` keep their host ports so the rehearsal can be tested (an internal network cannot
+  publish ports), marked for removal when Caddy arrives. No database publishes a port, and the
+  scheduler, `marquez-web` and the Prefect services sit on `app` only (their ports are reset).
+  `serve` is always on (`PEYTO_SERVE_SPECS=*` unless you set it).
+
+To check the database layer on its own, `uv run python scripts/cloud_check.py` starts only the
+databases, `migrate` and `bootstrap-key` as project `peyto-cloudcheck` with throw-away secrets and
+asserts that both one-shots exit 0, that a TCP login without TLS or without a password is rejected,
+that a TLS login with the right password works, and that the local socket needs a password, then
+removes everything with `down -v`. `tests/unit/test_compose_cloud_file.py` checks the rendered
+config (no plaintext secrets, no database ports, internal networks, `_FILE` DSNs everywhere).
 
 ## Production
 

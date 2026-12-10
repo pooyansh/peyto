@@ -168,5 +168,19 @@ def test_cli_prints_file_names_but_no_secret_values(
     assert "bootstrap_admin_key" in shown
     for path in target.iterdir():
         content = path.read_text().strip()
-        if path.suffix not in {".crt", ".key"}:
+        if content and path.suffix not in {".crt", ".key"}:
             assert content not in shown
+
+
+def test_scheduler_key_has_the_api_key_format_and_differs_from_the_admin_key(out: Path) -> None:
+    scheduler = (out / "scheduler_api_key").read_text()
+    assert KEY_RE.match(scheduler)
+    assert scheduler != (out / "bootstrap_admin_key").read_text()
+
+
+def test_alert_webhook_starts_empty_and_a_set_url_survives_force(out: Path) -> None:
+    hook = out / "alert_webhook"
+    assert hook.read_text() == ""
+    hook.write_text("https://hooks.example/abc")
+    ms.make_secrets(out, force=True)
+    assert hook.read_text() == "https://hooks.example/abc"

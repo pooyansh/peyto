@@ -269,6 +269,11 @@ def make_secrets(out: Path, force: bool = False) -> list[str]:
         gen.secret(f"role_password_{role}", secrets.token_urlsafe(SECRET_BYTES))
 
     gen.secret("bootstrap_admin_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
+    gen.secret("scheduler_api_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
+    # Optional alert webhook URL: an empty file keeps alerts "recorded only"; never rotated.
+    if not gen.path("alert_webhook").exists():
+        _write(gen.path("alert_webhook"), "")
+        gen.report.append("wrote alert_webhook")
     gen.secret(
         "oauth2_proxy_cookie_secret",
         base64.urlsafe_b64encode(secrets.token_bytes(SECRET_BYTES)).decode(),
