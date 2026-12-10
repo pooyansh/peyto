@@ -190,3 +190,40 @@ def test_main_reports_database_errors_in_one_line_without_the_dsn(
     err = capsys.readouterr().err
     assert len(err.strip().splitlines()) == 1 and err.startswith("peyto-load:")
     assert "hunter2" not in err and dsn not in err
+
+
+def test_the_file_argument_keeps_a_uri_intact() -> None:
+    from peyto.features.load import _parser
+
+    args = _parser().parse_args(
+        ["--dataset", "d", "--file", "s3://bucket/ingest/obs.parquet", "--loaded-at", "2026-12-10"]
+    )
+    assert str(args.file) == "s3://bucket/ingest/obs.parquet"
+
+
+def test_a_uri_is_read_through_pyarrow_filesystems(tmp_path: Path) -> None:
+    path = tmp_path / "obs.csv"
+    path.write_text("series_id,ds,y\na,2026-01-01T00:00:00Z,1.0\n")
+    batches = read_observation_file(path.as_uri(), LOADED)
+    assert sum(table.num_rows for _, table in batches) == 1
+
+
+def test_a_parquet_uri_is_read_too(tmp_path: Path) -> None:
+    path = _basic(tmp_path / "obs.parquet")
+    batches = read_observation_file(path.as_uri(), LOADED)
+    assert sum(table.num_rows for _, table in batches) == 3
+
+
+def test_an_unreadable_uri_is_a_file_error(tmp_path: Path) -> None:
+    with pytest.raises(ObservationFileError, match="cannot read"):
+        read_observation_file((tmp_path / "absent.parquet").as_uri(), LOADED)
+
+
+def test_an_unknown_uri_scheme_is_a_file_error() -> None:
+    with pytest.raises(ObservationFileError, match="cannot read"):
+        read_observation_file("nosuch://bucket/obs.parquet", LOADED)
+
+
+def test_a_uri_with_another_suffix_is_refused() -> None:
+    with pytest.raises(ObservationFileError, match=r"expected a \.parquet or \.csv"):
+        read_observation_file("s3://bucket/ingest/obs.json", LOADED)

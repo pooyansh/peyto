@@ -14,12 +14,14 @@ import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlparse
 
 import psycopg
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as pacsv
+import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from peyto.config.secrets import resolve_or_exit
@@ -42,16 +44,36 @@ class ObservationFileError(ValueError):
     """The observation file cannot be loaded; the message says why."""
 
 
-def _read_table(path: Path) -> pa.Table:
-    suffix = path.suffix.lower()
+URI_MARK = "://"
+
+
+def _is_uri(source: str | Path) -> bool:
+    return isinstance(source, str) and URI_MARK in source
+
+
+def _read_table(source: str | Path) -> pa.Table:
+    """Read a ``.parquet`` or ``.csv`` file from a local path or a URI such as ``s3://b/k``.
+
+    A URI goes through pyarrow's filesystems; on ECS the S3 one takes the task role's
+    credentials and ``AWS_DEFAULT_REGION`` from the environment.
+    """
+    name = urlparse(str(source)).path if _is_uri(source) else str(source)
+    suffix = Path(name).suffix.lower()
+    if suffix not in (".parquet", ".csv"):
+        raise ObservationFileError(f"{source}: expected a .parquet or .csv file")
     try:
+        if _is_uri(source):
+            filesystem, path = pafs.FileSystem.from_uri(str(source))
+        else:
+            filesystem, path = None, str(source)
         if suffix == ".parquet":
-            return pq.read_table(path)
-        if suffix == ".csv":
+            return pq.read_table(path, filesystem=filesystem)
+        if filesystem is None:
             return pacsv.read_csv(path)
+        with filesystem.open_input_file(path) as handle:
+            return pacsv.read_csv(cast(Any, handle))  # NativeFile is file-like
     except (OSError, pa.ArrowException) as exc:
-        raise ObservationFileError(f"cannot read {path}: {exc}") from exc
-    raise ObservationFileError(f"{path}: expected a .parquet or .csv file")
+        raise ObservationFileError(f"cannot read {source}: {exc}") from exc
 
 
 def _timestamps(table: pa.Table, name: str) -> pa.ChunkedArray[Any]:
@@ -86,11 +108,12 @@ def _normalise(table: pa.Table) -> pa.Table:
     return out
 
 
-def read_observation_file(path: Path, loaded_at: datetime) -> list[tuple[datetime, pa.Table]]:
+def read_observation_file(path: str | Path, loaded_at: datetime) -> list[tuple[datetime, pa.Table]]:
     """Read and validate a file; the rows grouped by knowledge time.
 
     Args:
-        path: A ``.parquet`` or ``.csv`` file with ``series_id``, ``ds``, ``y`` and optionally
+        path: A ``.parquet`` or ``.csv`` file, as a local path or a URI such as
+            ``s3://bucket/ingest/obs.parquet``, with ``series_id``, ``ds``, ``y`` and optionally
             ``event_timestamp``.
         loaded_at: The knowledge time of rows that have no ``event_timestamp``.
 
@@ -120,7 +143,7 @@ def read_observation_file(path: Path, loaded_at: datetime) -> list[tuple[datetim
 
 def load_file(
     conn: psycopg.Connection[Any],
-    path: Path,
+    path: str | Path,
     dataset: str,
     loaded_at: datetime,
     *,
@@ -130,7 +153,7 @@ def load_file(
 
     Args:
         conn: Connection with INSERT rights (``feature_loader``); the caller commits.
-        path: The observation file.
+        path: The observation file: a local path or a URI (see :func:`read_observation_file`).
         dataset: Dataset name for the ``postgres`` target (the Feast target has one table).
         loaded_at: Knowledge time of rows without ``event_timestamp``.
         target: ``postgres`` (``features.observations``) or ``feast`` (``features.target_values``).
@@ -163,7 +186,12 @@ def _parser() -> argparse.ArgumentParser:
         prog="peyto-load", description=f"Load observations as feature_loader ({DSN_ENV})."
     )
     parser.add_argument("--dataset", required=True, help="dataset name (postgres target)")
-    parser.add_argument("--file", required=True, type=Path, help="a .parquet or .csv file")
+    parser.add_argument(
+        "--file",
+        required=True,
+        type=str,
+        help="a .parquet or .csv path, or a URI such as s3://bucket/ingest/obs.parquet",
+    )
     parser.add_argument(
         "--loaded-at",
         required=True,
