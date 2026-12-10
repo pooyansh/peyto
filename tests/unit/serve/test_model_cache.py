@@ -384,3 +384,29 @@ def test_not_ready_until_a_listing_has_succeeded(env: Env) -> None:
     state["down"] = False
     cache.refresh()
     assert cache.ready() and cache.serves("a")
+
+
+def test_registry_loader_under_refuse_rejects_a_drifted_version(env: Env) -> None:
+    import dataclasses
+
+    from peyto.registry import DependencyMismatch, depcheck
+    from peyto.serve.models import registry_loader
+
+    depcheck._WARNED.clear()
+    directory = env.tmp_path / "drifted"
+    _, artifact = save_model(directory)
+    manifest = dataclasses.replace(make_manifest(), requirements=("numpy==0.0.1",))
+    version = env.registry.register(SPEC, str(directory), artifact, manifest, {})
+    env.promote(version)
+    with pytest.raises(DependencyMismatch, match=r"numpy 0\.0\.1→"):
+        registry_loader(env.registry, "refuse")(SPEC, version)
+    cache = ModelCache(
+        env.registry,
+        (SPEC,),
+        lambda _: ServedSpec(1, make_spec(), make_grid()),
+        loader=registry_loader(env.registry, "refuse"),
+    )
+    cache.refresh()
+    with pytest.raises(VersionNotServed):
+        cache.get(SPEC)
+    assert registry_loader(env.registry, "warn")(SPEC, version).version == version

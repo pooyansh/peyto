@@ -32,6 +32,7 @@ from peyto.api.deps import (
     VIEWER,
     Principal,
     get_conn,
+    get_deps_policy,
     get_principal,
     get_registry,
     require_role,
@@ -40,10 +41,13 @@ from peyto.jobqueue import STEP_TARGETS, job_key, reset_dead_jobs
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import (
     ALIAS_CHAMPION,
+    DependencyMismatch,
+    DepsPolicy,
     ModelRegistry,
     PluginNotInstalled,
     RegistryError,
     VersionNotFound,
+    check_dependencies,
     runnable,
 )
 from peyto.specs.model import ForecastSpec
@@ -150,7 +154,11 @@ def _purpose(body: RunCreate) -> RunPurpose:
 
 
 def _resolve_model(
-    body: RunCreate, spec: ForecastSpec, purpose: str, registry: ModelRegistry
+    body: RunCreate,
+    spec: ForecastSpec,
+    purpose: str,
+    registry: ModelRegistry,
+    deps_policy: DepsPolicy = "warn",
 ) -> int | None:
     """Pick the model version and check it can run; None when the kind needs no model."""
     if body.kind not in NEEDS_MODEL:
@@ -165,9 +173,12 @@ def _resolve_model(
     try:
         info = registry.get_version(body.spec, version)
         artifact = registry.load(body.spec, version).artifact
+        plugin = discover_plugins().get(artifact.plugin)
+        if plugin is not None:
+            check_dependencies(registry, body.spec, version, plugin, deps_policy)
     except VersionNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PluginNotInstalled as exc:
+    except (PluginNotInstalled, DependencyMismatch) as exc:
         raise Conflict("model version is not runnable", [str(exc)]) from exc
     except RegistryError as exc:
         raise Conflict("model version cannot be loaded", [str(exc)]) from exc
@@ -203,6 +214,7 @@ def post_run(
     principal: Principal = Depends(get_principal),
     conn: psycopg.Connection[Any] = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
+    deps_policy: DepsPolicy = Depends(get_deps_policy),
 ) -> JobAccepted | JSONResponse:
     """Submit one job. Official runs resolve the champion; an explicit version is ad hoc."""
     purpose = _purpose(body)
@@ -211,7 +223,7 @@ def post_run(
     grid = spec_grid(conn, spec)
     origin = resolve_origin(grid, spec.time.data_lag, body.origin, datetime.now(UTC))
     try:
-        model_version = _resolve_model(body, spec, purpose, registry)
+        model_version = _resolve_model(body, spec, purpose, registry, deps_policy)
     except Conflict as exc:
         return JSONResponse(status_code=409, content={"detail": exc.detail, "reasons": exc.reasons})
     key = _key(body, purpose, origin)

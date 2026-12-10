@@ -19,7 +19,9 @@ from typing import Any
 from psycopg_pool import ConnectionPool
 
 from peyto.contracts import Forecaster
+from peyto.plugins.discovery import discover_plugins
 from peyto.promotion.service import ALIAS_PREVIOUS
+from peyto.registry import DepsPolicy, check_dependencies
 from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
 from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
@@ -123,11 +125,17 @@ class VersionNotServed(LookupError):
         super().__init__(f"spec {spec!r}: {what}; allowed versions: {list(allowed)}")
 
 
-def registry_loader(registry: ModelRegistry) -> ModelLoader:
-    """Loader that restores a version through the registry (model name = spec name)."""
+def registry_loader(registry: ModelRegistry, deps_policy: DepsPolicy = "warn") -> ModelLoader:
+    """Loader that restores a version through the registry (model name = spec name).
+
+    Under ``deps_policy="refuse"`` a version whose plugin dependencies drifted from the
+    registered ones raises ``DependencyMismatch``, so it is not served.
+    """
 
     def load(spec: str, version: int) -> LoadedModel:
         loaded = registry.load(spec, version)
+        plugin = discover_plugins()[loaded.artifact.plugin]
+        check_dependencies(registry, spec, version, plugin, deps_policy)
         return LoadedModel(
             version=version,
             model=loaded.forecaster,

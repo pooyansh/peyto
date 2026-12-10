@@ -36,3 +36,14 @@ def test_build_registry_filesystem(tmp_path: Path) -> None:
 def test_build_registry_names_the_missing_variable(env: dict[str, str], missing: str) -> None:
     with pytest.raises(ValueError, match=missing):
         build_registry(RegistrySettings.from_env(env))
+
+
+def test_deps_check_defaults_to_warn_and_reads_the_variable() -> None:
+    assert RegistrySettings.from_env({"PEYTO_REGISTRY_ROOT": "/r"}).deps_check == "warn"
+    env = {"PEYTO_REGISTRY_ROOT": "/r", "PEYTO_DEPS_CHECK": "refuse"}
+    assert RegistrySettings.from_env(env).deps_check == "refuse"
+
+
+def test_deps_check_rejects_a_bad_value_naming_the_variable() -> None:
+    with pytest.raises(ValueError, match="PEYTO_DEPS_CHECK"):
+        RegistrySettings.from_env({"PEYTO_REGISTRY_ROOT": "/r", "PEYTO_DEPS_CHECK": "strict"})

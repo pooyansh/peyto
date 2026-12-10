@@ -12,7 +12,7 @@ import psycopg
 from fastapi import Depends, HTTPException, Request
 
 from peyto.api.settings import ApiSettings
-from peyto.registry import ModelRegistry
+from peyto.registry import DepsPolicy, ModelRegistry
 
 __all__ = [
     "ADMIN",
@@ -88,6 +88,12 @@ def get_registry(request: Request) -> ModelRegistry:
     if registry is None:
         raise HTTPException(status_code=503, detail="model registry unavailable")
     return registry
+
+
+def get_deps_policy(request: Request) -> DepsPolicy:
+    """The ``PEYTO_DEPS_CHECK`` policy the app was started with."""
+    policy: DepsPolicy = request.app.state.settings.deps_check
+    return policy
 
 
 def connect_kwargs() -> dict[str, Any]:

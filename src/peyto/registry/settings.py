@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from peyto.registry.depcheck import DepsPolicy, deps_policy_from_env
 from peyto.registry.filesystem import FilesystemRegistry
 from peyto.registry.port import ModelRegistry
 
@@ -20,7 +21,8 @@ class RegistrySettings(BaseModel):
     """Which registry to use and where it lives.
 
     Read from ``PEYTO_REGISTRY`` (``filesystem`` or ``mlflow``), ``PEYTO_REGISTRY_ROOT``,
-    ``MLFLOW_TRACKING_URI``, ``MLFLOW_REGISTRY_URI`` and ``PEYTO_MLFLOW_ARTIFACT_ROOT``.
+    ``MLFLOW_TRACKING_URI``, ``MLFLOW_REGISTRY_URI``, ``PEYTO_MLFLOW_ARTIFACT_ROOT`` and
+    ``PEYTO_DEPS_CHECK``.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -30,6 +32,7 @@ class RegistrySettings(BaseModel):
     mlflow_tracking_uri: str | None = None
     mlflow_registry_uri: str | None = None
     mlflow_artifact_root: str | None = None
+    deps_check: DepsPolicy = "warn"
 
     @classmethod
     def env_values(cls, env: Mapping[str, str] | None = None) -> dict[str, str | None]:
@@ -41,6 +44,7 @@ class RegistrySettings(BaseModel):
             "mlflow_tracking_uri": source.get("MLFLOW_TRACKING_URI") or None,
             "mlflow_registry_uri": source.get("MLFLOW_REGISTRY_URI") or None,
             "mlflow_artifact_root": source.get("PEYTO_MLFLOW_ARTIFACT_ROOT") or None,
+            "deps_check": deps_policy_from_env(source),
         }
 
     @classmethod
@@ -48,7 +52,8 @@ class RegistrySettings(BaseModel):
         """Read the registry settings from ``env`` (default ``os.environ``).
 
         Raises:
-            ValueError: If ``PEYTO_REGISTRY`` names an unknown registry.
+            ValueError: If ``PEYTO_REGISTRY`` names an unknown registry or
+                ``PEYTO_DEPS_CHECK`` holds an unknown policy.
         """
         return cls.model_validate(cls.env_values(env))
 

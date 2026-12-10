@@ -22,7 +22,14 @@ from peyto.publish import (
     insert_staged,
     publish,
 )
-from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound, runnable
+from peyto.registry import (
+    ALIAS_CHAMPION,
+    DependencyMismatch,
+    PluginNotInstalled,
+    VersionNotFound,
+    check_dependencies,
+    runnable,
+)
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
 from peyto.worker.context import WorkerContext
@@ -135,7 +142,10 @@ def _forecast(
     name = spec.metadata.name
     try:
         loaded = ctx.registry.load(name, version, plugins=plugins)
-    except (VersionNotFound, PluginNotInstalled) as exc:
+        check_dependencies(
+            ctx.registry, name, version, plugins[loaded.artifact.plugin], ctx.deps_policy
+        )
+    except (VersionNotFound, PluginNotInstalled, DependencyMismatch) as exc:
         return str(exc)
     problems = runnable(
         ctx.registry.get_version(name, version),

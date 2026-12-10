@@ -43,6 +43,7 @@ from peyto.serve.models import (
     VersionNotServed,
     postgres_spec_lister,
     postgres_spec_loader,
+    registry_loader,
 )
 from peyto.serve.requests_log import RequestLog, RequestRecord, postgres_request_log
 from peyto.serve.settings import ServeSettings
@@ -317,6 +318,7 @@ def create_app(
                 registry,
                 () if cfg.serve_all else cfg.specs,
                 postgres_spec_loader(pool),
+                loader=registry_loader(registry, cfg.deps_check),
                 preload=cfg.preload,
                 spec_lister=postgres_spec_lister(pool) if cfg.serve_all else None,
             )
