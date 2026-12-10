@@ -30,6 +30,7 @@ nav { display: flex; gap: 4px; flex: 1; }
 nav a { color: var(--muted); text-decoration: none; padding: 14px 10px; border-bottom: 2px solid transparent; }
 nav a:hover { color: var(--fg); }
 nav a.active { color: var(--fg); border-bottom-color: var(--accent); }
+.who { color: var(--muted); font-size: 12px; }
 .refresh { color: var(--muted); font-size: 12px; }
 main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 48px; }
 h1 { font-size: 20px; margin: 4px 0 16px; }
@@ -79,6 +80,7 @@ button { font: inherit; padding: 7px 14px; border: 0; border-radius: 4px; backgr
   <span class="refresh">{% if refresh %}auto-refresh {{ refresh }} s &middot; <a href="{{ refresh_url }}">pause</a>
     {% else %}paused &middot; <a href="{{ refresh_url }}">resume</a>{% endif %}</span>
   {% endif %}
+  {% if principal %}<span class="who" title="{{ principal.email or '' }}">{{ principal.user }} &middot; {{ principal.role.label }}</span>{% endif %}
 </header>
 <main>
 {% if banner %}<div class="banner" role="alert">{{ banner }}</div>{% endif %}

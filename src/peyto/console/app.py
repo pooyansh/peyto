@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeVar
@@ -17,13 +17,20 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import psycopg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment, PackageLoader, select_autoescape
 from psycopg.conninfo import conninfo_to_dict
 
 from peyto.config.secrets import resolve_or_exit
 from peyto.console import queries
+from peyto.console.auth import (
+    AuthMode,
+    AuthRejectedError,
+    RoleGroups,
+    auth_mode_from_env,
+    principal_from_headers,
+)
 from peyto.console.timepreview import preview
 from peyto.timegrid import GridError, parse_duration, validate_tz
 
@@ -32,6 +39,7 @@ __all__ = ["connection_kwargs", "create_app", "main"]
 DSN_ENV = "PEYTO_CONSOLE_DSN"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
+HEALTHZ_PATH = "/healthz"
 REFRESH_SECONDS = 5
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 5000
@@ -159,11 +167,46 @@ def _parse_origin(text: str) -> datetime | None:
     return value if value.tzinfo is not None else None
 
 
-def create_app(dsn: str | None = None) -> FastAPI:
-    """Build the console app. ``dsn`` falls back to ``PEYTO_CONSOLE_DSN``; None = no database."""
+def create_app(
+    dsn: str | None = None,
+    *,
+    auth_mode: AuthMode | None = None,
+    role_groups: RoleGroups | None = None,
+) -> FastAPI:
+    """Build the console app.
+
+    Args:
+        dsn: Postgres DSN; falls back to ``PEYTO_CONSOLE_DSN``; None means no database.
+        auth_mode: ``proxy`` trusts the oauth2-proxy headers and requires a role; ``none``
+            ignores them. Falls back to ``PEYTO_CONSOLE_AUTH`` (default ``none``).
+        role_groups: Group names that grant each role; falls back to the
+            ``PEYTO_CONSOLE_*_GROUPS`` variables.
+
+    Raises:
+        ValueError: If the auth environment variables hold invalid values.
+    """
     app = FastAPI(title="peyto console", docs_url=None, redoc_url=None, openapi_url=None)
     db = _Db(dsn if dsn is not None else os.environ.get(DSN_ENV))
     env = _environment()
+    mode = auth_mode if auth_mode is not None else auth_mode_from_env(os.environ)
+    groups_map = role_groups if role_groups is not None else RoleGroups.from_env(os.environ)
+
+    @app.middleware("http")
+    async def sign_in(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        request.state.principal = None
+        if mode is AuthMode.NONE or request.url.path == HEALTHZ_PATH:
+            return await call_next(request)
+        try:
+            request.state.principal = principal_from_headers(request.headers, groups_map)
+        except AuthRejectedError as exc:
+            page = env.get_template("message.html").render(
+                request_path=request.url.path, live=False, refresh=0, principal=None,
+                message=str(exc),
+            )  # fmt: skip
+            return HTMLResponse(page, status_code=exc.status_code)
+        return await call_next(request)
 
     def render(
         request: Request,
@@ -176,6 +219,7 @@ def create_app(dsn: str | None = None) -> FastAPI:
         refresh = REFRESH_SECONDS if live and _bool_param(request, "refresh") else 0
         html = env.get_template(template).render(
             request_path=request.url.path,
+            principal=request.state.principal,
             live=live,
             refresh=refresh,
             refresh_url=str(request.url.include_query_params(refresh=int(not refresh))),
@@ -203,7 +247,7 @@ def create_app(dsn: str | None = None) -> FastAPI:
             request, template, live=True, banner=banner, has_dsn=bool(db.dsn), **common, **ctx
         )
 
-    @app.get("/healthz")
+    @app.get(HEALTHZ_PATH)
     def healthz() -> JSONResponse:
         if not db.dsn:
             return JSONResponse({"status": "ok", "database": "unconfigured"})
