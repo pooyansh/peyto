@@ -84,6 +84,9 @@ secrets-azure = [
 secrets-gcp = [
     "google-cloud-secret-manager>=2.20",
 ]
+secrets-keychain = [
+    "keyring>=25",
+]
 
 [dependency-groups]
 dev = [
@@ -106,6 +109,7 @@ dev = [
     "jsonschema>=4.26.0",
     "prefect==3.9.6",
     "bcrypt>=5.1.0",
+    "keyring>=25",
 ]
 
 [build-system]
