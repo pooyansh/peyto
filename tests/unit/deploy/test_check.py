@@ -1,0 +1,102 @@
+"""Static checks and live probes of a deployment (no network: httpx.MockTransport).
+
+The tests import httpx themselves; ``peyto.deploy.check`` imports it only inside ``run_probes``.
+"""
+
+from __future__ import annotations
+
+import socket
+from pathlib import Path
+
+import httpx
+
+from peyto.deploy.check import (
+    compose_secret_names,
+    missing_file_secrets,
+    probes_for,
+    resolve_to_loopback,
+    run_probes,
+    stale_files,
+)
+from peyto.deploy.config import load_config
+
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLES = ROOT / "deploy" / "examples"
+
+
+def test_stale_files_lists_missing_and_changed_files(tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("same\n")
+    (tmp_path / "b").write_text("old\n")
+    assert stale_files({"a": "same\n", "b": "new\n", "c": "x\n"}, tmp_path) == ["b", "c"]
+
+
+def test_the_overlay_secret_names_are_read_despite_compose_tags() -> None:
+    names = compose_secret_names(ROOT)
+    assert "dsn_api" in names and "ca.crt" in names and "dex_config" in names
+    assert names == sorted(names)
+
+
+def test_missing_file_secrets_names_what_is_absent(tmp_path: Path) -> None:
+    (tmp_path / "dsn_api").write_text("x")
+    (tmp_path / "alert_webhook").write_text("")  # empty is present: alerts are optional
+    assert missing_file_secrets(["alert_webhook", "dsn_api", "dsn_serve"], tmp_path) == [
+        "dsn_serve"
+    ]
+
+
+def _client(routes: dict[str, httpx.Response], seen: list[str]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return routes.get(request.url.path, httpx.Response(404))
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_cloud_probes_expect_api_health_and_a_login_redirect_for_console_and_mlflow() -> None:
+    config = load_config(EXAMPLES / "cloud.peyto.deploy.yaml")
+    login = httpx.Response(302, headers={"location": "https://peyto.localhost:8443/dex/auth?x=1"})
+    seen: list[str] = []
+    with _client({"/healthz": httpx.Response(200), "/": login, "/mlflow/": login}, seen) as client:
+        results = run_probes(probes_for(config), client)
+    assert [r.ok for r in results] == [True, True, True]
+    assert seen == ["/healthz", "/", "/mlflow/"]
+    assert all(p.url.startswith("https://peyto.localhost:8443/") for p in probes_for(config))
+
+
+def test_a_console_without_sign_in_fails_the_probe() -> None:
+    config = load_config(EXAMPLES / "cloud.peyto.deploy.yaml")
+    seen: list[str] = []
+    with _client({"/healthz": httpx.Response(200), "/": httpx.Response(200)}, seen) as client:
+        results = run_probes(probes_for(config), client)
+    console = next(r for r in results if r.probe.name == "console sign-in")
+    assert not console.ok
+    assert console.detail.startswith("expected 302, got 200")
+
+
+def test_dev_probes_hit_each_published_port() -> None:
+    config = load_config(EXAMPLES / "dev.peyto.deploy.yaml")
+    urls = [p.url for p in probes_for(config)]
+    assert urls == [
+        "http://127.0.0.1:8000/healthz",
+        "http://127.0.0.1:8002/healthz",
+        "http://127.0.0.1:5000/health",
+        "http://127.0.0.1:8001/healthz",
+    ]
+
+
+def test_a_connection_error_is_a_failed_probe_not_a_crash() -> None:
+    config = load_config(EXAMPLES / "dev.peyto.deploy.yaml")
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(refuse)) as client:
+        results = run_probes(probes_for(config), client)
+    assert not any(r.ok for r in results)
+    assert results[0].detail == "ConnectError"
+
+
+def test_resolve_to_loopback_maps_only_the_public_name() -> None:
+    with resolve_to_loopback("peyto.localhost"):
+        addr = socket.getaddrinfo("peyto.localhost", 443)[0][4][0]
+    assert addr == "127.0.0.1"

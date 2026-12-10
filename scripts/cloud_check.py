@@ -36,18 +36,19 @@ import contextlib
 import json
 import os
 import re
-import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
 
 import httpx
 from make_secrets import PUBLIC_HOST
+
+from peyto.deploy.check import resolve_to_loopback
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROJECT = "peyto-cloudcheck"
@@ -314,19 +315,9 @@ def _front_door_checks(stack: Stack, secrets_dir: Path, results: list[tuple[str,
     _failover_checks(stack, ca, results)
 
 
-@contextlib.contextmanager
-def _resolve_public_host() -> Iterator[None]:
+def _resolve_public_host() -> AbstractContextManager[None]:
     """Make ``peyto.localhost`` resolve to this machine, where caddy publishes its ports."""
-    real = socket.getaddrinfo
-
-    def patched(host: Any, *args: Any, **kwargs: Any) -> Any:
-        return real("127.0.0.1" if host == PUBLIC_HOST else host, *args, **kwargs)
-
-    socket.getaddrinfo = patched
-    try:
-        yield
-    finally:
-        socket.getaddrinfo = real
+    return resolve_to_loopback(PUBLIC_HOST)
 
 
 def _client(ca: Path) -> httpx.Client:
