@@ -1,0 +1,153 @@
+"""``peyto-deploy``: render a deployment file, check it, and run docker compose with it.
+
+    peyto-deploy [-c peyto.deploy.yaml] [--root .] render [--out DIR]
+    peyto-deploy [-c …] check [--out DIR] [--live] [--timeout 10]
+    peyto-deploy [-c …] compose [--out DIR] -- <docker compose arguments>
+
+Exit codes: 0 ok, 1 a check failed (or files are stale), 2 bad deployment file or usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import ssl
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from peyto.deploy.check import (
+    compose_secret_names,
+    missing_file_secrets,
+    probes_for,
+    resolve_to_loopback,
+    run_probes,
+    stale_files,
+)
+from peyto.deploy.config import COMPOSE_TARGETS, ConfigError, DeployConfig, load_config
+from peyto.deploy.render import RenderError, default_out, render, write_rendered
+from peyto.deploy.render.compose import compose_args
+
+__all__ = ["main"]
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
+DEFAULT_TIMEOUT = 10.0
+
+
+def _out(config: DeployConfig, root: Path, given: Path | None) -> tuple[Path, str]:
+    """The output folder as a path, and as the compose command names it."""
+    path = given if given is not None else root / default_out(config)
+    path = path if path.is_absolute() else root / path
+    try:
+        return path, str(path.relative_to(root))
+    except ValueError:
+        return path, str(path)
+
+
+def _repo_env(root: Path) -> bool:
+    """The repository has a ``.env``: compose commands name it before ``peyto.env``."""
+    return (root / ".env").is_file()
+
+
+def _secrets_folder(config: DeployConfig, root: Path) -> Path:
+    folder = Path(config.secrets.dir)
+    return folder if folder.is_absolute() else root / folder
+
+
+def _render(config: DeployConfig, root: Path, out: Path | None) -> int:
+    path, shown = _out(config, root, out)
+    files = render(config, shown, repo_env=_repo_env(root))
+    for written in write_rendered(files, path):
+        print(f"wrote {written}")
+    if "command.txt" in files:
+        print(files["command.txt"], end="")
+    return EXIT_OK
+
+
+def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeout: float) -> int:
+    path, shown = _out(config, root, out)
+    fresh = render(config, shown, repo_env=_repo_env(root))
+    problems = [f"stale: {name}" for name in stale_files(fresh, path)]
+    if config.target == "compose-cloud" and config.secrets.store == "file":
+        names = compose_secret_names(root)
+        missing = missing_file_secrets(names, _secrets_folder(config, root))
+        problems += [f"missing secret: {name}" for name in missing]
+    for line in problems:
+        print(line)
+    if problems:
+        print("run `peyto-deploy render` (and create the secrets) first")
+        return EXIT_FAILED
+    print(f"ok: {config.name} ({config.target}) is valid and rendered")
+    return _live(config, root, timeout) if live else EXIT_OK
+
+
+def _tls(config: DeployConfig, root: Path) -> ssl.SSLContext | bool:
+    if config.target != "compose-cloud":
+        return True
+    ca = _secrets_folder(config, root) / "ca.crt"
+    return ssl.create_default_context(cafile=str(ca))  # keychain store: Chunk 2 (cadata)
+
+
+def _live(config: DeployConfig, root: Path, timeout: float) -> int:
+    import httpx  # only live probes need the HTTP client (deploy extra)
+
+    with (
+        resolve_to_loopback(config.front_door.host),
+        httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
+    ):
+        results = run_probes(probes_for(config), client)
+    for result in results:
+        print(f"{'ok  ' if result.ok else 'FAIL'} {result.probe.name}: {result.detail}")
+    return EXIT_OK if all(r.ok for r in results) else EXIT_FAILED
+
+
+def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]) -> int:
+    if config.target not in COMPOSE_TARGETS:
+        print(f"peyto-deploy: target {config.target!r} does not use compose", file=sys.stderr)
+        return EXIT_USAGE
+    path, shown = _out(config, root, out)
+    repo_env = _repo_env(root)
+    if stale_files(render(config, shown, repo_env=repo_env), path):
+        print(
+            "peyto-deploy: rendered files are missing or stale; run `peyto-deploy render` first",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
+    cmd = ["docker", "compose", *compose_args(config, shown, repo_env=repo_env), *args]
+    return subprocess.run(cmd, cwd=root, env=dict(os.environ), check=False).returncode
+
+
+def _parser() -> argparse.ArgumentParser:
+    summary = (__doc__ or "").splitlines()[0]
+    parser = argparse.ArgumentParser(prog="peyto-deploy", description=summary)
+    parser.add_argument("-c", "--config", type=Path, default=Path("peyto.deploy.yaml"))
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("render", "check", "compose"):
+        sub.add_parser(name).add_argument("--out", type=Path, default=None)
+    sub.choices["check"].add_argument("--live", action="store_true")
+    sub.choices["check"].add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    sub.choices["compose"].add_argument("args", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run ``peyto-deploy``; returns the process exit code."""
+    ns = _parser().parse_args(argv)
+    try:
+        config = load_config(ns.config)
+        root = ns.root.resolve()
+        if ns.command == "render":
+            return _render(config, root, ns.out)
+        if ns.command == "check":
+            return _check(config, root, ns.out, ns.live, ns.timeout)
+        args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
+        return _compose(config, root, ns.out, args)
+    except (ConfigError, RenderError) as exc:
+        print(f"peyto-deploy: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

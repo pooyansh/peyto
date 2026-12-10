@@ -5,8 +5,13 @@ from typing import Any
 
 import pytest
 
+# Deployment tooling runs on a developer machine and never reads service secrets (services never
+# import it), so it does not resolve ``X_FILE`` / ``X_SECRET`` references.
+TOOLING = {"peyto-deploy"}
 SCRIPTS = sorted(
-    ep.name for ep in entry_points(group="console_scripts") if ep.value.startswith("peyto.")
+    ep.name
+    for ep in entry_points(group="console_scripts")
+    if ep.value.startswith("peyto.") and ep.name not in TOOLING
 )
 
 

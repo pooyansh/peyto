@@ -2031,6 +2031,9 @@ console = [
     { name = "psycopg", extra = ["binary"] },
     { name = "uvicorn" },
 ]
+deploy = [
+    { name = "httpx" },
+]
 feast = [
     { name = "feast", extra = ["postgres"] },
 ]
@@ -2097,6 +2100,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'console'", specifier = ">=0.115" },
     { name = "feast", extras = ["postgres"], marker = "extra == 'feast'", specifier = "==0.68.0" },
     { name = "google-cloud-secret-manager", marker = "extra == 'secrets-gcp'", specifier = ">=2.20" },
+    { name = "httpx", marker = "extra == 'deploy'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'monitor'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'prefect'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'scheduler'", specifier = ">=0.27" },
@@ -2117,7 +2121,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.30" },
 ]
-provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "scheduler", "lineage", "prefect", "secrets-aws", "secrets-azure", "secrets-gcp"]
+provides-extras = ["mlflow", "console", "api", "worker", "monitor", "feast", "scheduler", "lineage", "prefect", "deploy", "secrets-aws", "secrets-azure", "secrets-gcp"]
 
 [package.metadata.requires-dev]
 dev = [
