@@ -32,7 +32,9 @@ from cloud_check import (
     Stack,
     _client,
     _login,
+    _need,
     _resolve_public_host,
+    file_stack,
     scratch_dir,
 )
 from compose_smoke import (
@@ -50,6 +52,8 @@ from compose_smoke import (
     train_and_promote,
     wait_for,
 )
+
+from peyto.secrets_cli.stores import SecretStore
 
 __all__ = ["run_cloud"]
 
@@ -224,12 +228,12 @@ def check_sdk_history(stack: Stack, report: Report, times: tuple[str, str, str])
     )  # fmt: skip
 
 
-def check_console_and_mlflow(report: Report, secrets_dir: Path) -> None:
+def check_console_and_mlflow(report: Report, store: SecretStore) -> None:
     """A scripted admin login reaches the console pages of the spec and MLflow."""
-    with _resolve_public_host(), _client(secrets_dir / "ca.crt") as session:
+    with _resolve_public_host(), _client(_need(store, "ca.crt")) as session:
         for path in (f"/chains?spec={SPEC_NAME}", f"/publishing?spec={SPEC_NAME}"):
             page = (
-                _login(session, secrets_dir, "admin", path)
+                _login(session, store, "admin", path)
                 if path.startswith("/ch")
                 else (session.get(f"{FRONT_DOOR}{path}"))
             )
@@ -270,12 +274,12 @@ def check_scheduler(stack: Stack, report: Report) -> None:
 
 
 def run_flow(
-    stack: Stack, report: Report, secrets_dir: Path, workdir: Path, timeout: float
+    stack: Stack, report: Report, store: SecretStore, workdir: Path, timeout: float
 ) -> None:
     """The whole pipeline through the front door."""
-    admin = (secrets_dir / "bootstrap_admin_key").read_text().strip()
+    admin = _need(store, "bootstrap_admin_key")
     tag = secrets.token_hex(3)
-    with _resolve_public_host(), _client(secrets_dir / "ca.crt") as client:
+    with _resolve_public_host(), _client(_need(store, "ca.crt")) as client:
         api = Api(FRONT_DOOR, client)
         _wait_ready(client, timeout)
         report.record("api", _status(client, "pk_" + "0" * 64) == 401, "unknown key -> 401")
@@ -300,7 +304,7 @@ def run_flow(
         check_online_forecast(report, client, FRONT_DOOR, keys["viewer"], published, origin)
         check_lineage(report, "", NAMESPACE, timeout, fetch=lambda: _marquez_jobs(stack, NAMESPACE))
         check_key_lifecycle(report, client, api, admin, stack, tag)
-    check_console_and_mlflow(report, secrets_dir)
+    check_console_and_mlflow(report, store)
     check_scheduler(stack, report)
 
 
@@ -330,18 +334,18 @@ def run_cloud(keep: bool = False, timeout: float = 300.0) -> int:
     report = Report(services=SERVICES)
     print(f"compose project {PROJECT} (cloud overlay)")
     with scratch_dir("peyto-cloudsmoke-", keep) as tmp:
-        secrets_dir = tmp / "secrets"
+        store = FileStore(tmp / "secrets")
         workdir = tmp / "obs"
         workdir.mkdir()
-        ensure_local_secrets(FileStore(secrets_dir), https_port=int(HTTPS_PORT))
-        stack = Stack(secrets_dir, PROJECT, {"PEYTO_SCHEDULER_TICK": "1h"})
+        ensure_local_secrets(store, https_port=int(HTTPS_PORT))
+        stack = file_stack(store, PROJECT, {"PEYTO_SCHEDULER_TICK": "1h"})
         try:
             up = stack.run("up", "-d", "--build")
             if up.returncode != 0:
                 print(up.stderr[-3000:], file=sys.stderr)
                 raise SmokeError("the stack did not start")
             check_containers(stack.run, report, ONE_SHOTS)
-            run_flow(stack, report, secrets_dir, workdir, timeout)
+            run_flow(stack, report, store, workdir, timeout)
         except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
             print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
             report.record("api", False, f"aborted: {exc}"[:300])

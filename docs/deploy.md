@@ -947,6 +947,15 @@ its bucket but cannot create a bucket or administer MinIO, and the `mlflow` cont
 credential. No database or MinIO secret value appears in the command, environment, process list or logs of
 `mlflow` and `minio`, and `api` and the worker hold no MinIO value or `AWS_*` variable. The script
 removes everything with `down -v`.
+
+`--store file` (the default, for CI) keeps the throw-away secrets as files in a temporary folder
+and also asserts that no secret value appears in the output of `docker compose config` or in the
+`docker inspect` of any container. `--store keychain` keeps them in a throw-away keychain service
+(`peyto/peyto-cloudcheck-<pid>`, deleted at the end), starts the stack through the same rendered
+files and `PEYTO_SECRET_*` environment that `peyto-deploy compose` uses, and then also scans every
+file under the repository for a secret value and checks that `secrets/` was not created or touched.
+The guarantee is the repository and `secrets/`. Docker's own VM disk, with the container
+environment and the writable layer, is outside it.
 `tests/unit/test_compose_cloud_file.py` checks the rendered config (no plaintext secrets, no
 database ports, internal networks, `_FILE` DSNs everywhere, the SSO flags) and
 `tests/unit/test_compose_port_binding.py` that every published port names a host address.
