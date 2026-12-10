@@ -25,8 +25,17 @@ KEY_RE = re.compile(r"^pk_[0-9a-f]{64}$")
 COMPOSE_SERVICES = ("postgres", "feast-db", "marquez-db")
 
 
+@pytest.fixture(scope="module")
+def generated(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One generated secrets directory shared by the tests that only read it."""
+    target = tmp_path_factory.mktemp("generated") / "secrets"
+    ms.make_secrets(target)
+    return target
+
+
 @pytest.fixture
 def out(tmp_path: Path) -> Path:
+    """A fresh secrets directory for the tests that change it."""
     target = tmp_path / "secrets"
     ms.make_secrets(target)
     return target
@@ -36,21 +45,21 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in directory.iterdir()}
 
 
-def test_bootstrap_key_matches_api_key_format(out: Path) -> None:
-    assert KEY_RE.match((out / "bootstrap_admin_key").read_text())
+def test_bootstrap_key_matches_api_key_format(generated: Path) -> None:
+    assert KEY_RE.match((generated / "bootstrap_admin_key").read_text())
 
 
-def test_cookie_secret_decodes_to_32_bytes(out: Path) -> None:
-    raw = (out / "oauth2_proxy_cookie_secret").read_text()
+def test_cookie_secret_decodes_to_32_bytes(generated: Path) -> None:
+    raw = (generated / "oauth2_proxy_cookie_secret").read_text()
     assert len(base64.urlsafe_b64decode(raw)) == 32
 
 
-def test_every_role_has_a_password_file(out: Path) -> None:
+def test_every_role_has_a_password_file(generated: Path) -> None:
     roles = (*ms.APP_ROLES, *ms.FEATURE_ROLES, "marquez_role")
     for role in roles:
-        assert (out / f"role_password_{role}").read_text()
+        assert (generated / f"role_password_{role}").read_text()
     for name in ("postgres_password", "feast_db_password", "marquez_db_password"):
-        assert (out / name).read_text()
+        assert (generated / name).read_text()
 
 
 @pytest.mark.parametrize(
@@ -66,9 +75,9 @@ def test_every_role_has_a_password_file(out: Path) -> None:
     ],
 )
 def test_dsn_names_user_host_database_and_requires_ssl(
-    out: Path, name: str, user: str, host: str, database: str
+    generated: Path, name: str, user: str, host: str, database: str
 ) -> None:
-    parts = urlsplit((out / name).read_text())
+    parts = urlsplit((generated / name).read_text())
     assert parts.scheme == "postgresql"
     assert unquote(parts.username or "") == user
     assert parts.hostname == host
@@ -84,34 +93,42 @@ def test_dsn_password_is_the_stored_url_encoded_password(out: Path) -> None:
     assert parts.hostname == "postgres"
 
 
-def test_mlflow_dsn_uses_the_psycopg2_driver(out: Path) -> None:
-    assert (out / "dsn_mlflow_backend").read_text().startswith("postgresql+psycopg2://mlflow_role:")
+def test_mlflow_dsn_uses_the_psycopg2_driver(generated: Path) -> None:
+    assert (
+        (generated / "dsn_mlflow_backend")
+        .read_text()
+        .startswith("postgresql+psycopg2://mlflow_role:")
+    )
 
 
-def test_minio_aws_credentials_file_holds_the_mlflow_login_not_the_root(out: Path) -> None:
-    text = (out / "minio_aws_credentials").read_text()
+def test_minio_aws_credentials_file_holds_the_mlflow_login_not_the_root(generated: Path) -> None:
+    text = (generated / "minio_aws_credentials").read_text()
     assert text.startswith("[default]\n")
-    assert f"aws_access_key_id = {(out / 'minio_mlflow_user').read_text()}\n" in text
-    assert f"aws_secret_access_key = {(out / 'minio_mlflow_password').read_text()}\n" in text
-    assert (out / "minio_root_password").read_text() not in text
-    assert (out / "minio_mlflow_user").read_text() != (out / "minio_root_user").read_text()
+    assert f"aws_access_key_id = {(generated / 'minio_mlflow_user').read_text()}\n" in text
+    assert f"aws_secret_access_key = {(generated / 'minio_mlflow_password').read_text()}\n" in text
+    assert (generated / "minio_root_password").read_text() not in text
+    assert (generated / "minio_mlflow_user").read_text() != (
+        generated / "minio_root_user"
+    ).read_text()
 
 
 @pytest.mark.parametrize("service", COMPOSE_SERVICES)
-def test_server_certificate_verifies_against_ca_with_service_sans(out: Path, service: str) -> None:
-    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
-    cert = x509.load_pem_x509_certificate((out / f"{service}.crt").read_bytes())
+def test_server_certificate_verifies_against_ca_with_service_sans(
+    generated: Path, service: str
+) -> None:
+    ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
+    cert = x509.load_pem_x509_certificate((generated / f"{service}.crt").read_bytes())
     cert.verify_directly_issued_by(ca)
     ca_public = ca.public_key()
     assert isinstance(ca_public, ec.EllipticCurvePublicKey)
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert {service, "localhost"} <= set(sans.get_values_for_type(x509.DNSName))
-    assert (out / f"{service}.key").read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
+    assert (generated / f"{service}.key").read_bytes().startswith(b"-----BEGIN PRIVATE KEY-----")
 
 
-def test_files_are_0600_and_directory_is_0700(out: Path) -> None:
-    assert stat.S_IMODE(out.stat().st_mode) == 0o700
-    for path in out.iterdir():
+def test_files_are_0600_and_directory_is_0700(generated: Path) -> None:
+    assert stat.S_IMODE(generated.stat().st_mode) == 0o700
+    for path in generated.iterdir():
         wanted = 0o644 if path.name in ms.CONTAINER_READABLE else 0o600
         assert stat.S_IMODE(path.stat().st_mode) == wanted, path.name
 
@@ -130,11 +147,11 @@ def _dex(out: Path) -> dict[str, Any]:
     return loaded
 
 
-def test_dex_config_has_one_client_and_a_demo_user_per_role(out: Path) -> None:
-    config = _dex(out)
+def test_dex_config_has_one_client_and_a_demo_user_per_role(generated: Path) -> None:
+    config = _dex(generated)
     assert config["issuer"] == "https://peyto.localhost:8443/dex"
     (client,) = config["staticClients"]
-    assert client["secret"] == (out / "dex_client_secret").read_text()
+    assert client["secret"] == (generated / "dex_client_secret").read_text()
     assert client["redirectURIs"] == ["https://peyto.localhost:8443/oauth2/callback"]
     users = {u["username"]: u for u in config["staticPasswords"]}
     assert {n: u["groups"] for n, u in users.items()} == {
@@ -143,7 +160,7 @@ def test_dex_config_has_one_client_and_a_demo_user_per_role(out: Path) -> None:
         "admin": ["peyto-admin"],
     }
     for name, user in users.items():
-        password = (out / f"demo_password_{name}").read_text().encode()
+        password = (generated / f"demo_password_{name}").read_text().encode()
         assert bcrypt.checkpw(password, user["hash"].encode())
         assert user["email"] == f"{name}@peyto.localhost"
 
@@ -160,9 +177,9 @@ def test_dex_issuer_follows_the_public_port_and_hashes_stay_stable(out: Path) ->
     assert {u["username"]: u["hash"] for u in config["staticPasswords"]} == hashes
 
 
-def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(out: Path) -> None:
-    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
-    cert = x509.load_pem_x509_certificate((out / "caddy.crt").read_bytes())
+def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(generated: Path) -> None:
+    ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
+    cert = x509.load_pem_x509_certificate((generated / "caddy.crt").read_bytes())
     cert.verify_directly_issued_by(ca)
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "peyto.localhost" in sans.get_values_for_type(x509.DNSName)
@@ -231,10 +248,12 @@ def test_cli_prints_file_names_but_no_secret_values(
             assert content not in shown
 
 
-def test_scheduler_key_has_the_api_key_format_and_differs_from_the_admin_key(out: Path) -> None:
-    scheduler = (out / "scheduler_api_key").read_text()
+def test_scheduler_key_has_the_api_key_format_and_differs_from_the_admin_key(
+    generated: Path,
+) -> None:
+    scheduler = (generated / "scheduler_api_key").read_text()
     assert KEY_RE.match(scheduler)
-    assert scheduler != (out / "bootstrap_admin_key").read_text()
+    assert scheduler != (generated / "bootstrap_admin_key").read_text()
 
 
 def test_alert_webhook_starts_empty_and_a_set_url_survives_force(out: Path) -> None:
@@ -249,15 +268,15 @@ def _ext(cert: x509.Certificate, kind: type[Any]) -> Any:
     return cert.extensions.get_extension_for_class(kind)
 
 
-def test_ca_and_leaves_carry_key_identifiers_and_strict_constraints(out: Path) -> None:
-    ca = x509.load_pem_x509_certificate((out / "ca.crt").read_bytes())
+def test_ca_and_leaves_carry_key_identifiers_and_strict_constraints(generated: Path) -> None:
+    ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
     ca_ski = _ext(ca, x509.SubjectKeyIdentifier).value
     basic = _ext(ca, x509.BasicConstraints)
     assert basic.critical and basic.value.ca and basic.value.path_length == 0
     usage = _ext(ca, x509.KeyUsage)
     assert usage.critical and usage.value.key_cert_sign
     for service in (*COMPOSE_SERVICES, "caddy"):
-        leaf = x509.load_pem_x509_certificate((out / f"{service}.crt").read_bytes())
+        leaf = x509.load_pem_x509_certificate((generated / f"{service}.crt").read_bytes())
         assert _ext(leaf, x509.AuthorityKeyIdentifier).value.key_identifier == ca_ski.digest
         assert _ext(leaf, x509.SubjectKeyIdentifier).value != ca_ski
         assert not _ext(leaf, x509.BasicConstraints).value.ca
