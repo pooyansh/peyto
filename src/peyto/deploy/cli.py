@@ -29,9 +29,18 @@ from peyto.deploy.check import (
     run_probes,
     stale_files,
 )
-from peyto.deploy.config import COMPOSE_TARGETS, ConfigError, DeployConfig, load_config
+from peyto.deploy.config import (
+    COMPOSE_TARGETS,
+    ConfigError,
+    DeployConfig,
+    load_config,
+    resolve_dir,
+)
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
+from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE
+from peyto.secrets_cli.cli import secret_env
+from peyto.secrets_cli.stores import SecretStore, StoreError, open_keychain
 
 __all__ = ["main", "probe_address"]
 
@@ -57,8 +66,7 @@ def _repo_env(root: Path) -> bool:
 
 
 def _secrets_folder(config: DeployConfig, root: Path) -> Path:
-    folder = Path(config.secrets.dir)
-    return folder if folder.is_absolute() else root / folder
+    return resolve_dir(config.secrets.dir, root)
 
 
 def _render(config: DeployConfig, root: Path, out: Path | None) -> int:
@@ -82,6 +90,9 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
         port_problem = dex_port_problem(_secrets_folder(config, root), config.front_door.https_port)
         if port_problem:
             problems.append(port_problem)
+    if config.target == "compose-cloud" and config.secrets.store == "keychain":
+        keychain = open_keychain(config.secret_namespace)
+        problems += [f"missing secret: {name}" for name in _missing_in(keychain)]
     for line in problems:
         print(line)
     if problems:
@@ -91,11 +102,26 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     return _live(config, root, timeout) if live else EXIT_OK
 
 
+def _missing_in(store: SecretStore) -> list[str]:
+    """Stored compose secrets the store lacks (derived-at-use ones are built, not stored).
+
+    Each name is read, not looked up in the store's index, so an item removed from the keychain
+    behind the index's back is reported too.
+    """
+    stored = [name for name in COMPOSE_SECRETS if name not in DERIVED_AT_USE]
+    return sorted(name for name in stored if store.get(name) is None)
+
+
 def _tls(config: DeployConfig, root: Path) -> ssl.SSLContext | bool:
     if config.target != "compose-cloud":
         return True
+    if config.secrets.store == "keychain":  # the CA is never written to a file
+        ca_pem = open_keychain(config.secret_namespace).get("ca.crt")
+        if ca_pem is None:
+            raise StoreError("secret 'ca.crt' is missing from the keychain; run peyto-secrets init")
+        return ssl.create_default_context(cadata=ca_pem)
     ca = _secrets_folder(config, root) / "ca.crt"
-    return ssl.create_default_context(cafile=str(ca))  # keychain store: Chunk 2 (cadata)
+    return ssl.create_default_context(cafile=str(ca))
 
 
 def probe_address(config: DeployConfig) -> str:
@@ -150,8 +176,20 @@ def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]
             file=sys.stderr,
         )
         return EXIT_FAILED
+    env = dict(os.environ)
+    if config.secrets.store == "keychain":
+        store = open_keychain(config.secret_namespace)
+        missing = _missing_in(store)
+        if missing:
+            shown_names = ", ".join(missing)
+            print(
+                f"peyto-deploy: the keychain lacks {shown_names}; run `peyto-secrets init`",
+                file=sys.stderr,
+            )
+            return EXIT_FAILED
+        env.update(secret_env(store, https_port=config.front_door.https_port))
     cmd = ["docker", "compose", *compose_args(config, shown, repo_env=repo_env), *args]
-    return subprocess.run(cmd, cwd=root, env=dict(os.environ), check=False).returncode
+    return subprocess.run(cmd, cwd=root, env=env, check=False).returncode
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -180,7 +218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _check(config, root, ns.out, ns.live, ns.timeout)
         args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
         return _compose(config, root, ns.out, args)
-    except (ConfigError, RenderError) as exc:
+    except (ConfigError, RenderError, StoreError) as exc:
         print(f"peyto-deploy: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except OSError as exc:

@@ -349,12 +349,13 @@ could: unknown keys are rejected and an error message names fields, never the va
 `compose.yaml` and `compose.cloud.yaml` stay the hand-written source of truth. `peyto-deploy` only
 writes what they need on top, and nothing in the services reads the deployment file.
 
-Three examples sit in `deploy/examples/`.
+Four examples sit in `deploy/examples/`.
 
 | File | Target | Use |
 |---|---|---|
 | `dev.peyto.deploy.yaml` | `compose` | The local dev stack with the serve and lineage profiles. |
 | `cloud.peyto.deploy.yaml` | `compose-cloud` | The cloud rehearsal with secret files in `./secrets`, two replicas of api and serve. |
+| `cloud-keychain.peyto.deploy.yaml` | `compose-cloud` | The same rehearsal with every secret in the OS keychain (Secrets on your machine). |
 | `aws.peyto.deploy.yaml` | `aws` | A validated example for AWS. It has no renderer yet. |
 
 A developer's own file, `peyto.deploy.yaml` at the repository root, is git-ignored.
@@ -386,7 +387,8 @@ so it sees the same project and files.
 `compose` needs Docker Compose 2.24 or newer, because the command can carry two `--env-file`
 flags, and it stops with a message on an older version. `check` also compares the port in the Dex
 issuer inside the `dex_config` secret with `front_door.https_port`, and fails with both ports if
-they differ (regenerate with `make_secrets --https-port N --force`, see the rotation notes below).
+they differ (regenerate with `peyto-secrets init --store file --https-port N`, see Secrets and
+generating them).
 
 A `.env` at the repository root still applies. Passing `--env-file` switches Compose's own lookup
 off, so the command names `.env` first and `peyto.env` second, and the rendered values win.
@@ -422,7 +424,7 @@ private, Caddy is the only way in, and the console and MLflow need a single sign
 rehearsal on one machine. MLflow keeps its artifacts in MinIO (Artifacts).
 
 ```sh
-uv run python scripts/make_secrets.py            # writes ./secrets (see Secrets and generating them)
+uv run peyto-secrets init --store file           # writes ./secrets (see Secrets and generating them)
 docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
 ```
 
@@ -443,9 +445,9 @@ docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
   deliberate choice: the logins are demo passwords, so do not expose the rehearsal to an untrusted
   network.
 - **The secret files are plaintext on the host**, which is fine for a local rehearsal only.
-  Keychain storage is planned (I-30). Compose mounts a secret with the host file's owner and mode,
+  The keychain store avoids them (Secrets on your machine). Compose mounts a secret with the host file's owner and mode,
   and the peyto services (uid 10001), Dex, oauth2-proxy and Postgres do not run as your user. So
-  `make_secrets.py` makes the `secrets/` directory itself mode 0700 and owned by you, which keeps
+  `peyto-secrets` makes the `secrets/` directory itself mode 0700 and owned by you, which keeps
   other users of the host out, and writes the files the containers read as 0644 (DSNs, keys,
   passwords, the alert webhook, certificates). Only the files no non-root container reads stay
   0600: the TLS private keys (read by root), `ca.key` and the demo passwords and hashes. On a
@@ -512,7 +514,7 @@ variable name (never the value) to stderr and exits with code 2.
 
 ### Generating secrets
 
-`uv run python scripts/make_secrets.py` writes one file per secret into `./secrets/`. The
+`uv run peyto-secrets init --store file` writes one file per secret into `./secrets/`. The
 directory is mode 0700 and git-ignored. The files are 0644, so that the containers' non-root users
 can read them (the directory is what protects them on the host), except the TLS private keys,
 `ca.key` and the demo passwords and hashes, which are 0600. It creates:
@@ -535,12 +537,11 @@ can read them (the directory is what protects them on the host), except the TLS 
   hashes, issuer).
 
 The Dex issuer contains the public HTTPS port, so run
-`PEYTO_HTTPS_PORT=9443 uv run python scripts/make_secrets.py` (or `--https-port 9443`) after
-changing `PEYTO_HTTPS_PORT`; only `dex_config` is rewritten. Existing files are kept, missing ones
+`uv run peyto-secrets init --store file --https-port 9443` after changing `PEYTO_HTTPS_PORT`; only `dex_config` is rewritten. Existing files are kept, missing ones
 are filled in, and the DSN files are rebuilt from the stored passwords, so running it again changes
 nothing; `--force` regenerates every file (see below before using it on a stack that has data).
-It prints file names only, never values. The script needs the `cryptography` and `bcrypt`
-packages, which are in the dev dependency group.
+It prints names only, never values. The command needs the `cryptography`, `bcrypt` and `keyring`
+packages, which the `secrets-cli` extra and the dev dependency group carry.
 
 #### Rotating with `--force`
 
@@ -554,7 +555,7 @@ in. Either start from scratch, which deletes the data:
 
 ```sh
 docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml down -v
-uv run python scripts/make_secrets.py --force
+uv run peyto-secrets init --store file --force
 docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
 ```
 
@@ -571,11 +572,55 @@ dc up -d --force-recreate
 ```
 
 The generated passwords use only letters, digits, `-` and `_`, so they are safe inside the quotes.
-Automatic rotation is not part of the rehearsal (planned for a later phase). `make_secrets.py
+Automatic rotation is not part of the rehearsal (planned for a later phase). `peyto-secrets init
 --force` prints this warning too.
 
-The files are plaintext on disk, which is acceptable for the local rehearsal only; keychain
-storage is planned (I-30).
+The files are plaintext on disk, which is acceptable for the local rehearsal only. The next
+section keeps them out of the repository altogether.
+
+### Secrets on your machine
+
+`peyto-secrets` creates, lists and passes on a deployment's secrets without a plaintext file under
+the repository or `secrets/`. It reads `peyto.deploy.yaml` (or `-c FILE`) for the store, the
+folder, the namespace and the HTTPS port, and flags override them. Without a file it uses the
+keychain under the service `peyto/local`.
+
+- **The keychain store** keeps one item per secret in the OS keychain (macOS Keychain, Windows
+  Credential Manager, the Linux Secret Service) through `keyring`, under the service
+  `peyto/<deployment name>` (override with `secrets.namespace`). It needs the `secrets-keychain`
+  extra, and a headless machine without a keychain should use the file store.
+- **`init`** fills the store: `uv run peyto-secrets -c deploy/examples/cloud-keychain.peyto.deploy.yaml init`.
+  It prints the names it wrote and never a value. `init --force` rotates every secret, which
+  needs a fresh project (`down -v`), because Postgres keeps the old passwords (see Rotating with
+  `--force`).
+- **`list`** shows `present`, `derived` or `missing` for every secret the overlay declares, and
+  exits 1 when one is missing.
+- **`exec -- <command>`** runs the command with every secret in its environment as
+  `PEYTO_SECRET_<NAME>` (`dsn_api` becomes `PEYTO_SECRET_DSN_API`, `ca.crt` becomes
+  `PEYTO_SECRET_CA_CRT`) and returns its exit code. The variables exist for that child only.
+- **Compose** reads those variables: for a keychain deployment `peyto-deploy render` declares each
+  compose secret with `environment:` instead of `file:`, and `peyto-deploy compose -- ...` runs
+  Compose with the variables set. Every compose command, `down` and `logs` included, goes through
+  `peyto-deploy compose -- ...`. A bare `docker compose` lacks the rendered files and the
+  `PEYTO_SECRET_*` variables, so it fails on the unset variables or addresses another project.
+  `PEYTO_SECRETS=keychain` also lets a process on your machine resolve `NAME_SECRET` references
+  from the same store.
+- **`--store file`** keeps the phase 1 layout (one file per secret in `./secrets`) for CI and
+  headless machines.
+- **Paths and port.** A relative `secrets.dir` or `--dir` is relative to `--root` (default: the
+  current directory), the same rule `peyto-deploy` uses. Without `--https-port` or a deployment
+  file, the HTTPS port is `$PEYTO_HTTPS_PORT`, then 8443.
+- **What `exec` exports.** Only the secrets the compose overlay maps, never the CA key or the demo
+  passwords and hashes. An empty `alert_webhook` is passed as one newline, because Compose writes
+  no file for an empty value and the monitor reads the file; the newline reads back as no webhook.
+- **Item size.** A Windows Credential Manager item holds about 1280 characters (2560 bytes of
+  UTF-16). `dex_config` does not fit, so it is never stored in the keychain: `exec` and
+  `peyto-deploy compose` build it from `dex_client_secret`, the demo hashes and the deployment's
+  HTTPS port. Every other item is shorter.
+
+What "no plaintext" covers is the repository and `secrets/`. The container environment and the
+writable layer, including the `/run/secrets` copies Compose writes for environment-sourced
+secrets, live on Docker's VM disk (Docker Desktop), which this does not cover.
 
 ## Database roles and TLS
 
@@ -693,7 +738,7 @@ reaches Dex.
   reaches `api` by the same name and gets Docker's own rotation. Every response of both apps carries
   `X-Peyto-Instance: <container hostname>`, so `curl -sI` a few times shows the spread. The
   one-shot jobs, the workers, the monitor and the scheduler stay single.
-- **TLS:** Caddy serves a certificate for `peyto.localhost` that `make_secrets.py` signs with the
+- **TLS:** Caddy serves a certificate for `peyto.localhost` that `peyto-secrets` signs with the
   local CA (`secrets/ca.crt`, the same CA that signs the database certificates); browsers resolve
   `*.localhost` to the loopback address. Trust the CA once, or pass it to curl:
   `curl --cacert secrets/ca.crt https://peyto.localhost:8443/healthz`. oauth2-proxy gets the same
@@ -713,7 +758,7 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
 - **Dex** (`ghcr.io/dexidp/dex:v2.46.1`) is the identity provider, with in-memory storage, one
   static client (`peyto`) and static users. Since v2.46 a static password carries `groups`, which
   Dex puts in the ID token when the client asks for the `groups` scope. The whole configuration is
-  the secret `dex_config`, written by `make_secrets.py`. Dex restarts with empty sessions, so
+  the secret `dex_config`, written by `peyto-secrets`. Dex restarts with empty sessions, so
   everyone signs in again after a restart.
 - **oauth2-proxy** (`quay.io/oauth2-proxy/oauth2-proxy:v7.15.6`) runs in auth-only mode with
   `--reverse-proxy`, `--set-xauthrequest`, `--cookie-secure`, `--provider-ca-file` and the issuer
@@ -735,7 +780,7 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
   cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
   URL it asked for.
 
-Demo users (written by `make_secrets.py`; the passwords are in `secrets/demo_password_<user>`
+Demo users (written by `peyto-secrets`; the passwords are in `secrets/demo_password_<user>`
 and are for the rehearsal only):
 
 | User (email) | Group | Console role |
@@ -762,7 +807,7 @@ To add a user, append an entry to `staticPasswords` in `secrets/dex_config` and 
 
 Create the hash with `htpasswd -bnBC 10 "" 'the-password' | tr -d ':\n'` or with
 `uv run python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt(10)).decode())"`.
-Re-running `make_secrets.py` keeps the file unless the issuer port changes, and then rewrites it
+Re-running `peyto-secrets init --store file` keeps the file unless the issuer port changes, and then rewrites it
 from the three demo users, so keep extra users in a copy. Group names that differ from the
 defaults need `PEYTO_CONSOLE_VIEWER_GROUPS`, `..._APPROVER_GROUPS` and `..._ADMIN_GROUPS` on the
 console service. For a real identity provider, replace Dex's static users with a connector
@@ -908,6 +953,15 @@ its bucket but cannot create a bucket or administer MinIO, and the `mlflow` cont
 credential. No database or MinIO secret value appears in the command, environment, process list or logs of
 `mlflow` and `minio`, and `api` and the worker hold no MinIO value or `AWS_*` variable. The script
 removes everything with `down -v`.
+
+`--store file` (the default, for CI) keeps the throw-away secrets as files in a temporary folder
+and also asserts that no secret value appears in the output of `docker compose config` or in the
+`docker inspect` of any container. `--store keychain` keeps them in a throw-away keychain service
+(`peyto/peyto-cloudcheck-<pid>`, deleted at the end), starts the stack through the same rendered
+files and `PEYTO_SECRET_*` environment that `peyto-deploy compose` uses, and then also scans every
+file under the repository for a secret value and checks that `secrets/` was not created or touched.
+The guarantee is the repository and `secrets/`. Docker's own VM disk, with the container
+environment and the writable layer, is outside it.
 `tests/unit/test_compose_cloud_file.py` checks the rendered config (no plaintext secrets, no
 database ports, internal networks, `_FILE` DSNs everywhere, the SSO flags) and
 `tests/unit/test_compose_port_binding.py` that every published port names a host address.
@@ -976,8 +1030,8 @@ stop the dev stack's tests before it, and run only one of the live check and the
   not be resolved, or a plain value was set next to it (Resolving secrets). The message never
   prints a value.
 - **The browser warns about the certificate.** Trust `secrets/ca.crt`; `peyto.localhost` resolves
-  to the loopback address by itself. With another port, run `make_secrets.py` again with
-  `--https-port`, because the Dex issuer carries it.
+  to the loopback address by itself. With another port, run `peyto-secrets init --store file`
+  again with `--https-port`, because the Dex issuer carries it.
 - **The login loops or Dex shows an error.** Dex keeps sessions in memory, so a restart signs
   everyone out. The port in `PEYTO_HTTPS_PORT` must be the one in `secrets/dex_config`.
 - **`403 Cross-origin request blocked` from MLflow.** The request's `Origin` is not the public one;
@@ -990,6 +1044,7 @@ stop the dev stack's tests before it, and run only one of the live check and the
   expired needs a new `bootstrap_admin_key` or a rotation.
 - **`bootstrap-key` exits 2 with "already registered differently".** The stored key has other roles
   or a different principal, or was revoked. Use a new secret.
-- **Port 18443 or 8443 is taken.** Set `PEYTO_HTTPS_PORT` and regenerate `dex_config`.
+- **Port 18443 or 8443 is taken.** Set `PEYTO_HTTPS_PORT` and run `peyto-secrets init --store file` again to rewrite `dex_config`
+  (the keychain store derives it at use, so it follows `front_door.https_port` by itself).
 - **The smoke test cannot reach Docker bind mounts.** Make sure the temporary directory is shared
   with Docker Desktop.

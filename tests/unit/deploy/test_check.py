@@ -117,7 +117,7 @@ def test_a_dex_issuer_with_the_wrong_port_names_both_ports_and_nothing_else(
     problem = dex_port_problem(tmp_path, 9443)
     assert problem is not None
     assert "8443" in problem and "9443" in problem
-    assert "make_secrets --https-port 9443 --force" in problem
+    assert "peyto-secrets init --store file --https-port 9443" in problem
     assert "s3cr3t-x" not in problem
 
 

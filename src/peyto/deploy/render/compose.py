@@ -3,7 +3,8 @@
 The hand-written compose files stay the source of truth. This renderer only produces:
 
 * ``peyto.env``: the interpolation variables those files read (no secrets);
-* ``compose.peyto.yaml``: a last ``-f`` file with the replica counts;
+* ``compose.peyto.yaml``: a last ``-f`` file with the replica counts and, for the keychain
+  store, an ``environment:`` source for every compose secret (``peyto-secrets exec`` fills them);
 * ``command.txt``: the ``docker compose`` command that uses both.
 
 Paths are relative to the repository root, the compose project directory.
@@ -17,8 +18,22 @@ from typing import Any
 import yaml
 
 from peyto.deploy.config import DeployConfig
+from peyto.secrets_cli.catalog import COMPOSE_SECRETS, env_var_for
 
 __all__ = ["compose_args", "render_compose"]
+
+
+class _Override(dict[str, str]):
+    """A mapping written with Compose's ``!override`` tag: it replaces the base file's entry."""
+
+
+class _Dumper(yaml.SafeDumper):
+    pass
+
+
+_Dumper.add_representer(
+    _Override, lambda dumper, data: dumper.represent_mapping("!override", dict(data))
+)
 
 
 def _header(config: DeployConfig) -> str:
@@ -56,7 +71,12 @@ def _overlay(config: DeployConfig) -> str:
     doc: dict[str, Any] = {
         "services": {name: {"deploy": {"replicas": n}} for name, n in _replicas(config).items()}
     }
-    return _header(config) + yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)
+    if config.secrets.store == "keychain":
+        doc["secrets"] = {
+            name: _Override({"environment": env_var_for(name)}) for name in COMPOSE_SECRETS
+        }
+    body = yaml.dump(doc, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
+    return _header(config) + body
 
 
 def _profiles(config: DeployConfig) -> list[str]:
@@ -94,6 +114,14 @@ def render_compose(config: DeployConfig, out_rel: str, *, repo_env: bool = False
     """The three files of a compose target."""
     args = compose_args(config, out_rel, repo_env=repo_env)
     command = ["docker", "compose", *args, "up", "-d", "--build"]
+    if config.secrets.store == "keychain":
+        command = [
+            *("peyto-secrets", "exec", "--store", "keychain"),
+            *("--namespace", config.secret_namespace),
+            *("--https-port", str(config.front_door.https_port)),
+            "--",
+            *command,
+        ]
     return {
         "peyto.env": _env_file(config),
         "compose.peyto.yaml": _overlay(config),

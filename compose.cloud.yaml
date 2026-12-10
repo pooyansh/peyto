@@ -1,7 +1,7 @@
 # Cloud rehearsal overlay (docs/deploy.md, "Cloud rehearsal"). Use it with the base file and a
 # fresh project, never on top of the dev stack's volumes:
 #
-#   uv run python scripts/make_secrets.py
+#   uv run peyto-secrets init --store file
 #   docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml up --build
 #
 # It needs Docker Compose >= 2.24.4 (`!reset` / `!override`). What changes compared to the dev
@@ -17,7 +17,7 @@
 #   * published ports bind to ${PEYTO_BIND_ADDR:-127.0.0.1}
 #   * MLflow keeps its artifacts in MinIO (data network only) and runs under /mlflow
 #
-# Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of make_secrets.py).
+# Secret files come from ${PEYTO_SECRETS_HOST_DIR:-./secrets} (the output of peyto-secrets init --store file).
 
 # The peyto image, for the one-shot bootstrap-key service (anchors do not cross files).
 x-peyto-image: &peyto-image
@@ -444,7 +444,7 @@ services:
   # Dex is the identity provider (static users and one static client, memory storage), reached
   # by browsers and by oauth2-proxy at the same URL, https://peyto.localhost:<port>/dex, through
   # Caddy. Its whole configuration, with the client secret and the password hashes, is the
-  # secret `dex_config` (scripts/make_secrets.py). DEX_EXPAND_ENV=false keeps Dex from
+  # secret `dex_config` (peyto-secrets). DEX_EXPAND_ENV=false keeps Dex from
   # expanding the `$` in bcrypt hashes.
   dex:
     image: ghcr.io/dexidp/dex:v2.46.1
