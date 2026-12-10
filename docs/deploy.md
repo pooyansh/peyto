@@ -855,8 +855,10 @@ to 127.0.0.1, certificate verified strictly against `ca.crt`):
   a new key that works while the old one works for the grace period (15 s) and then gets 401;
 - logs in through Dex as the admin demo user and reads the console pages of the spec and
   `/mlflow/health`;
-- restarts the scheduler (its tick is one hour so it cannot race the flow) and waits for its first
-  fired chain.
+- runs a one-off tick in the running `scheduler` container, `exec scheduler peyto-scheduler --api
+  http://api:8000 --once` (the daemon's tick is one hour so it cannot race the flow; the one-off
+  call needs `--api` because the daemon gets it from its command line), and checks that it fired a
+  chain with the scheduler's own `service` key.
 
 It prints a PASS/FAIL line per service and exits non-zero on a failure. With
 `PEYTO_SMOKE_CLOUD=1`, `uv run pytest -m compose tests/smoke` runs it too. One stack at a time:
