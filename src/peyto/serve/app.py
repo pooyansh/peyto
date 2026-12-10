@@ -20,6 +20,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from peyto.api._specs_access import require_any
 from peyto.api.deps import MODELER, VIEWER, Principal, connect_kwargs, require_role
+from peyto.api.instance import add_instance_header
 from peyto.config.secrets import resolve_or_exit
 from peyto.features.errors import OnlineDataError, OnlineStoreUnavailable
 from peyto.features.factory import build_feast_store
@@ -328,6 +329,7 @@ def create_app(
             pool.close()
 
     app = FastAPI(title="peyto serve", lifespan=lifespan)
+    add_instance_header(app)
     app.state.settings = cfg
     app.state.cache = cache
     app.state.online = online if online is not None else FeastOnlineSource(build_feast_store())

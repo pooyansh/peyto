@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
+from peyto.api.instance import add_instance_header
 from peyto.api.keys_admin import bootstrap_key, rotate_key
 from peyto.api.routes import (
     chains,
@@ -87,6 +88,7 @@ def create_app(
                 close()
 
     app = FastAPI(title="peyto API", lifespan=lifespan)
+    add_instance_header(app)
     app.state.settings = cfg
     app.state.registry = None
     app.state.lineage = NoopEmitter()
