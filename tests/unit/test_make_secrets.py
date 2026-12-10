@@ -177,6 +177,15 @@ def test_dex_issuer_follows_the_public_port_and_hashes_stay_stable(out: Path) ->
     assert {u["username"]: u["hash"] for u in config["staticPasswords"]} == hashes
 
 
+@pytest.mark.parametrize("garbage", ["", "not-a-bcrypt-hash", "$2b$10$short"])
+def test_a_malformed_demo_hash_is_regenerated_instead_of_crashing(out: Path, garbage: str) -> None:
+    (out / "demo_hash_viewer").write_text(garbage)
+    report = ms.make_secrets(out)
+    assert "wrote demo_hash_viewer" in report
+    password = (out / "demo_password_viewer").read_bytes().strip()
+    assert bcrypt.checkpw(password, (out / "demo_hash_viewer").read_bytes().strip())
+
+
 def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(generated: Path) -> None:
     ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
     cert = x509.load_pem_x509_certificate((generated / "caddy.crt").read_bytes())

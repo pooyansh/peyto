@@ -318,12 +318,20 @@ def _write_tls(gen: _Generator) -> None:
         gen.report.extend([f"wrote {key_name}", f"wrote {crt}"])
 
 
+def _hash_matches(password: bytes, stored: bytes) -> bool:
+    """True when ``stored`` is a bcrypt hash of ``password``; a malformed hash is stale."""
+    try:
+        return bcrypt.checkpw(password, stored)
+    except ValueError:  # not a bcrypt hash (truncated or hand-edited file)
+        return False
+
+
 def _demo_hash(gen: _Generator, user: str) -> str:
     """The bcrypt hash of a demo user's password; kept while it still matches the password."""
     password = gen.read(f"demo_password_{user}").encode()
     name = f"demo_hash_{user}"
     path = gen.path(name)
-    if path.exists() and bcrypt.checkpw(password, path.read_bytes().strip()):
+    if path.exists() and _hash_matches(password, path.read_bytes().strip()):
         return path.read_text().strip()
     hashed = bcrypt.hashpw(password, bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode()
     _write(path, hashed)
