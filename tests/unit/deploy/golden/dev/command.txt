@@ -1,0 +1,1 @@
+docker compose -p peyto --env-file build/deploy/peyto/peyto.env -f compose.yaml -f build/deploy/peyto/compose.peyto.yaml --profile serve --profile lineage-ui up -d --build
