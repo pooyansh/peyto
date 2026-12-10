@@ -12,8 +12,10 @@ the right password works for api_role (and a wrong password fails); (e) the loca
 password for roles other than ``postgres``; (f) both API keys were registered; (g) only caddy
 publishes host ports; (h) through caddy alone (HTTPS with its internal CA, on ports 18443 and
 15000 so a dev stack does not clash) the console, the API, serve and MLflow answer, and repeated
-requests to the API and to serve each show two distinct ``X-Peyto-Instance`` values. Needs Docker,
-curl and Compose >= 2.24.4. Exits 0 when every check passes. Passwords are never printed.
+requests to the API and to serve each show two distinct ``X-Peyto-Instance`` values; (i) with
+one replica of each killed, every request still succeeds and only the survivor answers.
+Needs Docker, curl and Compose >= 2.24.4.
+Exits 0 when every check passes. Passwords are never printed.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ MLFLOW_DOOR = f"https://peyto.localhost:{MLFLOW_PORT}"
 CADDY_ROOT_CA = "/data/caddy/pki/authorities/local/root.crt"
 REPLICAS = 2
 SPREAD_ROUNDS = 40
+FAILOVER_REQUESTS = 10
 SPREAD_WAIT_SECONDS = 60.0
 CURL_TIMEOUT = "10"
 
@@ -263,6 +266,39 @@ def _front_door_checks(stack: Stack, tmp: Path, results: list[tuple[str, bool]])
     _record(
         results, "(h7) api and serve replicas are different containers", not api_ids & serve_ids
     )
+    _failover_checks(stack, ca, results)
+
+
+def _failover_checks(stack: Stack, ca: Path, results: list[tuple[str, bool]]) -> None:
+    """(i) Kill one replica: every request still succeeds, answered by the survivor only."""
+    for service, path, wanted in (
+        ("api", "/healthz", 200),
+        ("serve", "/v1/online/features", 401),
+    ):
+        ids = stack.run("ps", "-q", service).stdout.split()
+        if len(ids) != REPLICAS:
+            _record(results, f"(i) {service}: replicas found to kill", False)
+            continue
+        victim, survivor = ids
+        survivor_host = subprocess.run(
+            ["docker", "inspect", "-f", "{{.Config.Hostname}}", survivor],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        subprocess.run(["docker", "kill", victim], capture_output=True, check=False)
+        seen: set[str] = set()
+        statuses: list[int] = []
+        for _ in range(FAILOVER_REQUESTS):
+            status, headers = _curl(ca, f"{FRONT_DOOR}{path}")
+            statuses.append(status)
+            seen.add(headers.get("x-peyto-instance", "-"))
+        print(f"      {service} after the kill: {sorted(set(statuses))}, {sorted(seen)}")
+        _record(
+            results,
+            f"(i) {service}: one replica killed, every request still {wanted} from the survivor",
+            set(statuses) == {wanted} and seen == {survivor_host},
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

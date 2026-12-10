@@ -7,15 +7,23 @@
 # TLS comes from Caddy's own CA (`tls internal`); trust /data/caddy/pki/authorities/local/root.crt
 # (docs/deploy.md). Inside the `app` network the same names work (alias peyto.localhost).
 
-# One service name, many replicas: the `a` lookup resolves every replica's address (refreshed
-# often so a restarted replica is found fast), requests rotate over them, and a replica whose
-# /healthz fails is skipped.
+# One service name, many replicas. The `a` lookup resolves every replica's address (refreshed
+# every 5 s) and requests rotate over them. Failover does not rely on the active `health_*`
+# probes, which Caddy documents for static upstreams and which are unverified for dynamic ones.
+# It relies on passive checks and retries: a replica that refuses the connection or answers 5xx
+# is marked down for 30 s after one failure, and the request is retried on another replica for up
+# to 5 s. A killed replica also disappears from the lookup within the refresh interval.
 (replicas) {
 	reverse_proxy {
 		dynamic a {args[0]} {args[1]} {
 			refresh 5s
 		}
 		lb_policy round_robin
+		lb_retries 2
+		lb_try_duration 5s
+		fail_duration 30s
+		max_fails 1
+		unhealthy_status 5xx
 		health_uri /healthz
 		health_interval 3s
 		health_timeout 2s

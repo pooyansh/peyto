@@ -243,6 +243,14 @@ def test_caddyfile_balances_replicas_of_api_and_serve_and_checks_their_health() 
     text = (ROOT / "deploy/caddy/Caddyfile").read_text()
     assert "dynamic a {args[0]} {args[1]}" in text
     assert "lb_policy round_robin" in text and "health_uri /healthz" in text
+    for line in (  # failover must not depend on the active probes alone
+        "fail_duration 30s",
+        "max_fails 1",
+        "unhealthy_status 5xx",
+        "lb_retries 2",
+        "lb_try_duration 5s",
+    ):
+        assert line in text
     assert "import replicas api 8000" in text and "import replicas serve 8001" in text
     assert text.index("/v1/online/*") < text.index("handle /v1/*")  # the specific route first
     assert "TODO(8b)" in text and "forward_auth" in text
