@@ -14,6 +14,7 @@ x-health-probe: &health-probe
   timeout: 3s
   retries: 30
   start_period: 10s
+  start_interval: 1s
 
 x-pg-trust: &pg-trust
   POSTGRES_HOST_AUTH_METHOD: trust
@@ -58,6 +59,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
+      start_interval: 1s
 
   # Marquez's own Postgres (STO-1: lineage never shares a server with the queue).
   marquez-db:
@@ -73,6 +76,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
+      start_interval: 1s
 
   marquez:
     image: marquezproject/marquez:${MARQUEZ_VERSION:-0.51.1}
@@ -95,6 +100,7 @@ services:
       timeout: 5s
       retries: 30
       start_period: 20s
+      start_interval: 1s
     depends_on:
       marquez-db: {condition: service_healthy}
 
@@ -122,6 +128,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      start_period: 10s
+      start_interval: 1s
 
   migrate:
     <<: *peyto
@@ -178,6 +186,7 @@ services:
       timeout: 3s
       retries: 30
       start_period: 20s
+      start_interval: 1s
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -337,6 +346,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+      start_period: 10s
+      start_interval: 1s
 
   prefect-scheduler:
     # Same Dockerfile with the prefect extra: one deployment per schedule rule of the API,

@@ -559,3 +559,12 @@ def test_marquez_startup_stops_when_its_secret_cannot_be_read(
     script = " ".join(services["marquez"]["entrypoint"])
     assert ";" not in script  # every step is chained with &&, so a failed read stops the start
     assert script.index("cat /run/secrets/role_password_marquez_role") < script.index("exec ")
+
+
+def test_polling_healthchecks_probe_fast_while_starting(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name, service in services.items():
+        check = service.get("healthcheck", {})
+        if "interval" in check:
+            assert "start_period" in check and "start_interval" in check, name

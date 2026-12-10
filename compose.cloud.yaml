@@ -204,6 +204,7 @@ services:
       timeout: 3s
       retries: 30
       start_period: 10s
+      start_interval: 1s
 
   # Creates the `mlflow` bucket and the login MLflow uses: a MinIO user whose policy
   # (deploy/minio/mlflow-policy.json) covers that bucket only, so MLflow never holds the root
@@ -422,6 +423,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+      start_period: 10s
+      start_interval: 1s
 
   # Auth-only mode: Caddy asks /oauth2/auth for every console and MLflow request, and the
   # browser is sent through /oauth2/start and /oauth2/callback. The client and cookie secrets are
