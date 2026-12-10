@@ -4,7 +4,8 @@ The ALB signs the user's claims as an ES256 JWT in the ``x-amzn-oidc-data`` head
 checks that ``signer`` is our ALB (``PEYTO_CONSOLE_ALB_ARN``), the signature (the region's
 public key for the token's ``kid``, ``PEYTO_CONSOLE_ALB_REGION``) and the expiry. The role
 comes from the groups claim (``PEYTO_CONSOLE_GROUPS_CLAIM``, default ``cognito:groups``) when the
-token has one, else ``PEYTO_CONSOLE_DEFAULT_ROLE`` (default ``viewer``; ``none`` refuses).
+token maps to a console role. Otherwise ``PEYTO_CONSOLE_DEFAULT_ROLE`` applies: it defaults to
+``none``, which refuses the user with 403 as proxy mode does, and ``viewer`` is an opt-in.
 Cognito's userinfo, which the ALB signs, usually carries no groups, so with
 ``PEYTO_CONSOLE_COGNITO_ISSUER`` and ``PEYTO_CONSOLE_COGNITO_CLIENT_ID`` set the groups are read
 from the ALB's ``x-amzn-oidc-accesstoken`` header instead, after the checks of
@@ -23,6 +24,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 from peyto.console.auth import AuthRejectedError, Principal, Role, RoleGroups
 
@@ -52,6 +55,8 @@ HEADER = "x-amzn-oidc-data"
 ACCESS_TOKEN_HEADER = "x-amzn-oidc-accesstoken"
 JWKS_PATH = "/.well-known/jwks.json"
 JWKS_REFETCH_S = 60.0
+KEY_FAILURE_TTL_S = 60.0
+MAX_FAILED_KIDS = 1024
 KEY_URL = "https://public-keys.auth.elb.{region}.amazonaws.com/{kid}"
 _KID = re.compile(r"^[A-Za-z0-9-]{1,128}$")
 FETCH_TIMEOUT_S = 5.0
@@ -65,6 +70,15 @@ def _fetch(url: str) -> str:
 
 def _reject(message: str) -> AuthRejectedError:
     return AuthRejectedError(401, message)
+
+
+def _group_names(raw: object) -> list[str]:
+    """Groups from a claim: a list of strings or one string; anything else means no groups."""
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list) and all(isinstance(g, str) for g in raw):
+        return [str(g) for g in raw]
+    return []
 
 
 class _AccessTokenError(Exception):
@@ -94,14 +108,24 @@ class CognitoAccessVerifier:
         self._keys: dict[str, jwt.PyJWK] = {}
         self._fetched_at: float | None = None
 
+    @property
+    def issuer(self) -> str:
+        """The user pool's issuer URL, without a trailing slash."""
+        return self._issuer
+
+    @property
+    def client_id(self) -> str:
+        """The app client id of the ALB."""
+        return self._client_id
+
     def _load_keys(self) -> None:
+        self._fetched_at = self._clock()  # failures count as attempts, so they are rate-limited
         try:
             document = json.loads(self._fetch(self._issuer + JWKS_PATH))
             keys = jwt.PyJWKSet.from_dict(document).keys
         except (OSError, ValueError, jwt.PyJWTError):
             raise _AccessTokenError("the user pool's keys are unavailable") from None
         self._keys = {k.key_id: k for k in keys if k.key_id}
-        self._fetched_at = self._clock()
 
     def _key_for(self, kid: str) -> jwt.PyJWK:
         stale = self._fetched_at is None or self._clock() - self._fetched_at >= JWKS_REFETCH_S
@@ -143,8 +167,7 @@ class CognitoAccessVerifier:
             raise _AccessTokenError("wrong client")
         if claims["sub"] != expected_sub:
             raise _AccessTokenError("subject differs from the signed-in user")
-        raw = claims.get("cognito:groups", [])
-        return [str(g) for g in raw] if isinstance(raw, list) else [str(raw)]
+        return _group_names(claims.get("cognito:groups"))
 
 
 def cognito_verifier_from_env(env: Mapping[str, str]) -> CognitoAccessVerifier | None:
@@ -176,10 +199,39 @@ class AlbVerifier:
         fetch_key: Callable[[str], str] = _fetch,
         leeway_s: int = 60,
         access: CognitoAccessVerifier | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._alb_arn, self._region, self._access = alb_arn, region, access
-        self._fetch, self._leeway = fetch_key, leeway_s
-        self._keys: dict[str, str] = {}
+        self._fetch, self._leeway, self._clock = fetch_key, leeway_s, clock
+        self._keys: dict[str, Any] = {}
+        self._failed: dict[str, float] = {}
+
+    def _key_for(self, kid: str) -> Any:
+        """The loaded public key for ``kid``; a failed kid is not fetched again for a minute."""
+        cached = self._keys.get(kid)
+        if cached is not None:
+            return cached
+        now = self._clock()
+        failed_at = self._failed.get(kid)
+        if failed_at is not None and now - failed_at < KEY_FAILURE_TTL_S:
+            raise _reject("sign-in key unavailable")
+        try:
+            key = load_pem_public_key(
+                self._fetch(KEY_URL.format(region=self._region, kid=kid)).encode()
+            )
+        except (OSError, ValueError, UnsupportedAlgorithm):  # ValueError covers undecodable bodies
+            self._remember_failure(kid, now)
+            raise _reject("sign-in key unavailable") from None
+        self._failed.pop(kid, None)
+        self._keys[kid] = key
+        return key
+
+    def _remember_failure(self, kid: str, now: float) -> None:
+        if len(self._failed) >= MAX_FAILED_KIDS:
+            self._failed = {k: t for k, t in self._failed.items() if now - t < KEY_FAILURE_TTL_S}
+            if len(self._failed) >= MAX_FAILED_KIDS:
+                self._failed.clear()
+        self._failed[kid] = now
 
     def claims(self, token: str) -> dict[str, Any]:
         token = ".".join(part.rstrip("=") for part in token.split("."))  # the ALB pads segments
@@ -192,18 +244,19 @@ class AlbVerifier:
         kid = str(header.get("kid", ""))
         if not _KID.fullmatch(kid):
             raise _reject("invalid sign-in token")
-        if kid not in self._keys:
-            try:
-                self._keys[kid] = self._fetch(KEY_URL.format(region=self._region, kid=kid))
-            except OSError:
-                raise _reject("sign-in key unavailable") from None
+        pool = self._access
+        if pool is not None and header.get("client") != pool.client_id:
+            raise _reject("sign-in token for another app client")
+        key = self._key_for(kid)
+        required = ["exp", "sub"] + (["iss"] if pool is not None else [])
         try:
             claims: dict[str, Any] = jwt.decode(
                 token,
-                self._keys[kid],
+                key,
                 algorithms=["ES256"],
                 leeway=self._leeway,
-                options={"require": ["exp", "sub"]},
+                issuer=pool.issuer if pool is not None else None,
+                options={"require": required},
             )
         except jwt.PyJWTError:
             raise _reject("invalid or expired sign-in token") from None
@@ -221,8 +274,7 @@ class AlbVerifier:
             except _AccessTokenError as exc:
                 _log.warning("access token rejected (%s); using the default role", exc)
                 return []
-        raw = claims.get(groups_claim, [])
-        return [str(g) for g in raw] if isinstance(raw, list) else [str(raw)]
+        return _group_names(claims.get(groups_claim))
 
     def principal(
         self,
@@ -238,7 +290,8 @@ class AlbVerifier:
             token: Value of ``x-amzn-oidc-data``.
             groups: Group names that grant each role.
             groups_claim: Claim holding the groups when no access-token verifier is set.
-            default_role: Role without a matching group; None refuses such a user.
+            default_role: Role for a user none of whose groups maps to a console role (with or
+                without a groups claim); None refuses such a user with 403.
             access_token: Value of ``x-amzn-oidc-accesstoken``, if any.
 
         Returns:

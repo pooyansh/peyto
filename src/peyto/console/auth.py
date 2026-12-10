@@ -105,20 +105,20 @@ def auth_mode_from_env(env: Mapping[str, str]) -> AuthMode:
 
 
 def default_role_from_env(env: Mapping[str, str]) -> Role | None:
-    """Read ``PEYTO_CONSOLE_DEFAULT_ROLE``: the role of a user whose token carries no group.
+    """Read ``PEYTO_CONSOLE_DEFAULT_ROLE``: the role of a user no group maps to a role for.
 
-    The default is ``viewer``; ``none`` means such a user is refused (403).
+    The default is ``none``: such a user is refused (403), as in proxy mode. ``viewer`` is an
+    explicit opt-in. A default of ``approver`` or ``admin`` is never allowed.
 
     Raises:
-        ValueError: If the value is not ``viewer``, ``approver``, ``admin`` or ``none``.
+        ValueError: If the value is not ``viewer`` or ``none``.
     """
-    raw = env.get(DEFAULT_ROLE_ENV, "").strip().lower() or Role.VIEWER.label
+    raw = env.get(DEFAULT_ROLE_ENV, "").strip().lower() or "none"
     if raw == "none":
         return None
-    for role in Role:
-        if role.label == raw:
-            return role
-    raise ValueError(f"{DEFAULT_ROLE_ENV} must be one of viewer, approver, admin, none")
+    if raw == Role.VIEWER.label:
+        return Role.VIEWER
+    raise ValueError(f"{DEFAULT_ROLE_ENV} must be viewer or none, got {raw!r}")
 
 
 def _split_groups(text: str) -> list[str]:

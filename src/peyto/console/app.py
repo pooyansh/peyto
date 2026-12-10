@@ -7,6 +7,7 @@ a banner instead of failing; ``/time`` never needs a database.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -17,6 +18,8 @@ from urllib.parse import quote
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import anyio
+import anyio.to_thread
 import psycopg
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -56,6 +59,7 @@ DSN_ENV = "PEYTO_CONSOLE_DSN"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
 HEALTHZ_PATH = "/healthz"
+ALB_MAX_THREADS = 4  # concurrent token verifications, so key fetches cannot exhaust threads
 REFRESH_SECONDS = 5
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 5000
@@ -220,7 +224,10 @@ def create_app(
             f"{PROXY_SECRET_ENV} (or {PROXY_SECRET_ENV}_FILE) is required in proxy mode"
         )
 
+    if alb_verifier is not None and mode is not AuthMode.ALB:
+        raise ValueError("alb_verifier is only valid in alb mode")
     default_role = default_role_from_env(os.environ) if mode is AuthMode.ALB else None
+    alb_limiter: list[anyio.CapacityLimiter] = []  # made on first use, inside the event loop
     groups_claim = os.environ.get(GROUPS_CLAIM_ENV, "").strip() or DEFAULT_GROUPS_CLAIM
     verifier = alb_verifier
     if mode is AuthMode.ALB and verifier is None:
@@ -238,16 +245,23 @@ def create_app(
         if request.url.path == HEALTHZ_PATH:
             return await call_next(request)
         try:
-            if verifier is not None:  # alb: only the ALB-signed header is trusted
+            if mode is AuthMode.ALB and verifier is not None:  # only the ALB-signed header counts
                 token = request.headers.get(ALB_HEADER, "")
                 if not token:
                     raise AuthRejectedError(401, "sign-in required")
-                request.state.principal = verifier.principal(
-                    token,
-                    groups_map,
-                    groups_claim,
-                    default_role,
-                    access_token=request.headers.get(ACCESS_TOKEN_HEADER),
+                if not alb_limiter:
+                    alb_limiter.append(anyio.CapacityLimiter(ALB_MAX_THREADS))
+                # Key and JWKS fetches block, so verification runs in a worker thread.
+                request.state.principal = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        verifier.principal,
+                        token,
+                        groups_map,
+                        groups_claim,
+                        default_role,
+                        access_token=request.headers.get(ACCESS_TOKEN_HEADER),
+                    ),
+                    limiter=alb_limiter[0],
                 )
             else:
                 check_proxy_secret(request.headers, secret)  # before any identity header is read
