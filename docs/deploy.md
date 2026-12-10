@@ -489,12 +489,12 @@ or, to keep the data, set the new passwords in the databases with the `postgres`
 local socket uses peer authentication, so the old password is not needed) before restarting:
 
 ```sh
-P="docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml"
-$P exec -T -u postgres postgres psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/postgres_password)'"
-$P exec -T -u postgres feast-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/feast_db_password)'"
-$P exec -T -u postgres marquez-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/marquez_db_password)'"
-$P exec -T -u postgres marquez-db psql -c "ALTER ROLE marquez_role PASSWORD '$(cat secrets/role_password_marquez_role)'"
-$P up -d --force-recreate
+dc() { docker compose -p peyto-cloud -f compose.yaml -f compose.cloud.yaml "$@"; }
+dc exec -T -u postgres postgres psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/postgres_password)'"
+dc exec -T -u postgres feast-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/feast_db_password)'"
+dc exec -T -u postgres marquez-db psql -c "ALTER ROLE postgres PASSWORD '$(cat secrets/marquez_db_password)'"
+dc exec -T -u postgres marquez-db psql -c "ALTER ROLE marquez_role PASSWORD '$(cat secrets/role_password_marquez_role)'"
+dc up -d --force-recreate
 ```
 
 The generated passwords use only letters, digits, `-` and `_`, so they are safe inside the quotes.
