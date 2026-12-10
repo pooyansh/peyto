@@ -62,12 +62,20 @@ GRACE_SECONDS = 15
 KEY_MARGIN_SECONDS = 2.0
 PROBE_PERIODS = 200
 LINEAGE_JOBS = (
-    "import json, sys, urllib.error, urllib.request\n"
-    "url = f'http://marquez:5000/api/v1/namespaces/{sys.argv[1]}/jobs?limit=1000'\n"
+    "import json, sys, urllib.error, urllib.parse, urllib.request\n"
+    "base = f'http://marquez:5000/api/v1/namespaces/{sys.argv[1]}/jobs'\n"
+    "def get(url):\n"
+    "    return json.loads(urllib.request.urlopen(url, timeout=10).read().decode())\n"
     "try:\n"
-    "    print(urllib.request.urlopen(url, timeout=10).read().decode())\n"
+    "    jobs = get(base + '?limit=1000')['jobs']\n"
+    "    for job in jobs:\n"
+    "        name = urllib.parse.quote(job['name'], safe='')\n"
+    "        job['runs'] = get(f'{base}/{name}/runs')['runs']\n"
     "except urllib.error.HTTPError as exc:\n"
-    "    print(json.dumps({'jobs': []}) if exc.code == 404 else exc.read().decode())\n"
+    "    if exc.code != 404:\n"
+    "        raise\n"
+    "    jobs = []\n"
+    "print(json.dumps({'jobs': jobs}))\n"
 )
 
 
@@ -222,19 +230,21 @@ def _marquez_jobs(stack: Stack, namespace: str) -> list[dict[str, Any]]:
     return jobs
 
 
-def check_scheduler(stack: Stack, report: Report, timeout: float) -> None:
-    """The scheduler, holding its own ``service`` key, fires a chain once it ticks.
+def check_scheduler(stack: Stack, report: Report) -> None:
+    """The scheduler, holding its own ``service`` key, fires a chain on one ``--once`` tick.
 
-    It runs with a long tick so it cannot race the flow; a restart makes it tick at once.
+    The daemon keeps its long tick, so nothing races the flow; the one-off tick runs in the
+    same container, with the same key and environment.
     """
-    stack.run("restart", "scheduler")
-
-    def fired() -> str | None:
-        logs = stack.run("logs", "--no-log-prefix", "scheduler").stdout
-        return None if f"fired spec={SPEC_NAME}" in logs else "no fired line in the scheduler log"
-
-    wait_for(fired, "the scheduler's tick", timeout)
-    report.record("scheduler", True, "own service key accepted; ticked and fired a chain")
+    done = stack.run("exec", "-T", "scheduler", "peyto-scheduler", "--once")
+    fired = f"fired spec={SPEC_NAME}" in done.stdout + done.stderr
+    report.record(
+        "scheduler",
+        done.returncode == 0 and fired,
+        "own service key accepted; one --once tick fired a chain"
+        if fired
+        else f"--once tick (exit {done.returncode}) fired nothing: {done.stderr.strip()[-200:]}",
+    )
 
 
 def run_flow(
@@ -267,7 +277,7 @@ def run_flow(
         check_lineage(report, "", NAMESPACE, timeout, fetch=lambda: _marquez_jobs(stack, NAMESPACE))
         check_key_lifecycle(report, client, api, admin, stack, tag)
     check_console_and_mlflow(report, secrets_dir)
-    check_scheduler(stack, report, timeout)
+    check_scheduler(stack, report)
 
 
 def _serve_ready(client: httpx.Client, key: str) -> str | None:

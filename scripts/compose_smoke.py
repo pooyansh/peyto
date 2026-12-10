@@ -42,6 +42,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -523,13 +524,28 @@ def check_console(report: Report, base: str) -> None:
 
 
 def marquez_jobs(client: httpx.Client, base: str, namespace: str) -> list[dict[str, Any]]:
-    """Every job Marquez holds in ``namespace`` (empty while the namespace does not exist)."""
+    """Every job Marquez holds in ``namespace`` (empty while the namespace does not exist).
+
+    Each job carries its runs under ``runs`` (newest first), so a caller can accept any
+    COMPLETED run rather than only the latest one.
+    """
     resp = client.get(f"{base}/api/v1/namespaces/{namespace}/jobs", params={"limit": 1000})
     if resp.status_code == 404:
         return []
     resp.raise_for_status()
     jobs: list[dict[str, Any]] = resp.json()["jobs"]
+    for job in jobs:
+        name = quote(job["name"], safe="")
+        runs = client.get(f"{base}/api/v1/namespaces/{namespace}/jobs/{name}/runs")
+        runs.raise_for_status()
+        job["runs"] = runs.json().get("runs", [])
     return jobs
+
+
+def has_completed_run(job: dict[str, Any]) -> bool:
+    """True when any run of ``job`` (see ``marquez_jobs``) is COMPLETED, not just the latest."""
+    runs = [*job.get("runs", []), job.get("latestRun") or {}]
+    return any(run.get("state") == "COMPLETED" for run in runs)
 
 
 def check_lineage(
@@ -542,8 +558,10 @@ def check_lineage(
     """Marquez has a COMPLETED run for each of the smoke spec's lineage jobs, by exact name.
 
     Events carry no ``parent`` run facet (Marquez would rename such a job), so each job is
-    ``<spec>.<kind>``. ``fetch`` replaces the HTTP read of the jobs (the cloud overlay does not
-    publish Marquez, so its smoke asks from inside the stack).
+    ``<spec>.<kind>``. Any COMPLETED run counts: the scheduler's own chains may have started
+    a newer run, which would hide the smoke chain's from ``latestRun``. ``fetch`` replaces the
+    HTTP read of the jobs (with their ``runs``; the cloud overlay does not publish Marquez, so
+    its smoke asks from inside the stack).
     """
     client = httpx.Client(timeout=10)
     found: dict[str, str] = {}
@@ -552,10 +570,8 @@ def check_lineage(
         jobs = fetch() if fetch is not None else marquez_jobs(client, base, namespace)
         for kind in LINEAGE_KINDS:
             wanted = f"{SPEC_NAME}.{kind}"
-            for job in jobs:
-                latest = job.get("latestRun") or {}
-                if job["name"] == wanted and latest.get("state") == "COMPLETED":
-                    found[kind] = job["name"]
+            if any(job["name"] == wanted and has_completed_run(job) for job in jobs):
+                found[kind] = wanted
         missing = [k for k in LINEAGE_KINDS if k not in found]
         return None if not missing else f"no COMPLETED run yet for {missing}"
 
