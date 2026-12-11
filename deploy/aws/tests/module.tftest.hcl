@@ -463,8 +463,8 @@ run "workers_get_time_to_finish_their_lease" {
   command = apply
 
   assert {
-    condition     = alltrue([for k in ["worker-exp", "worker-inf"] : jsondecode(aws_ecs_task_definition.unit[k].container_definitions)[0].stopTimeout == 120])
-    error_message = "workers have 120 seconds after SIGTERM"
+    condition     = alltrue([for k in ["worker-exp", "worker-inf"] : jsondecode(aws_ecs_task_definition.unit[k].container_definitions)[0].stopTimeout == 105])
+    error_message = "workers have drain_seconds (90) + 15 seconds after SIGTERM"
   }
   assert {
     condition     = alltrue([for k, u in local.units : u.stop_timeout == null || jsondecode(aws_ecs_task_definition.unit[k].container_definitions)[0].stopTimeout == u.stop_timeout])

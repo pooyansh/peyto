@@ -18,7 +18,7 @@ from typing import Any
 from peyto.deploy.config import DeployConfig
 from peyto.secrets_cli.catalog import APP_DB, APP_ROLES, FEATURE_ROLES, FEATURES_DB
 
-__all__ = ["ROLLOUT", "SINGLETON_ROLLOUT", "WORKER_STOP_TIMEOUT", "render_aws"]
+__all__ = ["ROLLOUT", "SINGLETON_ROLLOUT", "render_aws"]
 
 ADMIN_USER = "peyto_admin"  # RDS master user; password: the RDS-managed secret (PGPASSWORD)
 ADMIN_DSN = {
@@ -38,9 +38,6 @@ ROLLOUT = {
 # A unit that must never run twice at once (the builtin scheduler) is stopped before its
 # replacement starts, so a deployment has a short gap and never an overlap.
 SINGLETON_ROLLOUT = {"minimum_healthy_percent": 0, "maximum_percent": 100}
-# Seconds ECS waits after SIGTERM before it kills a worker: it stops claiming and finishes or
-# releases its lease in that time.
-WORKER_STOP_TIMEOUT = 120
 SCHEDULER_SIZE = {"replicas": 1, "cpu": 256, "memory": 512}
 
 
@@ -165,15 +162,15 @@ def _services(c: DeployConfig, region: str, vpc_cidr: str) -> dict[str, dict[str
         "console": _console(region),
         "worker-exp": _unit(
             ["peyto-worker", "--queue", "experiment"],
-            env=worker,
+            env={**worker, "PEYTO_WORKER_DRAIN_SECONDS": str(c.services.worker_exp.drain_seconds)},
             secrets={"PEYTO_APP_DSN": "dsn_exp", **feast_worker_pw},
-            stop_timeout=WORKER_STOP_TIMEOUT,
+            stop_timeout=c.services.worker_exp.stop_timeout,
         ),
         "worker-inf": _unit(
             ["peyto-worker", "--queue", "inference"],
-            env=worker,
+            env={**worker, "PEYTO_WORKER_DRAIN_SECONDS": str(c.services.worker_inf.drain_seconds)},
             secrets={"PEYTO_APP_DSN": "dsn_inf", **feast_worker_pw},
-            stop_timeout=WORKER_STOP_TIMEOUT,
+            stop_timeout=c.services.worker_inf.stop_timeout,
         ),
         "monitor": _unit(
             ["peyto-monitor", "--config", "/etc/peyto/monitoring.yaml"],

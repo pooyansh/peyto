@@ -12,9 +12,15 @@ services:
   worker-exp:
     deploy:
       replicas: 1
+    stop_grace_period: 105s
+    environment:
+      PEYTO_WORKER_DRAIN_SECONDS: '90'
   worker-inf:
     deploy:
       replicas: 1
+    stop_grace_period: 105s
+    environment:
+      PEYTO_WORKER_DRAIN_SECONDS: '90'
   monitor:
     deploy:
       replicas: 1
