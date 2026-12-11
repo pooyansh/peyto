@@ -141,3 +141,30 @@ def test_resolve_to_loopback_can_map_to_another_address() -> None:
     with resolve_to_loopback("peyto.localhost", "127.0.0.2"):
         addr = socket.getaddrinfo("peyto.localhost", 443)[0][4][0]
     assert addr == "127.0.0.2"
+
+
+def test_aws_probes_expect_health_and_a_cognito_redirect_for_console_and_mlflow() -> None:
+    config = load_config(EXAMPLES / "aws.peyto.deploy.yaml")
+    login = httpx.Response(
+        302,
+        headers={"location": "https://prod-peyto-1.auth.ca-central-1.amazoncognito.com/login?x=1"},
+    )
+    seen: list[str] = []
+    with _client({"/healthz": httpx.Response(200), "/": login, "/mlflow/": login}, seen) as client:
+        results = run_probes(probes_for(config), client)
+    assert [r.ok for r in results] == [True, True, True]
+    assert seen == ["/healthz", "/", "/mlflow/"]
+    assert [p.url for p in probes_for(config)] == [
+        "https://peyto.example.com/healthz",
+        "https://peyto.example.com/",
+        "https://peyto.example.com/mlflow/",
+    ]
+
+
+def test_an_aws_console_that_redirects_elsewhere_fails_the_probe() -> None:
+    config = load_config(EXAMPLES / "aws.peyto.deploy.yaml")
+    elsewhere = httpx.Response(302, headers={"location": "https://evil.example.org/login"})
+    seen: list[str] = []
+    with _client({"/healthz": httpx.Response(200), "/": elsewhere}, seen) as client:
+        results = run_probes(probes_for(config), client)
+    assert not next(r for r in results if r.probe.name == "console sign-in").ok

@@ -6,12 +6,14 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from peyto.deploy import cli
+from peyto.deploy.check import Probe, ProbeResult
 from peyto.secrets_cli.catalog import ensure_local_secrets
 from peyto.secrets_cli.stores import KeychainStore
 
@@ -55,16 +57,28 @@ def test_render_aws_prints_the_tofu_command(
     assert "docker compose" not in printed
 
 
-def test_check_live_on_aws_is_a_usage_error_not_a_traceback(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_check_live_on_aws_probes_the_public_host_with_the_public_ca_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = tmp_path / "out"
     config = str(EXAMPLES / "aws.peyto.deploy.yaml")
     base = ["-c", config, "--root", str(ROOT)]
     assert cli.main([*base, "render", "--out", str(out)]) == 0
     capsys.readouterr()
-    assert cli.main([*base, "check", "--out", str(out), "--live"]) == 2
-    assert "no live probes for target aws yet (Task 20)" in capsys.readouterr().err
+    seen: list[list[Probe]] = []
+
+    def fake_run(probes: Sequence[Probe], client: Any) -> list[ProbeResult]:
+        seen.append(list(probes))
+        return [ProbeResult(p, True, "ok") for p in probes]
+
+    def no_loopback(*_: Any, **__: Any) -> Any:
+        raise AssertionError("aws is probed at its real address")
+
+    monkeypatch.setattr(cli, "run_probes", fake_run)
+    monkeypatch.setattr(cli, "resolve_to_loopback", no_loopback)
+    assert cli.main([*base, "check", "--out", str(out), "--live"]) == 0
+    assert seen[0][0].url == "https://peyto.example.com/healthz"
+    assert "FAIL" not in capsys.readouterr().out
 
 
 def test_a_value_error_from_a_command_is_a_usage_error(

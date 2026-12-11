@@ -30,7 +30,7 @@ __all__ = [
     "stale_files",
 ]
 
-LOGIN_MARKER = {"compose-cloud": "/dex/auth"}  # aws is added in Chunk 3
+LOGIN_MARKER = {"compose-cloud": "/dex/auth", "aws": "amazoncognito.com/"}
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,14 @@ def probes_for(config: DeployConfig) -> list[Probe]:
     if config.target == "compose-cloud":
         base = f"https://{config.front_door.host}:{config.front_door.https_port}"
         marker = LOGIN_MARKER["compose-cloud"]
+        return [
+            Probe("api", f"{base}/healthz", 200),
+            Probe("console sign-in", f"{base}/", 302, marker),
+            Probe("mlflow sign-in", f"{base}/mlflow/", 302, marker),
+        ]
+    if config.target == "aws":
+        base = f"https://{config.front_door.host}"
+        marker = LOGIN_MARKER["aws"]
         return [
             Probe("api", f"{base}/healthz", 200),
             Probe("console sign-in", f"{base}/", 302, marker),

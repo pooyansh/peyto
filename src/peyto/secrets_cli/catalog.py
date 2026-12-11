@@ -37,6 +37,7 @@ from peyto.secrets_cli.stores import SecretStore
 
 __all__ = [
     "APP_ROLES",
+    "AWS_SECRET_NAMES",
     "COMPOSE_SECRETS",
     "DB_SERVICES",
     "DEFAULT_HTTPS_PORT",
@@ -48,6 +49,7 @@ __all__ = [
     "WINDOWS_ITEM_CHARS",
     "derived_at_use",
     "dex_config_text",
+    "ensure_aws_secrets",
     "ensure_local_secrets",
     "env_var_for",
 ]
@@ -103,6 +105,24 @@ DSN_FILES: dict[str, tuple[str, str, str, str]] = {
     "dsn_mlflow_backend": ("mlflow_role", "postgres", "role_password_mlflow_role", MLFLOW_DB),
 }
 MLFLOW_DSN_SCHEME = "postgresql+psycopg2"  # mlflow's SQLAlchemy driver
+
+# The AWS target: no superuser logins (the RDS admin password is RDS-managed), no Marquez and no
+# features-reader login. A test keeps these names equal to the renderer's `secret_names`.
+AWS_DSN_FILES = {
+    name: spec
+    for name, spec in DSN_FILES.items()
+    if name not in ("dsn_migrate_app", "dsn_migrate_features", "dsn_features_reader")
+}
+AWS_KEY_SECRETS = ("bootstrap_admin_key", "scheduler_api_key")
+AWS_SECRET_NAMES = tuple(
+    sorted(
+        [
+            *AWS_DSN_FILES,
+            *AWS_KEY_SECRETS,
+            *(f"role_password_{role}" for role in (*APP_ROLES, *FEATURE_ROLES)),
+        ]
+    )
+)
 
 CA_NAME = "ca"
 SECRET_BYTES = 32
@@ -523,4 +543,41 @@ def ensure_local_secrets(
         gen.derived("dex_config", derived_at_use(store, https_port=https_port)["dex_config"])
 
     _write_tls(gen)
+    return gen.report
+
+
+def ensure_aws_secrets(
+    store: SecretStore,
+    *,
+    app_host: str,
+    features_host: str,
+    force: bool = False,
+) -> list[str]:
+    """Create or complete the secrets of the AWS target in ``store`` (Secrets Manager).
+
+    Role passwords and the two API keys are generated like the local profile's. Each DSN is built
+    from its role password and an RDS endpoint (``tofu output``): ``features_host`` for the
+    feature store database, ``app_host`` for the rest. Existing values are kept unless ``force``.
+
+    Args:
+        store: An ``AwsStore`` (any store whose slots exist).
+        app_host: Address of the application RDS instance (``app_db_address``).
+        features_host: Address of the feature store RDS instance (``features_db_address``).
+        force: Rotate every secret.
+
+    Returns:
+        Report lines naming what was written (never values).
+
+    Raises:
+        StoreError: A slot does not exist (the store names it).
+    """
+    gen = _Generator(store, force)
+    for role in (*APP_ROLES, *FEATURE_ROLES):
+        gen.secret(f"role_password_{role}", secrets.token_urlsafe(SECRET_BYTES))
+    for name in AWS_KEY_SECRETS:
+        gen.secret(name, "pk_" + secrets.token_hex(KEY_HEX_BYTES))
+    for name, (user, _, password_file, database) in AWS_DSN_FILES.items():
+        scheme = MLFLOW_DSN_SCHEME if name == "dsn_mlflow_backend" else "postgresql"
+        host = features_host if database == FEATURES_DB else app_host
+        gen.derived(name, _dsn(scheme, user, gen.read(password_file), host, database))
     return gen.report

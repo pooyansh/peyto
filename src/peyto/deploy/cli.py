@@ -133,19 +133,17 @@ def probe_address(config: DeployConfig) -> str:
 
 
 def _live(config: DeployConfig, root: Path, timeout: float) -> int:
-    if config.target == "aws":
-        print(
-            f"peyto-deploy: no live probes for target {config.target} yet (Task 20)",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
     import httpx  # only live probes need the HTTP client (deploy extra)
 
-    with (
-        resolve_to_loopback(config.front_door.host, probe_address(config)),
-        httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
-    ):
-        results = run_probes(probes_for(config), client)
+    if config.target == "aws":  # a public host name with a public certificate
+        with httpx.Client(timeout=timeout) as client:
+            results = run_probes(probes_for(config), client)
+    else:
+        with (
+            resolve_to_loopback(config.front_door.host, probe_address(config)),
+            httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
+        ):
+            results = run_probes(probes_for(config), client)
     for result in results:
         print(f"{'ok  ' if result.ok else 'FAIL'} {result.probe.name}: {result.detail}")
     return EXIT_OK if all(r.ok for r in results) else EXIT_FAILED
