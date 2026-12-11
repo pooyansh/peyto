@@ -21,3 +21,9 @@ secrets/
 
 # a developer's own deployment file (account-specific)
 /peyto.deploy.yaml
+
+# OpenTofu working files (deploy/aws)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
