@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import hmac
 import os
@@ -26,6 +27,7 @@ __all__ = [
     "EXIT_BAD_CONFIG",
     "EXIT_CHECKSUM",
     "EXIT_FAILED",
+    "ManagedBootstrapError",
     "main",
     "managed_bootstrap",
     "resolve_dir",
@@ -81,12 +83,14 @@ def resolve_dir(value: str) -> Path:
 # them, and grants the admin membership. On PostgreSQL 16 the creator of a role holds ADMIN
 # OPTION on it, which allows the self-grant. The membership also lets the admin run
 # core.register_api_key (owned by queue_owner, EXECUTE granted to nobody else).
-# Covers: queue_owner and forecast_publisher (010-090, 120), mlflow_role (110: ALTER DATABASE
-# mlflow OWNER TO) and feast (features 010-015: ALTER DEFAULT PRIVILEGES FOR ROLE feast).
+# Covers every OWNER TO and FOR ROLE target in db/migrations and db/features: queue_owner,
+# forecast_publisher, monitor_role (100) and mlflow_role (110), and feast (features 010-015).
+# A unit test parses the migrations, so a new owner role cannot be forgotten.
 MANAGED_ROLES: dict[str, dict[str, str]] = {
     "migrations": {
         "queue_owner": "NOLOGIN",
         "forecast_publisher": "NOLOGIN",
+        "monitor_role": "LOGIN",
         "mlflow_role": "LOGIN",
     },
     "features": {"feast": "LOGIN"},
@@ -95,28 +99,65 @@ MANAGED_ROLES: dict[str, dict[str, str]] = {
 MANAGED_DATABASES: dict[str, tuple[str, ...]] = {"migrations": ("mlflow",), "features": ()}
 
 
+MIN_MANAGED_VERSION = 160000  # GRANT ... WITH INHERIT TRUE, SET TRUE is PostgreSQL 16 syntax
+_ALREADY_THERE = (psycopg.errors.DuplicateObject, psycopg.errors.DuplicateDatabase)
+
+
+class ManagedBootstrapError(RuntimeError):
+    """The server cannot be prepared for ``--managed``; the message says why."""
+
+
+def _create(conn: psycopg.Connection[Any], statement: sql.Composed) -> None:
+    """Run a CREATE; a concurrent migrator that got there first counts as done."""
+    with contextlib.suppress(*_ALREADY_THERE):  # autocommit: nothing to roll back
+        conn.execute(statement)
+
+
 def managed_bootstrap(conn: psycopg.Connection[Any], alias: str) -> None:
     """Prepare a managed server (RDS and alike) for ``alias``'s migrations. Idempotent.
+
+    Holds the migration advisory lock, so two migrators cannot race on the same objects.
 
     Args:
         conn: Autocommit connection of the admin (``CREATE DATABASE`` cannot run in a
             transaction).
-        alias: ``migrations`` or ``features`` (also as ``db/<alias>``); any other directory
-            needs no preparation.
+        alias: ``migrations`` or ``features``.
+
+    Raises:
+        ManagedBootstrapError: Unknown alias, or a server older than PostgreSQL 16.
     """
-    key = alias.removeprefix("db/").strip("/")
-    for role, login in MANAGED_ROLES.get(key, {}).items():
+    if alias not in MANAGED_ROLES:
+        raise ManagedBootstrapError(f"--managed supports: {', '.join(MANAGED_ROLES)}")
+    conn.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY,))
+    try:
+        _check_version(conn)
+        _prepare(conn, alias)
+    finally:
+        conn.execute("SELECT pg_advisory_unlock(%s)", (LOCK_KEY,))
+
+
+def _check_version(conn: psycopg.Connection[Any]) -> None:
+    row = conn.execute("SHOW server_version_num").fetchone()
+    version = int(row[0]) if row else 0
+    if version < MIN_MANAGED_VERSION:
+        raise ManagedBootstrapError(
+            "--managed needs PostgreSQL 16 or later (GRANT ... WITH INHERIT, SET)"
+        )
+
+
+def _prepare(conn: psycopg.Connection[Any], alias: str) -> None:
+    for role, login in MANAGED_ROLES[alias].items():
         if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None:
-            conn.execute(sql.SQL("CREATE ROLE {} {}").format(sql.Identifier(role), sql.SQL(login)))
+            _create(conn, sql.SQL("CREATE ROLE {} {}").format(sql.Identifier(role), sql.SQL(login)))
         conn.execute(
             sql.SQL("GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE").format(
                 sql.Identifier(role)
             )
         )
-    for database in MANAGED_DATABASES.get(key, ()):
+    for database in MANAGED_DATABASES[alias]:
         found = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,)).fetchone()
         if found is None:
-            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+            _create(conn, sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
 
 
 def _sha256(path: Path) -> str:
@@ -263,16 +304,30 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD_CONFIG
     try:
         directory = resolve_dir(args.directory)
+    except FileNotFoundError as exc:
+        print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    if args.managed and directory.name not in MANAGED_ROLES:
+        known = ", ".join(MANAGED_ROLES)
+        print(
+            f"peyto-migrate: bad config: --managed needs a directory named one of: {known}",
+            file=sys.stderr,
+        )
+        return EXIT_BAD_CONFIG
+    try:
         conn = psycopg.connect(dsn, autocommit=True)
-    except (FileNotFoundError, psycopg.OperationalError) as exc:
+    except psycopg.OperationalError as exc:
         print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
         with conn:
             if args.managed:
-                managed_bootstrap(conn, args.directory)
+                managed_bootstrap(conn, directory.name)
             code = apply_directory(conn, directory)
             return code if code or not passwords else set_passwords(conn, passwords)
+    except ManagedBootstrapError as exc:
+        print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except psycopg.Error as exc:
         print(f"peyto-migrate: failed: {exc}", file=sys.stderr)
         return EXIT_FAILED
