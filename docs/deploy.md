@@ -14,8 +14,8 @@ The same image and the same services run in two shapes.
 The sections follow that order: the dev stack and its services, what the overlay adds, secrets,
 database roles and TLS, API keys, the front door, single sign-on, artifacts, loading data, the
 checks that prove it all (a live check and a smoke test of the overlay), notes for production and
-troubleshooting. The design is in [forecast_platform_v0.html](forecast_platform_v0.html)
-(Components, Deployment) and the decisions behind it in [decisions.md](decisions.md).
+troubleshooting. Deploying to AWS has its own runbook, [deploy-aws.md](deploy-aws.md). The design is
+in [forecast_platform_v0.html](forecast_platform_v0.html) (Components, Deployment) and the decisions behind it in [decisions.md](decisions.md).
 
 ## Local dev stack
 
@@ -55,6 +55,11 @@ The `migrate` service uses a superuser DSN for both databases; run it before upg
 Without `--dsn`, `--dir migrations` reads `PEYTO_MIGRATE_APP_DSN` and `--dir features` reads
 `PEYTO_MIGRATE_FEATURES_DSN`, after secrets are resolved, so either can be given as `..._DSN_FILE`
 or `..._DSN_SECRET`. A `PATH` directory needs `--dsn`.
+
+A migration only adds. A rolling update (the AWS target does one by default) runs the old and the
+new code side by side for a while, so a migration may add columns, tables and functions but not
+drop or rename what the running version reads. A removal ships in a later release, once no
+running version uses the old objects. Run the migration before the services are replaced.
 
 ### One DSN per component (STO-3)
 
@@ -356,7 +361,7 @@ Four examples sit in `deploy/examples/`.
 | `dev.peyto.deploy.yaml` | `compose` | The local dev stack with the serve and lineage profiles. |
 | `cloud.peyto.deploy.yaml` | `compose-cloud` | The cloud rehearsal with secret files in `./secrets`, two replicas of api and serve. |
 | `cloud-keychain.peyto.deploy.yaml` | `compose-cloud` | The same rehearsal with every secret in the OS keychain (Secrets on your machine). |
-| `aws.peyto.deploy.yaml` | `aws` | A validated example for AWS. It has no renderer yet. |
+| `aws.peyto.deploy.yaml` | `aws` | AWS on ECS Fargate, rendered to OpenTofu variables (see [deploy-aws.md](deploy-aws.md)). |
 
 A developer's own file, `peyto.deploy.yaml` at the repository root, is git-ignored.
 
@@ -1012,8 +1017,9 @@ stop the dev stack's tests before it, and run only one of the live check and the
   keys with an `expires_in`, and rotate with `rotate-key`.
 - **Front door:** replace Dex's static users with your identity provider, publish only the front
   door, and keep `PEYTO_BIND_ADDR` on loopback unless a load balancer in front needs more.
-- **Managed services:** a managed Postgres needs migrations run as a non-superuser admin, and S3
-  replaces MinIO; both are planned (the next phases).
+- **Managed services:** a managed Postgres needs migrations run as a non-superuser admin
+  (`peyto-migrate --managed`), and S3 replaces MinIO. The AWS target does both, see
+  [deploy-aws.md](deploy-aws.md).
 
 ## Troubleshooting
 

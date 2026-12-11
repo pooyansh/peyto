@@ -19,7 +19,7 @@
 
 Most forecasting code starts as a notebook and ends up as a tangle of cron jobs, ad-hoc tables and "which model is live?" questions. **peyto** is the layer underneath. You describe *what* to forecast and *when*, plug in *any* model, and peyto takes care of the time logic, runs, retries, publishing and safe promotion to production.
 
-peyto is a typed Python 3.12 package. Its building blocks (time grids, the model contract, backtests, the conformance gate) are plain Python you can import in a notebook or a test. The same package also ships the services that run them around the clock. An HTTP API, queue workers, online serving, monitoring and a scheduler run from one image, deployed with Docker Compose today and on AWS next.
+peyto is a typed Python 3.12 package. Its building blocks (time grids, the model contract, backtests, the conformance gate) are plain Python you can import in a notebook or a test. The same package also ships the services that run them around the clock. An HTTP API, queue workers, online serving, monitoring and a scheduler run from one image, deployed with Docker Compose today and on AWS through an OpenTofu module that is tested offline (see [docs/deploy-aws.md](docs/deploy-aws.md)).
 
 ## Highlights
 
