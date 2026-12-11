@@ -21,6 +21,9 @@ BEGIN
    WHERE j.id = p_id AND j.state = 'RUNNING' AND j.worker_id = p_worker AND j.attempts = p_attempt
    FOR UPDATE;
   IF NOT FOUND THEN RETURN 'lease_lost'; END IF;
+  -- A released official predict leaves its staging table behind otherwise (the next attempt has a
+  -- different table name). The job is still ours here, so discard_staging's fence accepts it.
+  PERFORM core.discard_staging(p_id, p_worker, p_attempt);
   IF n >= p_max_preemptions THEN
     PERFORM core.finish_job(p_id, 'FAILED', 'preempted too many times', p_worker, p_attempt);
     RETURN 'failed';
@@ -35,4 +38,6 @@ END $$;
 
 ALTER FUNCTION core.release_job(uuid, text, int, text, int) OWNER TO queue_owner;
 REVOKE ALL ON FUNCTION core.release_job(uuid, text, int, text, int) FROM PUBLIC;
+-- release_job runs as queue_owner and drops the staging table through the publisher's function.
+GRANT EXECUTE ON FUNCTION core.discard_staging(uuid, text, int) TO queue_owner;
 GRANT EXECUTE ON FUNCTION core.release_job(uuid, text, int, text, int) TO exp_role, inf_role, monitor_role;
