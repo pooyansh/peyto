@@ -12,3 +12,33 @@ output "services_security_group_id" {
   description = "Security group of the Fargate tasks."
   value       = aws_security_group.services.id
 }
+
+output "app_db_address" {
+  description = "Endpoint of the application database."
+  value       = aws_db_instance.app.address
+}
+
+output "features_db_address" {
+  description = "Endpoint of the feature store database."
+  value       = aws_db_instance.features.address
+}
+
+output "artifacts_bucket" {
+  description = "MLflow artifact bucket."
+  value       = aws_s3_bucket.artifacts.bucket
+}
+
+output "ingest_uri" {
+  description = "Where the load one-shot reads its input files."
+  value       = "s3://${aws_s3_bucket.artifacts.bucket}/ingest/"
+}
+
+output "ecr_platform_url" {
+  description = "Repository of the platform image."
+  value       = aws_ecr_repository.platform.repository_url
+}
+
+output "ecr_mlflow_url" {
+  description = "Repository of the MLflow image."
+  value       = aws_ecr_repository.mlflow.repository_url
+}
