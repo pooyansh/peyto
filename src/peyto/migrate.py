@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -164,8 +165,54 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
+_MISSING_CREATE = """
+SELECT n.nspname, o.rolname
+FROM pg_namespace n CROSS JOIN pg_roles o
+WHERE o.rolname = ANY(%s)
+  AND n.nspname NOT LIKE 'pg\\_%%' AND n.nspname NOT IN ('information_schema', 'public')
+  AND pg_has_role(current_user, n.nspowner, 'USAGE')
+  AND NOT has_schema_privilege(o.oid, n.oid, 'CREATE')
+ORDER BY 1, 2
+"""
+
+
+def _lend_create(conn: psycopg.Connection[Any], owners: Sequence[str]) -> list[tuple[str, str]]:
+    """Give each owner role CREATE on the schemas the admin controls, where it has none.
+
+    ``ALTER ... OWNER TO`` needs the new owner to hold CREATE on the object's schema unless the
+    caller is a superuser, and a managed admin is not. The caller revokes the grants it got back
+    in the same transaction, so no owner keeps a privilege a superuser migration would not give.
+    """
+    rows = conn.execute(_MISSING_CREATE, (list(owners),)).fetchall()
+    lent = [(str(schema), str(role)) for schema, role in rows]
+    for schema, role in lent:
+        conn.execute(
+            sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                sql.Identifier(schema), sql.Identifier(role)
+            )
+        )
+    return lent
+
+
+def _take_back_create(conn: psycopg.Connection[Any], lent: Sequence[tuple[str, str]]) -> None:
+    for schema, role in lent:
+        conn.execute(
+            sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(
+                sql.Identifier(schema), sql.Identifier(role)
+            )
+        )
+
+
+def apply_directory(
+    conn: psycopg.Connection[Any], directory: Path, owners: Sequence[str] = ()
+) -> int:
     """Apply unapplied ``*.sql`` files in sorted order.
+
+    Args:
+        conn: Autocommit connection.
+        directory: Folder of migrations.
+        owners: ``--managed`` only. Owner roles that get CREATE on the schemas for the length of
+            each file (see ``_lend_create``); empty for a superuser migration, which needs none.
 
     Returns:
         0 on success, ``EXIT_CHECKSUM`` if an applied file changed (nothing further is applied).
@@ -186,7 +233,9 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
             if path.name in applied:
                 continue
             with conn.transaction():
+                lent = _lend_create(conn, owners) if owners else []
                 conn.execute(path.read_text(encoding="utf-8").encode())
+                _take_back_create(conn, lent)
                 conn.execute(
                     "INSERT INTO public.peyto_schema_migrations (name, sha256) VALUES (%s, %s)",
                     (path.name, digests[path]),
@@ -323,7 +372,10 @@ def main(argv: list[str] | None = None) -> int:
         with conn:
             if args.managed:
                 managed_bootstrap(conn, directory.name)
-            code = apply_directory(conn, directory)
+            if args.managed:
+                code = apply_directory(conn, directory, owners=tuple(MANAGED_ROLES[directory.name]))
+            else:
+                code = apply_directory(conn, directory)
             return code if code or not passwords else set_passwords(conn, passwords)
     except ManagedBootstrapError as exc:
         print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)

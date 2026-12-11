@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
+import types
 from pathlib import Path
 from typing import Any
 
@@ -151,8 +153,9 @@ def test_the_flag_runs_the_bootstrap_before_the_migrations(
         lambda conn, alias: order.append(alias),
     )
 
-    def fake_apply(conn: object, directory: object) -> int:
+    def fake_apply(conn: object, directory: object, owners: tuple[str, ...] = ()) -> int:
         order.append("apply")
+        assert owners == tuple(migrate.MANAGED_ROLES["migrations"])  # lent CREATE per file
         return 0
 
     monkeypatch.setattr(migrate, "apply_directory", fake_apply)
@@ -168,7 +171,7 @@ def test_without_the_flag_nothing_is_prepared(monkeypatch: pytest.MonkeyPatch) -
         "managed_bootstrap",
         lambda conn, alias: order.append(alias),
     )
-    monkeypatch.setattr(migrate, "apply_directory", lambda conn, directory: 0)
+    monkeypatch.setattr(migrate, "apply_directory", lambda conn, directory, owners=(): 0)
     assert migrate.main(["--dsn", "host=x", "--dir", "migrations"]) == 0
     assert order == []
 
@@ -178,7 +181,7 @@ def seen_alias(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     seen: list[str] = []
     monkeypatch.setattr(psycopg, "connect", lambda dsn, **_: RecordingConn())
     monkeypatch.setattr(migrate, "managed_bootstrap", lambda conn, alias: seen.append(alias))
-    monkeypatch.setattr(migrate, "apply_directory", lambda conn, directory: 0)
+    monkeypatch.setattr(migrate, "apply_directory", lambda conn, directory, owners=(): 0)
     return seen
 
 
@@ -215,3 +218,50 @@ def test_an_old_server_exits_2(
     monkeypatch.setattr(psycopg, "connect", lambda dsn, **_: RecordingConn(version="150000"))
     assert migrate.main(["--dsn", "host=x", "--dir", "migrations", "--managed"]) == 2
     assert "PostgreSQL 16" in capsys.readouterr().err
+
+
+class ApplyConn:
+    """Records what ``apply_directory`` runs; ``missing`` is what the CREATE probe finds."""
+
+    def __init__(self, missing: list[tuple[str, str]]) -> None:
+        self.missing = missing
+        self.statements: list[str] = []
+
+    def transaction(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def execute(self, query: Any, params: Any = None) -> Any:
+        text = (
+            query.decode()
+            if isinstance(query, bytes)
+            else (query.as_string() if isinstance(query, sql.Composable) else str(query))
+        )
+        self.statements.append(text.strip().split("\n")[0][:60])
+        rows = self.missing if "pg_namespace" in text else []
+        return types.SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: None)
+
+
+def _one_file(tmp_path: Path) -> Path:
+    (tmp_path / "030_x.sql").write_text("ALTER FUNCTION core.f() OWNER TO forecast_publisher;\n")
+    return tmp_path
+
+
+def test_managed_apply_lends_create_on_a_schema_to_an_owner_for_one_file(tmp_path: Path) -> None:
+    # ALTER ... OWNER TO needs CREATE on the schema for the new owner unless the caller is a
+    # superuser, so the grant is lent inside the file's transaction and taken back at its end.
+    conn = ApplyConn([("core", "forecast_publisher")])
+    assert migrate.apply_directory(conn, _one_file(tmp_path), owners=("forecast_publisher",)) == 0  # type: ignore[arg-type]
+    grant = next(i for i, s in enumerate(conn.statements) if s.startswith("GRANT CREATE ON SCHEMA"))
+    file = next(i for i, s in enumerate(conn.statements) if s.startswith("ALTER FUNCTION"))
+    revoke = next(
+        i for i, s in enumerate(conn.statements) if s.startswith("REVOKE CREATE ON SCHEMA")
+    )
+    insert = next(i for i, s in enumerate(conn.statements) if s.startswith("INSERT INTO public"))
+    assert grant < file < revoke < insert
+
+
+def test_apply_without_owners_touches_no_privilege(tmp_path: Path) -> None:
+    conn = ApplyConn([("core", "forecast_publisher")])
+    assert migrate.apply_directory(conn, _one_file(tmp_path)) == 0  # type: ignore[arg-type]
+    assert not [s for s in conn.statements if s.startswith(("GRANT", "REVOKE"))]
+    assert not any("pg_namespace" in s for s in conn.statements)
