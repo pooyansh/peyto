@@ -13,6 +13,7 @@ from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.worker import handlers
 from peyto.worker.context import WorkerContext
+from peyto.worker.drain import Drain
 from peyto.worker.lineage import emit_end, emit_start
 
 __all__ = ["run", "run_once"]
@@ -60,7 +61,9 @@ def _dispatch(
     handler(ctx, conn, lease, keeper)
 
 
-def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> bool:
+def _process(
+    ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any], drain: Drain | None = None
+) -> bool:
     lease = QueueClient(conn).claim(queue, ctx.worker_id, image=ctx.image_tag)
     if lease is None:
         return False
@@ -68,6 +71,8 @@ def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> b
     keeper.start()
     failed_before = ctx.lineage.failures
     started = emit_start(ctx, conn, lease)
+    if drain is not None:
+        drain.job_started(lease, keeper, started)
     try:
         _dispatch(ctx, conn, lease, keeper, ctx.lineage.failures - failed_before)
     except LeaseLost:
@@ -78,25 +83,33 @@ def _process(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any]) -> b
         _fail_job(ctx, conn, lease, f"{type(exc).__name__}: {exc}")
     finally:
         keeper.stop()
+        if drain is not None:
+            drain.job_finished()  # before the terminal event: a release then emits it instead
         emit_end(ctx, conn, lease, started)
     return True
 
 
-def run_once(ctx: WorkerContext, queue: str, conn: psycopg.Connection[Any] | None = None) -> bool:
+def run_once(
+    ctx: WorkerContext,
+    queue: str,
+    conn: psycopg.Connection[Any] | None = None,
+    drain: Drain | None = None,
+) -> bool:
     """Claim and run at most one job from ``queue``.
 
     Args:
         ctx: Worker context.
         queue: Queue to claim from.
         conn: App connection to use (left open); when omitted one is opened and closed here.
+        drain: Told when the job starts and ends, so a stop can hand it back after the window.
 
     Returns:
         False if nothing was claimable, True if a job was processed (whatever its outcome).
     """
     if conn is not None:
-        return _process(ctx, queue, conn)
+        return _process(ctx, queue, conn, drain)
     with contextlib.closing(ctx.connect()) as own:
-        return _process(ctx, queue, own)
+        return _process(ctx, queue, own, drain)
 
 
 def run(
@@ -106,6 +119,7 @@ def run(
     stop: threading.Event,
     poll: float = 2.0,
     exit_when_idle: bool = False,
+    drain: Drain | None = None,
 ) -> None:
     """Loop ``run_once`` until ``stop`` is set (or the queue is empty with ``exit_when_idle``).
 
@@ -118,7 +132,7 @@ def run(
             try:
                 if conn is None or conn.closed:
                     conn = ctx.connect()
-                if run_once(ctx, queue, conn):
+                if run_once(ctx, queue, conn, drain):
                     continue
             except psycopg.OperationalError:
                 log.exception("database connection failed, reconnecting")

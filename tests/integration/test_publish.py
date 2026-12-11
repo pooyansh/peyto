@@ -398,3 +398,17 @@ def test_insert_staged_rejects_bad_table_names(table: str) -> None:
 def test_insert_staged_empty_rows_is_noop() -> None:
     conn = cast("psycopg.Connection[Any]", _NoSQLConnection())
     assert insert_staged(conn, "forecast_stage.stage_" + "0" * 32 + "_a1", []) == 0
+
+
+def test_a_released_predict_attempt_leaves_no_staging_table(
+    db: Db, insert_job: Callable[..., UUID]
+) -> None:
+    _register(db, "pubrel")
+    lease = _claim_official(db, insert_job, "pubrel")
+    stage = create_staging(db["inf"], lease)
+    assert stage is not None
+    assert insert_staged(db["inf"], stage, _staged_rows(lease)) == 3
+    assert _stage_exists(db, stage)
+    assert QueueClient(db["inf"]).release(lease, "worker stopping") == "released"
+    assert not _stage_exists(db, stage)
+    assert _job(db, lease.job.id)["state"] == "PENDING"

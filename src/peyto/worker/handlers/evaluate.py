@@ -320,6 +320,7 @@ def handle_evaluate(
     written = ctx.sink.write_accuracy(out) if out.num_rows else 0
     scored_origins = [o for o in origins if o in set(scored["origin"].to_pylist())]
     skills = _skill_by_origin(scored, bench_scored, scored_origins)
+    keeper.check()
     ctx.sink.write_origin_skills(
         _origin_skills(name, lease, candidates, done, _per_origin(forecast), skills)
     )

@@ -168,7 +168,7 @@ def test_rollouts_keep_capacity_and_workers_get_time_to_stop() -> None:
         "health_check_grace_period_seconds": 60,
     }
     stop = {k: u["stop_timeout"] for k, u in tfvars["services"].items()}
-    assert stop["worker-exp"] == stop["worker-inf"] == 120
+    assert stop["worker-exp"] == stop["worker-inf"] == 105  # drain 90 + 15
     assert all(v is None for k, v in stop.items() if not k.startswith("worker"))
 
 
@@ -207,3 +207,27 @@ def test_other_units_take_the_default_rollout() -> None:
         if name != "scheduler":
             assert unit["minimum_healthy_percent"] is None, name
             assert unit["maximum_percent"] is None, name
+
+
+def test_the_stop_timeout_and_drain_env_follow_each_workers_drain_window() -> None:
+    services = CONFIG.services.model_copy(
+        update={
+            "worker_exp": CONFIG.services.worker_exp.model_copy(update={"drain_seconds": 105}),
+            "worker_inf": CONFIG.services.worker_inf.model_copy(update={"drain_seconds": 0}),
+        }
+    )
+    tfvars = json.loads(
+        render(CONFIG.model_copy(update={"services": services}))["terraform.tfvars.json"]
+    )
+    units = tfvars["services"]
+    assert units["worker-exp"]["stop_timeout"] == 120
+    assert units["worker-exp"]["environment"]["PEYTO_WORKER_DRAIN_SECONDS"] == "105"
+    assert units["worker-inf"]["stop_timeout"] == 15
+    assert units["worker-inf"]["environment"]["PEYTO_WORKER_DRAIN_SECONDS"] == "0"
+
+
+def test_the_aws_monitor_gets_the_drain_windows_and_the_fargate_maximum() -> None:
+    env = json.loads(render(CONFIG)["terraform.tfvars.json"])["services"]["monitor"]["environment"]
+    assert env["PEYTO_DRAIN_SECONDS_EXPERIMENT"] == "90"
+    assert env["PEYTO_DRAIN_SECONDS_INFERENCE"] == "90"
+    assert env["PEYTO_DRAIN_MAX_SECONDS"] == "105"

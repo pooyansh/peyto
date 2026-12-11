@@ -42,6 +42,7 @@ from peyto.lineage.promotion import promotion_hook
 from peyto.monitor.alerts import PostgresAlertStore, WebhookNotifier
 from peyto.monitor.checks.base import Check, stored_specs
 from peyto.monitor.checks.deadlines import DeadlineMissedCheck
+from peyto.monitor.checks.durations import JobDurationsCheck
 from peyto.monitor.checks.freshness import OnlineFreshnessCheck
 from peyto.monitor.checks.jobs import HeartbeatAgeCheck, JobFailedCheck, QueueAgeCheck
 from peyto.monitor.checks.skew import OnlineSkewCheck
@@ -123,6 +124,7 @@ def _checks(features: FeatureSource) -> list[Check]:
         QueueAgeCheck(),
         DeadlineMissedCheck(),
         OnlineFreshnessCheck(),
+        JobDurationsCheck.from_env(os.environ),
     ]
     if os.environ.get(FEATURE_SOURCE_ENV) == "feast":
         checks.append(OnlineSkewCheck(_online_source(), features))

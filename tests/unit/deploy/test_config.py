@@ -235,3 +235,34 @@ def test_a_bad_vpc_cidr_is_a_config_error_naming_the_field(cidr: str) -> None:
     aws = {**AWS["aws"], "vpc_cidr": cidr}
     with pytest.raises(ValueError, match="vpc_cidr"):
         DeployConfig.model_validate(_with(AWS, aws=aws))
+
+
+def test_worker_drain_defaults_to_90_seconds_and_is_set_per_queue() -> None:
+    config = DeployConfig.model_validate(
+        {**DEV, "services": {"worker_exp": {"drain_seconds": 600}}}
+    )
+    assert config.services.worker_exp.drain_seconds == 600
+    assert config.services.worker_exp.stop_timeout == 615
+    assert config.services.worker_inf.drain_seconds == 90
+
+
+def test_a_negative_drain_is_refused_naming_the_field() -> None:
+    with pytest.raises(ValueError, match=r"worker_inf\.drain_seconds"):
+        DeployConfig.model_validate({**DEV, "services": {"worker_inf": {"drain_seconds": -1}}})
+
+
+def test_compose_has_no_drain_limit() -> None:
+    config = DeployConfig.model_validate(
+        {**CLOUD, "services": {"worker_exp": {"drain_seconds": 7200}}}
+    )
+    assert config.services.worker_exp.stop_timeout == 7215
+
+
+def test_aws_accepts_a_drain_of_105_and_refuses_106() -> None:
+    ok = DeployConfig.model_validate({**AWS, "services": {"worker_exp": {"drain_seconds": 105}}})
+    assert ok.services.worker_exp.stop_timeout == 120
+    with pytest.raises(ValueError) as exc:
+        DeployConfig.model_validate({**AWS, "services": {"worker_inf": {"drain_seconds": 106}}})
+    message = str(exc.value)
+    assert "services.worker_inf.drain_seconds" in message
+    assert "105" in message and "120" in message

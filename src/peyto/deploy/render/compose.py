@@ -71,6 +71,17 @@ def _overlay(config: DeployConfig) -> str:
     doc: dict[str, Any] = {
         "services": {name: {"deploy": {"replicas": n}} for name, n in _replicas(config).items()}
     }
+    for name, worker in (
+        ("worker-exp", config.services.worker_exp),
+        ("worker-inf", config.services.worker_inf),
+    ):
+        # The grace period outlasts the drain, so Compose does not kill a worker mid-release.
+        doc["services"][name]["stop_grace_period"] = f"{worker.stop_timeout}s"
+        doc["services"][name]["environment"] = {
+            "PEYTO_WORKER_DRAIN_SECONDS": str(worker.drain_seconds)
+        }
+    # The monitor compares job durations with these windows (job_durations check).
+    doc["services"]["monitor"]["environment"] = config.drain_env()
     if config.secrets.store == "keychain":
         doc["secrets"] = {
             name: _Override({"environment": env_var_for(name)}) for name in COMPOSE_SECRETS

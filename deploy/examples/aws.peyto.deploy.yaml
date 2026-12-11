@@ -10,8 +10,10 @@ sso: {provider: cognito}
 lineage: false
 front_door: {host: peyto.example.com}  # the domain; the ALB answers on it
 services:
-  worker_exp: {replicas: 1, cpu: 1024, memory: 4096}
-  worker_inf: {replicas: 1, cpu: 1024, memory: 2048}
+  # drain_seconds: how long a stopping worker lets its job finish before handing it back.
+  # Default 90; on aws at most 105 (Fargate caps stopTimeout at 120 s, drain + 15).
+  worker_exp: {replicas: 1, cpu: 1024, memory: 4096, drain_seconds: 90}
+  worker_inf: {replicas: 1, cpu: 1024, memory: 2048, drain_seconds: 90}
 aws:
   region: ca-central-1
   # Either an ACM certificate you already issued for the domain, or `manage_dns: true`

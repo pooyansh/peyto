@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
 from peyto.deploy.config import DeployConfig, Secrets, load_config
 from peyto.deploy.render import render, write_rendered
@@ -150,3 +151,30 @@ def test_compose_accepts_the_keychain_overlay_without_any_secret_file(
     assert done.returncode == 0, done.stderr
     declared = json.loads(done.stdout)["secrets"]
     assert all("file" not in spec and spec["environment"] for spec in declared.values())
+
+
+def test_workers_get_a_grace_period_that_outlasts_their_drain_window() -> None:
+    config = _example("cloud")
+    services = config.services.model_copy(
+        update={
+            "worker_exp": config.services.worker_exp.model_copy(update={"drain_seconds": 600}),
+        }
+    )
+    overlay = yaml.safe_load(
+        render(config.model_copy(update={"services": services}))["compose.peyto.yaml"]
+    )["services"]
+    exp, inf = overlay["worker-exp"], overlay["worker-inf"]
+    assert exp["stop_grace_period"] == "615s"
+    assert exp["environment"] == {"PEYTO_WORKER_DRAIN_SECONDS": "600"}
+    assert inf["stop_grace_period"] == "105s"  # the default drain of 90 s
+    assert inf["environment"] == {"PEYTO_WORKER_DRAIN_SECONDS": "90"}
+    assert "stop_grace_period" not in overlay["api"]
+
+
+def test_the_monitor_learns_the_drain_windows_to_judge_job_durations() -> None:
+    config = _example("cloud")
+    overlay = yaml.safe_load(render(config)["compose.peyto.yaml"])["services"]
+    assert overlay["monitor"]["environment"] == {
+        "PEYTO_DRAIN_SECONDS_EXPERIMENT": "90",
+        "PEYTO_DRAIN_SECONDS_INFERENCE": "90",
+    }  # no platform maximum on compose

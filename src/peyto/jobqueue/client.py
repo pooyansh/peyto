@@ -19,9 +19,17 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-__all__ = ["DEFAULT_LEASE_SECONDS", "Job", "Lease", "LeaseLost", "QueueClient"]
+__all__ = [
+    "DEFAULT_LEASE_SECONDS",
+    "DEFAULT_MAX_PREEMPTIONS",
+    "Job",
+    "Lease",
+    "LeaseLost",
+    "QueueClient",
+]
 
 DEFAULT_LEASE_SECONDS = 120  # a RUNNING job whose heartbeat is older than this is reaped
+DEFAULT_MAX_PREEMPTIONS = 10  # releases a job may take before it is failed
 
 
 class LeaseLost(Exception):
@@ -178,6 +186,29 @@ class QueueClient:
                 (lease.job.id, lease.worker_id, lease.attempt, delay_seconds, reason, deadline),
             )
         )
+
+    def release(
+        self,
+        lease: Lease,
+        reason: str,
+        *,
+        max_preemptions: int = DEFAULT_MAX_PREEMPTIONS,
+    ) -> Literal["released", "failed", "lease_lost"]:
+        """Hand a running job back at once (fenced); the attempt does not count.
+
+        Used when the worker is stopping. ``released``: the job is PENDING again.
+        ``failed``: it was preempted ``max_preemptions`` times already and is now FAILED.
+        ``lease_lost``: the fence no longer matches, nothing changed.
+        """
+        answer = str(
+            self._scalar(
+                "SELECT core.release_job(%s, %s, %s, %s, %s)",
+                (lease.job.id, lease.worker_id, lease.attempt, reason, max_preemptions),
+            )
+        )
+        if answer not in ("released", "failed", "lease_lost"):
+            raise ValueError(f"unexpected release_job answer: {answer!r}")
+        return answer  # type: ignore[return-value]
 
     def record_manifest(
         self, lease: Lease, manifest: Mapping[str, Any], *, strict: bool = False

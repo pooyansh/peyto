@@ -7,7 +7,6 @@ import logging
 import os
 import signal
 import sys
-import threading
 
 import psycopg
 
@@ -17,6 +16,7 @@ from peyto.monitor import PostgresSink
 from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
 from peyto.worker.bootstrap import ConfigError, build_context, connector, require
 from peyto.worker.context import WorkerContext
+from peyto.worker.drain import DEFAULT_DRAIN_SECONDS, Drain
 from peyto.worker.loop import run, run_once
 
 __all__ = ["ConfigError", "main"]
@@ -44,12 +44,28 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     )
 
 
+def _drain_seconds(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="peyto-worker", description=__doc__)
     parser.add_argument("--queue", choices=["experiment", "inference", "monitoring"], required=True)
     parser.add_argument("--image-tag", default=os.environ.get("PEYTO_IMAGE_TAG"))
     parser.add_argument("--exit-when-idle", action="store_true")
     parser.add_argument("--poll", type=float, default=2.0)
+    parser.add_argument(
+        "--drain-seconds",
+        type=_drain_seconds,
+        default=os.environ.get("PEYTO_WORKER_DRAIN_SECONDS", str(DEFAULT_DRAIN_SECONDS)),
+        help="on SIGTERM, let the running job finish this long, then hand it back (0 = at once)",
+    )
     parser.add_argument("--once", action="store_true", help="process at most one job")
     return parser
 
@@ -64,14 +80,22 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, psycopg.Error, OSError) as exc:
         print(f"peyto-worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
-    stop = threading.Event()
+    drain = Drain(ctx, seconds=args.drain_seconds)
+    drain.start()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, lambda *_: drain.request_stop())
     try:
         if args.once:
-            run_once(ctx, args.queue)
+            run_once(ctx, args.queue, drain=drain)
         else:
-            run(ctx, args.queue, stop=stop, poll=args.poll, exit_when_idle=args.exit_when_idle)
+            run(
+                ctx,
+                args.queue,
+                stop=drain.stop,
+                poll=args.poll,
+                exit_when_idle=args.exit_when_idle,
+                drain=drain,
+            )
     finally:
         ctx.lineage.close()  # deliver queued events before the process exits
     return 0

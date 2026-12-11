@@ -17,7 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 __all__ = [
     "COMPOSE_TARGETS",
+    "DEFAULT_DRAIN_SECONDS",
+    "FARGATE_MAX_STOP_TIMEOUT",
     "LOCAL_HOST",
+    "STOP_MARGIN_SECONDS",
     "Aws",
     "ConfigError",
     "Database",
@@ -30,6 +33,7 @@ __all__ = [
     "Sso",
     "Target",
     "Unit",
+    "WorkerUnit",
     "load_config",
     "resolve_dir",
 ]
@@ -47,6 +51,11 @@ FARGATE_MEMORY = {
     2048: (4096, 16384),
     4096: (8192, 30720),
 }
+# Worker drain: on stop a worker lets its job run drain_seconds, then hands it back. The platform
+# waits drain + margin before it kills the container (release, lineage flush and exit take time).
+DEFAULT_DRAIN_SECONDS = 90
+STOP_MARGIN_SECONDS = 15
+FARGATE_MAX_STOP_TIMEOUT = 120  # ECS Fargate caps stopTimeout at 120 s
 # Values that land in peyto.env: one line, no control characters, no comment marker.
 ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
 EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
@@ -81,6 +90,16 @@ class Unit(_Model):
     memory: int = Field(default=1024, ge=512)  # aws only: MiB
 
 
+class WorkerUnit(Unit):
+    # Seconds a stopping worker lets its running job finish before handing it back.
+    drain_seconds: int = Field(default=DEFAULT_DRAIN_SECONDS, ge=0)
+
+    @property
+    def stop_timeout(self) -> int:
+        """Seconds the platform waits after SIGTERM: the drain window plus a margin."""
+        return self.drain_seconds + STOP_MARGIN_SECONDS
+
+
 class Serve(Unit):
     enabled: bool = True
     # PEYTO_SERVE_SPECS: comma-separated spec names, or * for every stored spec
@@ -91,8 +110,8 @@ class Services(_Model):
     api: Unit = Unit()
     serve: Serve = Serve()
     console: Unit = Unit()
-    worker_exp: Unit = Unit(cpu=1024, memory=4096)
-    worker_inf: Unit = Unit(cpu=1024, memory=2048)
+    worker_exp: WorkerUnit = WorkerUnit(cpu=1024, memory=4096)
+    worker_inf: WorkerUnit = WorkerUnit(cpu=1024, memory=2048)
     monitor: Unit = Unit()
     mlflow: Unit = Unit()
     scheduler: Literal["builtin", "prefect", "off"] = "builtin"
@@ -180,6 +199,23 @@ class DeployConfig(_Model):
         return self
 
     @property
+    def max_drain_seconds(self) -> int | None:
+        """The longest drain window the target allows (aws: 105), or None when unlimited."""
+        if self.target == "aws":
+            return FARGATE_MAX_STOP_TIMEOUT - STOP_MARGIN_SECONDS
+        return None
+
+    def drain_env(self) -> dict[str, str]:
+        """What the monitor needs to judge job durations against the drain windows."""
+        env = {
+            "PEYTO_DRAIN_SECONDS_EXPERIMENT": str(self.services.worker_exp.drain_seconds),
+            "PEYTO_DRAIN_SECONDS_INFERENCE": str(self.services.worker_inf.drain_seconds),
+        }
+        if self.max_drain_seconds is not None:
+            env["PEYTO_DRAIN_MAX_SECONDS"] = str(self.max_drain_seconds)
+        return env
+
+    @property
     def secret_namespace(self) -> str:
         """Keychain service name holding this deployment's secrets."""
         return self.secrets.namespace or f"peyto/{self.name}"
@@ -243,8 +279,16 @@ def _aws_problems(c: DeployConfig) -> list[str]:
         problems.append("lineage is not deployed on aws yet; set lineage: false")
     if c.services.scheduler == "prefect":
         problems.append("the prefect scheduler is not deployed on aws; use builtin or off")
+    max_drain = c.max_drain_seconds or 0
     for name, unit in c.services.units().items():
         label = f"services.{name.replace('-', '_')}"
+        if isinstance(unit, WorkerUnit) and unit.drain_seconds > max_drain:
+            problems.append(
+                f"{label}.drain_seconds: {unit.drain_seconds} is above {max_drain}; Fargate "
+                f"caps stopTimeout at {FARGATE_MAX_STOP_TIMEOUT} s and the worker needs "
+                f"{STOP_MARGIN_SECONDS} s after the drain (drain_seconds + "
+                f"{STOP_MARGIN_SECONDS} <= {FARGATE_MAX_STOP_TIMEOUT})"
+            )
         if unit.cpu not in FARGATE_MEMORY:
             allowed = ", ".join(map(str, FARGATE_MEMORY))
             problems.append(f"{label}: Fargate cpu must be one of {allowed}")

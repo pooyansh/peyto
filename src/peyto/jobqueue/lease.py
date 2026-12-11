@@ -66,6 +66,18 @@ class LeaseKeeper:
         if self._thread is not None:
             self._thread.join()
 
+    def abandon(self, timeout: float = 1.0) -> None:
+        """Give the lease up on purpose: ``check()`` raises from now on, heartbeats cease.
+
+        For a worker that is about to release the job. The handler still running then stops at
+        its next ``check()`` instead of writing as if it held the job. The join is bounded, so a
+        heartbeat stuck in the database cannot delay the release (the fence refuses a late beat).
+        """
+        self._mark_lost(None)
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
     @property
     def lost(self) -> bool:
         """True once a heartbeat returned False or the connection failed."""

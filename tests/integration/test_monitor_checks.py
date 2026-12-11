@@ -16,6 +16,7 @@ from peyto.monitor import PostgresSink
 from peyto.monitor.alerts import PostgresAlertStore, WebhookNotifier
 from peyto.monitor.checks.base import LoadedSpec, stored_specs
 from peyto.monitor.checks.deadlines import DeadlineMissedCheck
+from peyto.monitor.checks.durations import JobDurationsCheck
 from peyto.monitor.checks.jobs import HeartbeatAgeCheck, JobFailedCheck, QueueAgeCheck
 from peyto.monitor.rules import RuleEngine, load_monitoring_config
 from peyto.plugins.discovery import discover_plugins
@@ -378,3 +379,90 @@ def test_streaks_round_trip_through_postgres(clean: Db) -> None:
     assert store.streaks() == {("r", "k"): 1, ("r", "j"): 2}
     store.save_streaks({("r", "k"): 2}, [("r", "j")], NOW)
     assert PostgresAlertStore(clean["monitor"]).streaks() == {("r", "k"): 2}
+
+
+def _run_row(
+    db: Db, job_id: UUID, attempt: int, *, seconds: float, outcome: str, ended: datetime, **kw: Any
+) -> None:
+    db["super"].execute(
+        "INSERT INTO core.runs (job_id, attempt, worker_id, as_of, started_at, finished_at,"
+        " outcome, preempted) VALUES (%s, %s, 'w', %s, %s, %s, %s, %s)",
+        (
+            job_id,
+            attempt,
+            ended,
+            ended - timedelta(seconds=seconds),
+            ended,
+            outcome,
+            kw.get("preempted", False),
+        ),
+    )
+
+
+def test_job_durations_reports_percentiles_per_queue_and_kind(
+    clean: Db, insert_job: InsertJob
+) -> None:
+    for i, secs in enumerate([10, 20, 30, 40, 100], start=1):
+        job = insert_job(clean["super"], kind="train", queue="experiment", state="SUCCEEDED")
+        _run_row(clean, job, 1, seconds=secs, outcome="SUCCEEDED", ended=NOW - timedelta(hours=i))
+    old = insert_job(clean["super"], kind="train", queue="experiment", state="SUCCEEDED")
+    _run_row(clean, old, 1, seconds=9999, outcome="SUCCEEDED", ended=NOW - timedelta(days=8))
+    pre = insert_job(clean["super"], kind="train", queue="experiment")
+    _run_row(
+        clean,
+        pre,
+        1,
+        seconds=5000,
+        outcome="preempted",
+        ended=NOW - timedelta(hours=1),
+        preempted=True,
+    )
+    pred = insert_job(clean["super"], kind="predict", queue="inference", state="SUCCEEDED")
+    _run_row(clean, pred, 1, seconds=2, outcome="SUCCEEDED", ended=NOW - timedelta(hours=1))
+    check = JobDurationsCheck({"experiment": 60}, cap=105, refresh=timedelta(0))
+    assert not check.run(clean["monitor"], NOW, [])[0].breached  # one scan does not confirm
+    obs = {o.key: o for o in check.run(clean["monitor"], NOW, [])}
+    assert set(obs) == {"experiment/train", "inference/predict"}
+    train = obs["experiment/train"]
+    assert train.details["n"] == 5
+    assert train.details["p50_s"] == 30
+    assert train.details["p95_s"] == pytest.approx(88)  # 40 + 0.8 * (100 - 40)
+    assert train.details["max_s"] == 100  # the 8-day-old run and the preempted run are excluded
+    assert train.details["preemptions"] == 1
+    assert train.breached is True
+    assert "worker-exp: train p95 1m28s > drain 60s" in train.details["message"]
+    assert train.details["recommended_drain_seconds"] == 105
+    assert obs["inference/predict"].breached is False  # no drain window known for it
+
+
+def test_job_durations_reuses_its_scan_between_refreshes(clean: Db, insert_job: InsertJob) -> None:
+    job = insert_job(clean["super"], kind="train", queue="experiment", state="SUCCEEDED")
+    _run_row(clean, job, 1, seconds=10, outcome="SUCCEEDED", ended=NOW - timedelta(hours=1))
+    check = JobDurationsCheck({"experiment": 60})
+    first = check.run(clean["monitor"], NOW, [])
+    again = check.run(clean["monitor"], NOW + timedelta(minutes=1), [])
+    assert [o.key for o in first] == [o.key for o in again] == ["experiment/train"]
+
+
+def test_job_durations_flags_a_kind_that_is_only_ever_preempted(
+    clean: Db, insert_job: InsertJob
+) -> None:
+    for i in range(3):
+        job = insert_job(clean["super"], kind="train", queue="experiment")
+        _run_row(
+            clean,
+            job,
+            1,
+            seconds=95,
+            outcome="preempted",
+            ended=NOW - timedelta(hours=i + 1),
+            preempted=True,
+        )
+    check = JobDurationsCheck({"experiment": 90}, refresh=timedelta(0))
+    check.run(clean["monitor"], NOW, [])
+    (obs,) = check.run(clean["monitor"], NOW, [])
+    assert obs.key == "experiment/train" and obs.value is None
+    assert obs.breached is True
+    assert obs.details["message"].startswith(
+        "worker-exp: train: 0 finished, 3 preempted at the 90s drain"
+    )
