@@ -1,0 +1,293 @@
+"""The run directory: layout, writing inputs, and reading back outputs without trusting them.
+
+::
+
+    <runs>/<run_key>/in/                       request.json, Arrow tables, an optional artifact
+    <runs>/<run_key>/launches/<id>/out/        result.json, exit_code, artifact/, forecast.arrow,
+                                               folds/<fold fingerprint>.arrow, runner.log
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow as pa
+
+from peyto.contracts import ArtifactManifest, ForecastOutput
+from peyto.executor.port import ExecutorUnavailable, RunFailed, RunOutcome, RunStatus
+from peyto.registry.port import FetchedArtifact
+from peyto.runner.contract import (
+    ContractError,
+    RunRequest,
+    RunResult,
+    write_json_atomic,
+)
+from peyto.runner.ops import ARTIFACT_DIR
+from peyto.runner.tables import input_fingerprint, read_table, write_tables
+
+__all__ = [
+    "DEFAULT_MAX_OUTPUT_MB",
+    "OOM_EXIT_CODE",
+    "StagedInputs",
+    "launch_dir",
+    "materialize",
+    "max_output_bytes",
+    "new_launch_id",
+    "out_dir",
+    "read_outcome",
+    "run_dir_for",
+    "stage_inputs",
+]
+
+DEFAULT_MAX_OUTPUT_MB = 512
+OOM_EXIT_CODE = 137
+SIGTERM_EXIT_CODE = 143
+MAX_RESULT_BYTES = 1 << 20
+_BYTES_PER_MB = 1 << 20
+_FOLD_KEY = re.compile(r"^[0-9a-f]{64}$")
+_MAX_OUTPUT_ENV = "PEYTO_RUN_MAX_OUTPUT_MB"
+
+
+def max_output_bytes(env: dict[str, str] | None = None) -> int:
+    """The cap on forecast and fold files, from ``PEYTO_RUN_MAX_OUTPUT_MB`` (default 512)."""
+    source = os.environ if env is None else env
+    return int(source.get(_MAX_OUTPUT_ENV) or DEFAULT_MAX_OUTPUT_MB) * _BYTES_PER_MB
+
+
+def new_launch_id() -> str:
+    """A fresh launch id: 16 hex characters."""
+    return secrets.token_hex(8)
+
+
+def run_dir_for(runs_root: Path, run_key: str) -> Path:
+    """``<runs>/<run_key>``."""
+    return runs_root / run_key
+
+
+def launch_dir(run_dir: Path, launch_id: str) -> Path:
+    """``<run_dir>/launches/<launch_id>``."""
+    return run_dir / "launches" / launch_id
+
+
+def out_dir(run_dir: Path, launch_id: str) -> Path:
+    """``<run_dir>/launches/<launch_id>/out``: the one directory a launch writes to."""
+    return launch_dir(run_dir, launch_id) / "out"
+
+
+@dataclass(frozen=True)
+class StagedInputs:
+    """Input tables written to a staging directory, with their fingerprint."""
+
+    root: Path
+    fingerprint: str
+
+
+def _link_or_copy(source: str, target: str) -> str:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+    return target
+
+
+def stage_inputs(
+    runs_root: Path,
+    *,
+    history: pa.Table,
+    future: pa.Table | None = None,
+    static: pa.Table | None = None,
+    artifact: FetchedArtifact | None = None,
+) -> StagedInputs:
+    """Write the inputs of a run to a staging directory and fingerprint them.
+
+    The fingerprint is part of the run key, which names the final directory, so the tables
+    have to exist before the request can be completed. An artifact is linked (or copied).
+    """
+    runs_root.mkdir(parents=True, exist_ok=True)
+    root = runs_root / f".staging-{uuid.uuid4().hex}"
+    inputs = root / "in"
+    inputs.mkdir(parents=True)
+    try:
+        write_tables(inputs, history, future, static)
+        if artifact is not None:
+            shutil.copytree(artifact.path, inputs / "artifact", copy_function=_link_or_copy)
+            write_json_atomic(inputs / "artifact_manifest.json", artifact.manifest.to_json())
+        return StagedInputs(root, input_fingerprint(inputs))
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def materialize(staged: StagedInputs, runs_root: Path, request: RunRequest, launch_id: str) -> Path:
+    """Complete the run directory: ``in/`` with the request, and an empty ``out/`` for the launch.
+
+    If ``<run_key>/in`` already exists (an earlier launch of the same run), its tables are
+    kept and the staged copy is dropped; the request is rewritten atomically.
+
+    Returns:
+        The run directory.
+    """
+    run = run_dir_for(runs_root, request.run_key)
+    run.mkdir(parents=True, exist_ok=True)
+    final_in = run / "in"
+    if final_in.exists():
+        shutil.rmtree(staged.root, ignore_errors=True)
+    else:
+        os.replace(staged.root / "in", final_in)
+        shutil.rmtree(staged.root, ignore_errors=True)
+    write_json_atomic(final_in / "request.json", request.to_json())
+    out_dir(run, launch_id).mkdir(parents=True, exist_ok=True)
+    return run
+
+
+def _invalid(message: str) -> RunFailed:
+    return RunFailed(f"model output invalid: {message}", category="output")
+
+
+def _refuse_symlinks(out: Path) -> None:
+    if out.is_symlink():
+        raise _invalid("out directory is a symlink")
+    for path in out.rglob("*"):
+        if path.is_symlink():
+            raise _invalid(f"symlink {path.relative_to(out)} in output")
+
+
+def _missing_result(status: RunStatus) -> Exception:
+    code = status.exit_code
+    if status.oom or code == OOM_EXIT_CODE:
+        return RunFailed("killed: out of memory", category="oom")
+    if code == SIGTERM_EXIT_CODE:
+        return ExecutorUnavailable("the run was terminated before it wrote a result")
+    return RunFailed(f"runner exited with code {code} and wrote no result", category="runner")
+
+
+_ERROR_PREFIX = {
+    "bad_request": "runner contract mismatch: ",
+    "plugin": "plugin not available in the model environment: ",
+    "output": "model output invalid: ",
+}
+
+
+def _failure(result: RunResult) -> Exception:
+    error = result.error
+    if error is None:
+        return _invalid("an error result without an error")
+    if error.category == "terminated":
+        return ExecutorUnavailable("the run was terminated")
+    if error.category == "timeout":
+        return RunFailed(error.message, category="timeout")
+    prefix = _ERROR_PREFIX.get(error.category)
+    text = f"{prefix}{error.message}" if prefix else f"{error.type}: {error.message}"
+    return RunFailed(text, category=error.category)
+
+
+def _read_result(out: Path, status: RunStatus) -> RunResult:
+    path = out / "result.json"
+    if not path.exists():
+        raise _missing_result(status)
+    if path.stat().st_size > MAX_RESULT_BYTES:
+        raise _invalid("result.json is too large")
+    try:
+        return RunResult.from_json(json.loads(path.read_text("utf-8")))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _invalid("result.json is not valid JSON") from exc
+    except ContractError as exc:
+        raise RunFailed(f"runner contract mismatch: {exc}", category="bad_request") from exc
+
+
+def _forecast_table(path: Path, request: RunRequest) -> pa.Table:
+    try:
+        table = read_table(path)
+        ForecastOutput(table, request.quantiles)
+    except (ContractError, ValueError) as exc:
+        raise _invalid(f"{path.name}: {exc}") from exc
+    return table
+
+
+def _artifact(out: Path, result: RunResult) -> tuple[Path, ArtifactManifest]:
+    if result.artifact_manifest is None:
+        raise _invalid("the result names no artifact")
+    try:
+        manifest = ArtifactManifest.from_json(result.artifact_manifest)
+    except (KeyError, TypeError) as exc:
+        raise _invalid(f"artifact manifest: {exc!r}") from exc
+    directory = out / ARTIFACT_DIR
+    if not directory.is_dir():
+        raise _invalid("the artifact directory is missing")
+    root = directory.resolve()
+    for name in manifest.files.values():
+        target = (directory / name).resolve()
+        if not target.is_relative_to(root) or not target.exists():
+            raise _invalid(f"artifact file {name!r} is missing or outside the artifact")
+    return directory, manifest
+
+
+def _requirements(result: RunResult) -> tuple[str, ...] | None:
+    recorded = result.environment.get("requirements")
+    return None if recorded is None else tuple(str(r) for r in recorded)
+
+
+def _fold_tables(
+    out: Path, request: RunRequest, result: RunResult, budget: list[int]
+) -> tuple[dict[str, pa.Table], tuple[str, ...]]:
+    keys = result.outputs.get("folds")
+    if not isinstance(keys, list) or len(keys) != len(request.folds):
+        raise _invalid(f"expected {len(request.folds)} folds in the result")
+    tables: dict[str, pa.Table] = {}
+    for key in keys:
+        if not isinstance(key, str) or not _FOLD_KEY.match(key):
+            raise _invalid(f"bad fold key {key!r}")
+        path = out / "folds" / f"{key}.arrow"
+        budget[0] -= path.stat().st_size if path.exists() else 0
+        if budget[0] < 0:
+            raise RunFailed("model output too large", category="output")
+        tables[key] = _forecast_table(path, request)
+    return tables, tuple(keys)
+
+
+def read_outcome(
+    run_dir: Path,
+    launch_id: str,
+    status: RunStatus,
+    *,
+    max_bytes: int | None = None,
+) -> RunOutcome:
+    """Read and re-validate what a launch wrote; trust nothing in it.
+
+    ``result.json`` is the source of truth; the exit code only explains a missing result.
+    Forecasts are checked against the request's quantiles, folds against the request's fold
+    count, the artifact against its manifest. Symlinks and oversized outputs are refused.
+
+    Raises:
+        RunFailed: If the run failed or its output is invalid.
+        ExecutorUnavailable: If it ended for a transient reason (terminated without a result).
+    """
+    out = out_dir(run_dir, launch_id)
+    _refuse_symlinks(out)
+    result = _read_result(out, status)
+    if result.status != "ok":
+        raise _failure(result)
+    request = RunRequest.from_json(json.loads((run_dir / "in" / "request.json").read_text("utf-8")))
+    budget = [max_output_bytes() if max_bytes is None else max_bytes]
+    if request.op in ("fit", "fit_incremental"):
+        directory, manifest = _artifact(out, result)
+        return RunOutcome(
+            artifact_dir=directory, artifact=manifest, requirements=_requirements(result)
+        )
+    if request.op == "predict":
+        path = out / "forecast.arrow"
+        budget[0] -= path.stat().st_size if path.exists() else 0
+        if budget[0] < 0:
+            raise RunFailed("model output too large", category="output")
+        return RunOutcome(
+            forecast=ForecastOutput(_forecast_table(path, request), request.quantiles)
+        )
+    tables, order = _fold_tables(out, request, result, budget)
+    return RunOutcome(folds=tables, fold_order=order, folds_reused=result.folds_reused)

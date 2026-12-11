@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
+from peyto.contracts import Forecaster
 from peyto.jobqueue.client import LeaseLost
 from peyto.runner.contract import Op, Role, RunRequest, format_ts
 from peyto.runner.ops import RunOutcome
@@ -205,6 +206,8 @@ class PreparedRun:
         queue: Its queue.
         workspace: The in-memory inputs; set only for the in-process executor.
         check: Called between folds by the in-process executor (the lease keeper's check).
+        plugins: Installed plugin classes the in-process executor runs against (default:
+            discovery).
     """
 
     request: RunRequest
@@ -216,6 +219,7 @@ class PreparedRun:
     queue: str | None = None
     workspace: Workspace | None = None
     check: Callable[[], None] | None = None
+    plugins: Mapping[str, type[Forecaster]] | None = None
 
     @property
     def op(self) -> Op:

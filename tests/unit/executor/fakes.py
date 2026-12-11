@@ -90,3 +90,30 @@ class FakeExecutor:
 RUNNING = RunStatus("running")
 EXITED = RunStatus("exited", exit_code=0)
 GONE = RunStatus("gone")
+
+
+QUANTILES = (0.1, 0.5, 0.9)
+
+
+def make_request(inputs: Any, op: str = "fit", **overrides: Any) -> Any:
+    """A seasonal-naive request for ``inputs`` (a ``ForecastInputs``)."""
+    from peyto.plugins.seasonal_naive import SeasonalNaive
+    from peyto.runner.contract import RunRequest
+
+    fields: dict[str, Any] = {
+        "op": op,
+        "role": "predict" if op == "predict" else "train",
+        "run_key": "c" * 32,
+        "model_identity": "inproc:seasonal_naive",
+        "plugin": "seasonal_naive",
+        "plugin_version": SeasonalNaive.version,
+        "params": {"season_length": 5},
+        "seed": 1,
+        "quantiles": QUANTILES,
+        "origin": inputs.origin,
+        "targets": inputs.targets,
+        "steps_ahead": inputs.steps_ahead,
+        "tz": inputs.tz,
+    }
+    fields.update(overrides)
+    return RunRequest(**fields)
