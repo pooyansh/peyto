@@ -133,6 +133,12 @@ def probe_address(config: DeployConfig) -> str:
 
 
 def _live(config: DeployConfig, root: Path, timeout: float) -> int:
+    if config.target == "aws":
+        print(
+            f"peyto-deploy: no live probes for target {config.target} yet (Task 20)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     import httpx  # only live probes need the HTTP client (deploy extra)
 
     with (
@@ -220,7 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _check(config, root, ns.out, ns.live, ns.timeout)
         args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
         return _compose(config, root, ns.out, args)
-    except (ConfigError, RenderError, StoreError) as exc:
+    except (ConfigError, RenderError, StoreError, ValueError) as exc:
         print(f"peyto-deploy: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except OSError as exc:

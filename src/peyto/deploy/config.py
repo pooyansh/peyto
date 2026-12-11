@@ -8,11 +8,12 @@ into what the target needs.
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 __all__ = [
     "COMPOSE_TARGETS",
@@ -49,6 +50,7 @@ FARGATE_MEMORY = {
 # Values that land in peyto.env: one line, no control characters, no comment marker.
 ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
 EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
+MIN_POSTGRES_MAJOR = 16
 SINGLE_PORT_UNITS = ("api", "serve", "console", "mlflow")  # the dev stack publishes one port each
 
 
@@ -133,10 +135,29 @@ class Aws(_Model):
     certificate_arn: str | None = Field(default=None, pattern=r"^arn:aws[a-z-]*:acm:")
     manage_dns: bool = False  # Route 53 records and the ACM certificate are created by the module
     vpc_cidr: str = "10.40.0.0/16"
+    # RDS engine major (or major.minor). The migrations need 16: --managed grants roles with
+    # INHERIT and SET options.
+    postgres_version: str = Field(default="16", pattern=r"^\d+(\.\d+)?$")
     azs: int = Field(default=2, ge=2, le=3)
     app_db: Database = Database()
     features_db: Database = Database()
     deletion_protection: bool = True
+
+    @field_validator("vpc_cidr")
+    @classmethod
+    def _vpc_cidr_is_an_ipv4_network(cls, value: str) -> str:
+        try:
+            ipaddress.IPv4Network(value, strict=True)
+        except ValueError:
+            raise ValueError("must be an IPv4 network such as 10.40.0.0/16") from None
+        return value
+
+    @field_validator("postgres_version")
+    @classmethod
+    def _postgres_is_16_or_later(cls, value: str) -> str:
+        if int(value.split(".")[0]) < MIN_POSTGRES_MAJOR:
+            raise ValueError(f"must be {MIN_POSTGRES_MAJOR} or later")
+        return value
 
 
 class DeployConfig(_Model):

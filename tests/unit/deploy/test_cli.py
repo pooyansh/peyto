@@ -55,6 +55,30 @@ def test_render_aws_prints_the_tofu_command(
     assert "docker compose" not in printed
 
 
+def test_check_live_on_aws_is_a_usage_error_not_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    config = str(EXAMPLES / "aws.peyto.deploy.yaml")
+    base = ["-c", config, "--root", str(ROOT)]
+    assert cli.main([*base, "render", "--out", str(out)]) == 0
+    capsys.readouterr()
+    assert cli.main([*base, "check", "--out", str(out), "--live"]) == 2
+    assert "no live probes for target aws yet (Task 20)" in capsys.readouterr().err
+
+
+def test_a_value_error_from_a_command_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*_: Any, **__: Any) -> int:
+        raise ValueError("something odd")
+
+    monkeypatch.setattr(cli, "_render", boom)
+    config = str(EXAMPLES / "aws.peyto.deploy.yaml")
+    assert cli.main(["-c", config, "--root", str(ROOT), "render"]) == 2
+    assert "something odd" in capsys.readouterr().err
+
+
 def test_a_bad_file_exits_2_and_names_the_field(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

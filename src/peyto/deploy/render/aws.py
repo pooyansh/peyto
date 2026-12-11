@@ -287,6 +287,7 @@ def render_aws(c: DeployConfig) -> dict[str, str]:
         "domain": c.front_door.host,
         "certificate_arn": c.aws.certificate_arn,
         "manage_dns": c.aws.manage_dns,
+        "postgres_version": c.aws.postgres_version,
         "vpc_cidr": c.aws.vpc_cidr,
         "azs": c.aws.azs,
         "deletion_protection": c.aws.deletion_protection,

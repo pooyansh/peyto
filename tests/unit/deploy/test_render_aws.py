@@ -66,6 +66,10 @@ def test_the_domain_region_and_certificate_reach_the_module() -> None:
     assert tfvars["manage_dns"] is False
 
 
+def test_the_postgres_engine_version_reaches_the_module() -> None:
+    assert _vars()["postgres_version"] == "16"
+
+
 def test_managed_dns_needs_no_certificate_arn() -> None:
     assert CONFIG.aws is not None
     aws = CONFIG.aws.model_copy(update={"certificate_arn": None, "manage_dns": True})
