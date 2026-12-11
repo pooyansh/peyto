@@ -26,8 +26,7 @@ rules:
   # back on every deploy. The alert context says which window to set (peyto.deploy.yaml,
   # services.worker_*.drain_seconds).
   - name: job_durations
-    check: job_durations
-    for: 2
+    check: job_durations   # the check confirms over two scans itself
     severity: warning
 
   - name: deadline_missed

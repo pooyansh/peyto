@@ -469,7 +469,9 @@ runs it reports p50, p95 and the maximum per queue and job kind, plus how many r
 preempted, in `monitoring.data_checks` and in the context of its alert. When a kind's p95 is longer
 than the queue's window it raises a `job_durations` alert such as "worker-exp: train p95 14m12s >
 drain 90s; these jobs are handed back on every deploy". It suggests p95 plus 20 percent, capped at
-what the platform allows. `peyto-deploy check --live` does not report this, since it only makes
+what the platform allows. A kind that was preempted and never finished, or whose longest preempted
+run reached the window, raises it as well, since such jobs have no p95. The alert needs the
+condition on two scans in a row (the scan runs at most every 10 minutes). `peyto-deploy check --live` does not report this, since it only makes
 unauthenticated requests and cannot read the queue. A job that is handed back starts over, because
 backtests do not resume (issue I-39). A container per run for long training is the longer answer
 (I-23, approach C).

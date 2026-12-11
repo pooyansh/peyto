@@ -419,7 +419,8 @@ def test_job_durations_reports_percentiles_per_queue_and_kind(
     )
     pred = insert_job(clean["super"], kind="predict", queue="inference", state="SUCCEEDED")
     _run_row(clean, pred, 1, seconds=2, outcome="SUCCEEDED", ended=NOW - timedelta(hours=1))
-    check = JobDurationsCheck({"experiment": 60}, cap=105)
+    check = JobDurationsCheck({"experiment": 60}, cap=105, refresh=timedelta(0))
+    assert not check.run(clean["monitor"], NOW, [])[0].breached  # one scan does not confirm
     obs = {o.key: o for o in check.run(clean["monitor"], NOW, [])}
     assert set(obs) == {"experiment/train", "inference/predict"}
     train = obs["experiment/train"]
@@ -441,3 +442,27 @@ def test_job_durations_reuses_its_scan_between_refreshes(clean: Db, insert_job: 
     first = check.run(clean["monitor"], NOW, [])
     again = check.run(clean["monitor"], NOW + timedelta(minutes=1), [])
     assert [o.key for o in first] == [o.key for o in again] == ["experiment/train"]
+
+
+def test_job_durations_flags_a_kind_that_is_only_ever_preempted(
+    clean: Db, insert_job: InsertJob
+) -> None:
+    for i in range(3):
+        job = insert_job(clean["super"], kind="train", queue="experiment")
+        _run_row(
+            clean,
+            job,
+            1,
+            seconds=95,
+            outcome="preempted",
+            ended=NOW - timedelta(hours=i + 1),
+            preempted=True,
+        )
+    check = JobDurationsCheck({"experiment": 90}, refresh=timedelta(0))
+    check.run(clean["monitor"], NOW, [])
+    (obs,) = check.run(clean["monitor"], NOW, [])
+    assert obs.key == "experiment/train" and obs.value is None
+    assert obs.breached is True
+    assert obs.details["message"].startswith(
+        "worker-exp: train: 0 finished, 3 preempted at the 90s drain"
+    )

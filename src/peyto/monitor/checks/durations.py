@@ -4,7 +4,13 @@ Over the last 7 days of finished runs it reports p50, p95 and max of the runs th
 (a preempted, deferred or lease-expired run is cut short, so its length says nothing about the
 job), plus how many runs were preempted. When the worker's drain window is known and the p95 is
 longer, the observation breaches and says what window to set: p95 plus 20 %, capped at what the
-platform allows.
+platform allows. A kind that was preempted and never finished, or whose longest preempted run
+reached the window, breaches too: its p95 does not exist or is biased low, because the runs that
+matter never complete.
+
+A condition must hold on two consecutive scans (real queries, not the cached repeats between
+refreshes) before ``breached`` is set, so the rule needs no ``for``: the rule engine counts
+cycles, and cycles between two scans repeat the same cached answer.
 
 ``peyto-deploy check --live`` only probes unauthenticated URLs and cannot read the queue, so
 this recommendation lives in the monitor's report (alert context and ``monitoring.data_checks``).
@@ -50,7 +56,8 @@ SELECT j.queue, j.kind,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY secs) FILTER (WHERE r.outcome = 'SUCCEEDED'),
        percentile_cont(0.95) WITHIN GROUP (ORDER BY secs) FILTER (WHERE r.outcome = 'SUCCEEDED'),
        max(secs) FILTER (WHERE r.outcome = 'SUCCEEDED'),
-       count(*) FILTER (WHERE r.preempted) AS preemptions
+       count(*) FILTER (WHERE r.preempted) AS preemptions,
+       max(secs) FILTER (WHERE r.preempted) AS max_preempted
   FROM (SELECT r.*, extract(epoch FROM r.finished_at - r.started_at)::float8 AS secs
           FROM core.runs r WHERE r.finished_at > %s) r
   JOIN core.jobs j ON j.id = r.job_id
@@ -71,6 +78,7 @@ class DurationStats:
     p95: float | None
     max: float | None
     preemptions: int
+    max_preempted: float | None = None  # longest runtime of a preempted run
 
 
 def format_duration(seconds: float) -> str:
@@ -90,8 +98,46 @@ def recommend_drain(p95: float, cap: int | None) -> int:
     return wanted if cap is None else min(wanted, cap)
 
 
-def observation_for(stats: DurationStats, *, drain: int | None, cap: int | None) -> Observation:
-    """The observation of one (queue, kind): breached when p95 outlasts the drain window."""
+def _message(stats: DurationStats, drain: int | None, cap: int | None) -> str | None:
+    """Why this kind is handed back on deploys, or None when it is not."""
+    worker = WORKER_OF[stats.queue]
+    at = "" if drain is None else f" at the {drain}s drain"
+    if stats.p95 is not None and drain is not None and stats.p95 > drain:
+        suggestion = recommend_drain(stats.p95, cap)
+        note = " (the platform maximum)" if cap is not None and suggestion == cap else ""
+        return (
+            f"{worker}: {stats.kind} p95 {format_duration(stats.p95)} > drain {drain}s; these "
+            f"jobs are handed back on every deploy (see I-39 and I-23). "
+            f"Suggested drain_seconds: {suggestion}{note}"
+        )
+    longest = stats.max_preempted
+    if stats.preemptions > 0 and stats.n == 0:
+        text = (
+            f"{worker}: {stats.kind}: 0 finished, {stats.preemptions} preempted{at}; jobs run "
+            "longer than the window (see I-39, I-23)"
+        )
+    elif stats.preemptions > 0 and drain is not None and longest is not None and longest >= drain:
+        text = (
+            f"{worker}: {stats.kind}: {stats.preemptions} preempted, the longest ran "
+            f"{format_duration(longest)},{at}; jobs run longer than the window (see I-39, I-23)"
+        )
+    else:
+        return None
+    if longest is not None:
+        suggestion = recommend_drain(longest, cap)
+        if drain is None or suggestion > drain:
+            text += f". Suggested drain_seconds: {suggestion}"
+    return text
+
+
+def observation_for(
+    stats: DurationStats, *, drain: int | None, cap: int | None, confirmed: bool = True
+) -> Observation:
+    """The observation of one (queue, kind).
+
+    ``breached`` needs a reason (p95 over the window, or preemptions of runs that reached it)
+    and ``confirmed``: the caller has seen the reason on the previous scan too.
+    """
     details: dict[str, Any] = {
         "queue": stats.queue,
         "kind": stats.kind,
@@ -100,23 +146,21 @@ def observation_for(stats: DurationStats, *, drain: int | None, cap: int | None)
         "p95_s": stats.p95,
         "max_s": stats.max,
         "preemptions": stats.preemptions,
+        "max_preempted_s": stats.max_preempted,
         "window_days": WINDOW.days,
         "drain_seconds": drain,
     }
-    breached = False
     if stats.p95 is not None:
-        suggestion = recommend_drain(stats.p95, cap)
-        details["recommended_drain_seconds"] = suggestion
-        if drain is not None and stats.p95 > drain:
-            breached = True
-            note = " (the platform maximum)" if cap is not None and suggestion == cap else ""
-            details["message"] = (
-                f"{WORKER_OF[stats.queue]}: {stats.kind} p95 {format_duration(stats.p95)} > "
-                f"drain {drain}s; these jobs are handed back on every deploy "
-                f"(see I-39 and I-23). Suggested drain_seconds: {suggestion}{note}"
-            )
+        details["recommended_drain_seconds"] = recommend_drain(stats.p95, cap)
+    message = _message(stats, drain, cap)
+    if message is not None:
+        details["message"] = message
     return Observation(
-        "job_durations", f"{stats.queue}/{stats.kind}", stats.p95, breached, details=details
+        "job_durations",
+        f"{stats.queue}/{stats.kind}",
+        stats.p95,
+        message is not None and confirmed,
+        details=details,
     )
 
 
@@ -143,6 +187,7 @@ class JobDurationsCheck:
         self._refresh = refresh
         self._at: datetime | None = None
         self._last: list[Observation] = []
+        self._suspect: set[str] = set()  # keys that had a reason on the previous scan
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> JobDurationsCheck:
@@ -162,9 +207,22 @@ class JobDurationsCheck:
         if self._at is not None and now - self._at < self._refresh:
             return list(self._last)
         rows = conn.execute(_SQL, (now - WINDOW,)).fetchall()
-        self._last = [
-            observation_for(DurationStats(*row), drain=self.drain.get(row[0]), cap=self.cap)
-            for row in rows
-        ]
+        previous, self._suspect = self._suspect, set()
+        self._last = []
+        for row in rows:
+            first = observation_for(
+                DurationStats(*row), drain=self.drain.get(row[0]), cap=self.cap, confirmed=False
+            )
+            if "message" in first.details:
+                self._suspect.add(first.key)
+            confirmed = first.key in previous
+            self._last.append(
+                observation_for(
+                    DurationStats(*row),
+                    drain=self.drain.get(row[0]),
+                    cap=self.cap,
+                    confirmed=confirmed,
+                )
+            )
         self._at = now
         return list(self._last)
