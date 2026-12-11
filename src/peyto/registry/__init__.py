@@ -5,6 +5,14 @@
 
 from typing import TYPE_CHECKING, Any
 
+from peyto.registry.depcheck import (
+    DependencyCheckFailed,
+    DependencyMismatch,
+    DepsPolicy,
+    check_dependencies,
+    deps_policy_from_env,
+    load_checked,
+)
 from peyto.registry.filesystem import FilesystemRegistry
 from peyto.registry.loader import LoadedModel, PluginNotInstalled, load_forecaster, runnable
 from peyto.registry.port import (
@@ -28,6 +36,9 @@ if TYPE_CHECKING:
 __all__ = [
     "ALIAS_CHALLENGER",
     "ALIAS_CHAMPION",
+    "DependencyCheckFailed",
+    "DependencyMismatch",
+    "DepsPolicy",
     "FilesystemRegistry",
     "LoadedModel",
     "MlflowRegistry",
@@ -41,7 +52,10 @@ __all__ = [
     "RegistrySettings",
     "VersionNotFound",
     "build_registry",
+    "check_dependencies",
     "check_registry_settings",
+    "deps_policy_from_env",
+    "load_checked",
     "load_forecaster",
     "runnable",
     "validate_alias",

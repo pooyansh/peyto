@@ -20,6 +20,7 @@ from psycopg_pool import ConnectionPool
 
 from peyto.contracts import Forecaster
 from peyto.promotion.service import ALIAS_PREVIOUS
+from peyto.registry import DependencyCheckFailed, DependencyMismatch, DepsPolicy, load_checked
 from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
 from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
@@ -123,11 +124,15 @@ class VersionNotServed(LookupError):
         super().__init__(f"spec {spec!r}: {what}; allowed versions: {list(allowed)}")
 
 
-def registry_loader(registry: ModelRegistry) -> ModelLoader:
-    """Loader that restores a version through the registry (model name = spec name)."""
+def registry_loader(registry: ModelRegistry, deps_policy: DepsPolicy = "warn") -> ModelLoader:
+    """Loader that restores a version through the registry (model name = spec name).
+
+    Under ``deps_policy="refuse"`` a version whose plugin dependencies drifted from the
+    registered ones raises ``DependencyMismatch``, so it is not served.
+    """
 
     def load(spec: str, version: int) -> LoadedModel:
-        loaded = registry.load(spec, version)
+        loaded = load_checked(registry, spec, version, deps_policy)
         return LoadedModel(
             version=version,
             model=loaded.forecaster,
@@ -174,6 +179,7 @@ class ModelCache:
         self._preload = dict(preload or {})
         self._snapshot: _Snapshot = MappingProxyType({})
         self._refreshed = False
+        self._refused: set[tuple[str, str]] = set()
         self._listed = False
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
@@ -272,6 +278,9 @@ class ModelCache:
             if champion is None:
                 raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
             models = {champion: self._load(spec, champion, loaded)}
+        except (DependencyMismatch, DependencyCheckFailed) as exc:
+            self._log_refused(spec, exc)
+            return old
         except Exception:
             logger.exception("refresh of spec %r failed; keeping previous state", spec)
             return old
@@ -280,9 +289,18 @@ class ModelCache:
                 continue
             try:
                 models[version] = self._load(spec, version, loaded)
+            except (DependencyMismatch, DependencyCheckFailed) as exc:
+                self._log_refused(spec, exc)
             except Exception:
                 logger.exception("cannot load version %s of spec %r; skipping it", version, spec)
         return _SpecState(served, champion, MappingProxyType(models))
+
+    def _log_refused(self, spec: str, exc: Exception) -> None:
+        """One warning (no traceback) per refused version, not one per refresh tick."""
+        key = (spec, str(exc))
+        if key not in self._refused:
+            self._refused.add(key)
+            logger.warning("spec %r: %s; not served", spec, exc)
 
     def _load(self, spec: str, version: int, loaded: Mapping[int, LoadedModel]) -> LoadedModel:
         held = loaded.get(version)

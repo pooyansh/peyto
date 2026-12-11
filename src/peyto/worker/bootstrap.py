@@ -14,7 +14,7 @@ import psycopg
 from peyto.features.port import FeatureSource
 from peyto.lineage import LineageEmitter, emitter_from_env
 from peyto.monitor import MetricsSink
-from peyto.registry import ModelRegistry
+from peyto.registry import DepsPolicy, ModelRegistry
 from peyto.worker.context import WorkerContext
 from peyto.worker.lineage import sink_failure_hook
 
@@ -53,6 +53,7 @@ def build_context(
     registry: ModelRegistry,
     image_tag: str | None,
     sink: MetricsSink | None = None,
+    deps_policy: DepsPolicy = "warn",
     lineage: LineageEmitter | None = None,
     workdir_prefix: str = "peyto-worker-",
 ) -> WorkerContext:
@@ -84,5 +85,6 @@ def build_context(
         workdir=workdir,
         worker_id=os.environ.get("PEYTO_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         sink=sink,
+        deps_policy=deps_policy,
         lineage=lineage,
     )

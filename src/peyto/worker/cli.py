@@ -27,7 +27,8 @@ EXIT_BAD_CONFIG = 2
 def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     connect = connector(require("PEYTO_APP_DSN"))
     try:
-        registry = build_registry(RegistrySettings.from_env())
+        settings = RegistrySettings.from_env()
+        registry = build_registry(settings)
         features = build_feature_source()  # probes the database: bad config exits 2
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
@@ -38,6 +39,7 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
         features=features,
         registry=registry,
         image_tag=image_tag,
+        deps_policy=settings.deps_check,
         sink=PostgresSink(connect) if queue == "monitoring" else None,
     )
 
