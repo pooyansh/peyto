@@ -227,7 +227,7 @@ def reset_dead_jobs(cur: psycopg.Cursor[Any], job_ids: Sequence[UUID]) -> list[U
     """
     cur.execute(
         "UPDATE core.jobs"
-        " SET state = 'PENDING', attempt_base = attempts, deferrals = 0,"
+        " SET state = 'PENDING', attempt_base = attempts, deferrals = 0, preemptions = 0,"
         "     error = NULL, worker_id = NULL, heartbeat_at = NULL, not_before = NULL,"
         "     started_at = NULL, finished_at = NULL"
         " WHERE id = ANY(%s) AND state IN ('FAILED', 'CANCELLED', 'UPSTREAM_FAILED')"
