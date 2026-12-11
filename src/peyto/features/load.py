@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pyarrow as pa
@@ -51,16 +51,29 @@ def _is_uri(source: str | Path) -> bool:
     return isinstance(source, str) and URI_MARK in source
 
 
+def _redacted(source: str | Path) -> tuple[str, str]:
+    """``source`` for messages, without ``user:pass@``, and the userinfo that was removed."""
+    text = str(source)
+    if not _is_uri(source):
+        return text, ""
+    parts = urlsplit(text)
+    userinfo, at, host = parts.netloc.rpartition("@")
+    if not at:
+        return text, ""
+    return urlunsplit(parts._replace(netloc=host)), userinfo
+
+
 def _read_table(source: str | Path) -> pa.Table:
     """Read a ``.parquet`` or ``.csv`` file from a local path or a URI such as ``s3://b/k``.
 
     A URI goes through pyarrow's filesystems; on ECS the S3 one takes the task role's
     credentials and ``AWS_DEFAULT_REGION`` from the environment.
     """
-    name = urlparse(str(source)).path if _is_uri(source) else str(source)
+    name = urlsplit(str(source)).path if _is_uri(source) else str(source)
     suffix = Path(name).suffix.lower()
+    shown, userinfo = _redacted(source)
     if suffix not in (".parquet", ".csv"):
-        raise ObservationFileError(f"{source}: expected a .parquet or .csv file")
+        raise ObservationFileError(f"{shown}: expected a .parquet or .csv file")
     try:
         if _is_uri(source):
             filesystem, path = pafs.FileSystem.from_uri(str(source))
@@ -73,7 +86,10 @@ def _read_table(source: str | Path) -> pa.Table:
         with filesystem.open_input_file(path) as handle:
             return pacsv.read_csv(cast(Any, handle))  # NativeFile is file-like
     except (OSError, pa.ArrowException) as exc:
-        raise ObservationFileError(f"cannot read {source}: {exc}") from exc
+        reason = str(exc).replace(str(source), shown)
+        if userinfo:
+            reason = reason.replace(userinfo, "***")
+        raise ObservationFileError(f"cannot read {shown}: {reason}") from None
 
 
 def _timestamps(table: pa.Table, name: str) -> pa.ChunkedArray[Any]:

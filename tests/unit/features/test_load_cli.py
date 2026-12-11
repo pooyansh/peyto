@@ -227,3 +227,51 @@ def test_an_unknown_uri_scheme_is_a_file_error() -> None:
 def test_a_uri_with_another_suffix_is_refused() -> None:
     with pytest.raises(ObservationFileError, match=r"expected a \.parquet or \.csv"):
         read_observation_file("s3://bucket/ingest/obs.json", LOADED)
+
+
+SECRET_URI = "s3://AKEYID:ASECRETVALUE@bucket/x.parquet"  # test-only, obviously fake
+
+
+def _refuse_every_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make opening a URI fail like pyarrow does, quoting the URI (and never touch a network)."""
+    from types import SimpleNamespace
+
+    from peyto.features import load
+
+    def refuse(uri: str) -> Any:
+        raise OSError(f"cannot open {uri}")
+
+    fake = SimpleNamespace(FileSystem=SimpleNamespace(from_uri=refuse))
+    monkeypatch.setattr(load, "pafs", fake)
+
+
+def _assert_no_credentials(text: str) -> None:
+    assert "AKEYID" not in text and "ASECRETVALUE" not in text
+
+
+def test_credentials_in_a_uri_stay_out_of_a_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _refuse_every_uri(monkeypatch)
+    with pytest.raises(ObservationFileError, match="cannot read") as caught:
+        read_observation_file(SECRET_URI, LOADED)
+    _assert_no_credentials(str(caught.value))
+    assert "s3://bucket/x.parquet" in str(caught.value)
+
+
+def test_credentials_in_a_uri_stay_out_of_a_suffix_error() -> None:
+    with pytest.raises(ObservationFileError) as caught:
+        read_observation_file("s3://AKEYID:ASECRETVALUE@bucket/x.json", LOADED)
+    _assert_no_credentials(str(caught.value))
+
+
+def test_credentials_in_a_uri_stay_out_of_the_command_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _refuse_every_uri(monkeypatch)
+    monkeypatch.setenv("PEYTO_FEATURES_LOADER_DSN", "host=x")
+    code = main(
+        ["--dataset", "d", "--file", SECRET_URI, "--loaded-at", "2026-12-10"],
+        connect=lambda dsn: FakeConn(),  # type: ignore[arg-type,return-value]
+    )
+    assert code == 2
+    captured = capsys.readouterr()
+    _assert_no_credentials(captured.out + captured.err)
