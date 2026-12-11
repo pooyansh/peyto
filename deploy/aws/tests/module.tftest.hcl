@@ -23,6 +23,45 @@ mock_provider "aws" {
   }
   # The ARN of a secret is left to the mock (a distinct random string per secret), so an
   # assertion that one unit does not see another unit's secret can fail.
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "123456789012" }
+  }
+  mock_resource "aws_lb" {
+    defaults = {
+      arn      = "arn:aws:elasticloadbalancing:ca-central-1:123456789012:loadbalancer/app/prod-alb/0000"
+      dns_name = "prod-alb-0000.ca-central-1.elb.amazonaws.com"
+      zone_id  = "ZALBZONE0000"
+    }
+  }
+  mock_resource "aws_lb_listener" {
+    defaults = { arn = "arn:aws:elasticloadbalancing:ca-central-1:123456789012:listener/app/prod-alb/0000/1111" }
+  }
+  mock_resource "aws_lb_target_group" {
+    defaults = { arn = "arn:aws:elasticloadbalancing:ca-central-1:123456789012:targetgroup/prod-x/0000" }
+  }
+  mock_resource "aws_cognito_user_pool" {
+    defaults = {
+      id  = "ca-central-1_AbCdEfGhI"
+      arn = "arn:aws:cognito-idp:ca-central-1:123456789012:userpool/ca-central-1_AbCdEfGhI"
+    }
+  }
+  mock_resource "aws_acm_certificate" {
+    defaults = {
+      arn = "arn:aws:acm:ca-central-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+      domain_validation_options = [{
+        domain_name           = "peyto.example.com"
+        resource_record_name  = "_abc.peyto.example.com."
+        resource_record_type  = "CNAME"
+        resource_record_value = "_def.acm-validations.aws."
+      }]
+    }
+  }
+  mock_resource "aws_route53_zone" {
+    defaults = {
+      zone_id      = "ZDOMAIN0000"
+      name_servers = ["ns-1.example.net", "ns-2.example.org"]
+    }
+  }
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
   }
@@ -401,6 +440,10 @@ run "updates_are_gradual_and_roll_back" {
     error_message = "load-balanced services start the new task before they stop the old one"
   }
   assert {
+    condition     = alltrue([for k, u in var.services : u.route == null || aws_ecs_service.unit[k].health_check_grace_period_seconds == 60])
+    error_message = "a new load-balanced task has 60 seconds before the ALB health check counts"
+  }
+  assert {
     condition     = alltrue([for k, s in aws_ecs_service.unit : s.deployment_minimum_healthy_percent == 100 && s.deployment_maximum_percent == 200])
     error_message = "every service rolls 100 to 200 percent (duplicate scheduler enqueues collapse on API idempotency keys)"
   }
@@ -468,4 +511,160 @@ run "roles_are_assumed_by_ecs_tasks_only" {
     condition     = alltrue([for k, r in merge(aws_iam_role.execution, aws_iam_role.task) : jsondecode(r.assume_role_policy).Statement[0].Principal.Service == "ecs-tasks.amazonaws.com"])
     error_message = "only ECS tasks assume these roles"
   }
+}
+
+run "routes_match_the_rehearsal" {
+  command = apply
+
+  assert {
+    condition     = one(one(aws_lb_listener_rule.route["serve"].condition).path_pattern).values == toset(["/v1/online/*"])
+    error_message = "serve answers /v1/online/*"
+  }
+  assert {
+    condition     = one(one(aws_lb_listener_rule.route["api"].condition).path_pattern).values == toset(["/v1/*", "/healthz", "/docs", "/redoc", "/openapi.json"])
+    error_message = "api answers /v1/* and its docs"
+  }
+  assert {
+    condition     = one(one(aws_lb_listener_rule.route["mlflow"].condition).path_pattern).values == toset(["/mlflow", "/mlflow/*"])
+    error_message = "mlflow answers under /mlflow"
+  }
+  assert {
+    condition     = aws_lb_listener_rule.route["serve"].priority < aws_lb_listener_rule.route["api"].priority
+    error_message = "the more specific serve rule wins over /v1/*"
+  }
+  assert {
+    condition     = aws_lb_listener_rule.route["console"].priority > aws_lb_listener_rule.route["mlflow"].priority && aws_lb_listener_rule.route["mlflow"].priority > aws_lb_listener_rule.route["api"].priority
+    error_message = "the catch-all console rule is last"
+  }
+  assert {
+    condition     = alltrue([for k, u in local.routed_services : one(aws_ecs_service.unit[k].load_balancer).container_name == k && one(aws_ecs_service.unit[k].load_balancer).container_port == u.port])
+    error_message = "each routed service registers its own container and port"
+  }
+  assert {
+    condition     = alltrue([for k, tg in aws_lb_target_group.unit : tg.target_type == "ip" && tg.port == var.services[k].port && one(tg.health_check).path == var.services[k].health_path && tg.deregistration_delay == "30"])
+    error_message = "target groups use the service port and health path"
+  }
+}
+
+run "people_sign_in_machines_use_keys" {
+  command = apply
+
+  assert {
+    condition     = alltrue([for k in ["console", "mlflow"] : aws_lb_listener_rule.route[k].action[0].type == "authenticate-cognito" && aws_lb_listener_rule.route[k].action[1].type == "forward"])
+    error_message = "console and MLflow need a Cognito sign-in before the forward"
+  }
+  assert {
+    condition     = alltrue([for k in ["api", "serve"] : length(aws_lb_listener_rule.route[k].action) == 1 && aws_lb_listener_rule.route[k].action[0].type == "forward"])
+    error_message = "api and serve keep API keys and no SSO"
+  }
+  assert {
+    condition     = aws_lb.main.drop_invalid_header_fields && aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-2021-06" && aws_lb_listener.https.port == 443
+    error_message = "TLS 1.2+ and no invalid headers"
+  }
+  assert {
+    condition     = one(aws_lb_listener.http.default_action).type == "redirect" && one(one(aws_lb_listener.http.default_action).redirect).status_code == "HTTP_301"
+    error_message = "plain HTTP redirects to HTTPS"
+  }
+  assert {
+    condition     = one(aws_lb_listener.https.default_action).type == "fixed-response"
+    error_message = "unknown paths get the fixed 404, never a service"
+  }
+  assert {
+    condition     = one(aws_cognito_user_pool.main.admin_create_user_config).allow_admin_create_user_only
+    error_message = "no self sign-up"
+  }
+  assert {
+    condition     = aws_cognito_user_pool.main.deletion_protection == "ACTIVE" && one(aws_cognito_user_pool.main.password_policy).minimum_length >= 12
+    error_message = "the user pool is protected and wants 12+ character passwords"
+  }
+  assert {
+    condition     = aws_cognito_user_pool_client.alb.allowed_oauth_flows_user_pool_client && aws_cognito_user_pool_client.alb.allowed_oauth_flows == toset(["code"]) && aws_cognito_user_pool_client.alb.generate_secret
+    error_message = "the ALB client may use the code flow (without the flag Cognito refuses the authorize call)"
+  }
+  assert {
+    condition     = aws_cognito_user_pool_client.alb.callback_urls == toset(["https://${var.domain}/oauth2/idpresponse"])
+    error_message = "the callback is the ALB's idpresponse on the domain"
+  }
+  assert {
+    condition     = toset(keys(aws_cognito_user_group.role)) == toset(["peyto-viewer", "peyto-approver", "peyto-admin"])
+    error_message = "one Cognito group per console role"
+  }
+}
+
+run "the_console_gets_the_alb_and_the_user_pool" {
+  command = apply
+
+  assert {
+    condition     = contains([for e in jsondecode(aws_ecs_task_definition.unit["console"].container_definitions)[0].environment : "${e.name}=${e.value}"], "PEYTO_CONSOLE_ALB_ARN=${aws_lb.main.arn}")
+    error_message = "the console verifies the ALB-signed identity against this ALB"
+  }
+  assert {
+    condition     = contains([for e in jsondecode(aws_ecs_task_definition.unit["console"].container_definitions)[0].environment : "${e.name}=${e.value}"], "PEYTO_CONSOLE_COGNITO_ISSUER=https://cognito-idp.${var.region}.amazonaws.com/${aws_cognito_user_pool.main.id}")
+    error_message = "the access token issuer is the user pool"
+  }
+  assert {
+    condition     = contains([for e in jsondecode(aws_ecs_task_definition.unit["console"].container_definitions)[0].environment : "${e.name}=${e.value}"], "PEYTO_CONSOLE_COGNITO_CLIENT_ID=${aws_cognito_user_pool_client.alb.id}")
+    error_message = "the access token client is the ALB client"
+  }
+  assert {
+    condition     = !contains([for e in jsondecode(aws_ecs_task_definition.unit["console"].container_definitions)[0].environment : e.name], "PEYTO_CONSOLE_DEFAULT_ROLE")
+    error_message = "still no default role"
+  }
+  assert {
+    condition = alltrue([for k, td in aws_ecs_task_definition.unit : alltrue(concat(
+      [for e in jsondecode(td.container_definitions)[0].environment : !can(regex("\\{[a-z_]+\\}", e.value))],
+      [for c in jsondecode(td.container_definitions)[0].command : !can(regex("\\{[a-z_]+\\}", c))],
+    ))])
+    error_message = "no {placeholder} is left unsubstituted in any unit"
+  }
+}
+
+run "dns_is_the_users_when_manage_dns_is_off" {
+  command = apply
+
+  assert {
+    condition     = length(aws_route53_zone.main) == 0 && length(aws_acm_certificate.main) == 0 && length(aws_route53_record.alb) == 0 && length(aws_route53_record.cert_validation) == 0
+    error_message = "manage_dns = false creates no Route 53 or ACM resource"
+  }
+  assert {
+    condition     = aws_lb_listener.https.certificate_arn == var.certificate_arn
+    error_message = "the listener uses the certificate the user supplied"
+  }
+}
+
+run "manage_dns_creates_the_zone_certificate_and_alias" {
+  command = apply
+  variables {
+    manage_dns      = true
+    certificate_arn = null
+  }
+
+  assert {
+    condition     = aws_route53_zone.main[0].name == var.domain && aws_acm_certificate.main[0].domain_name == var.domain && aws_acm_certificate.main[0].validation_method == "DNS"
+    error_message = "a zone and a DNS-validated certificate for the domain"
+  }
+  assert {
+    condition     = aws_route53_record.alb[0].name == var.domain && aws_route53_record.alb[0].type == "A" && one(aws_route53_record.alb[0].alias).name == aws_lb.main.dns_name
+    error_message = "the domain is an alias to the ALB"
+  }
+  assert {
+    condition     = aws_route53_record.cert_validation[0].zone_id == aws_route53_zone.main[0].zone_id
+    error_message = "the certificate is validated in the zone"
+  }
+  assert {
+    condition     = aws_lb_listener.https.certificate_arn == aws_acm_certificate_validation.main[0].certificate_arn
+    error_message = "the listener waits for the validated certificate"
+  }
+  assert {
+    condition     = aws_acm_certificate_validation.main[0].certificate_arn == aws_acm_certificate.main[0].arn
+    error_message = "the validation is for the requested certificate"
+  }
+}
+
+run "without_manage_dns_a_certificate_is_required" {
+  command = plan
+  variables {
+    certificate_arn = null
+  }
+  expect_failures = [var.certificate_arn]
 }

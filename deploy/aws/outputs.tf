@@ -63,3 +63,23 @@ output "run_task_network" {
     }
   })
 }
+
+output "alb_dns_name" {
+  description = "Point a CNAME of the domain here (unless manage_dns)."
+  value       = aws_lb.main.dns_name
+}
+
+output "cognito_user_pool_id" {
+  description = "Create users here (aws cognito-idp admin-create-user)."
+  value       = aws_cognito_user_pool.main.id
+}
+
+output "login_domain" {
+  description = "Hosted sign-in domain of the user pool."
+  value       = "${aws_cognito_user_pool_domain.main.domain}.auth.${var.region}.amazoncognito.com"
+}
+
+output "dns_name_servers" {
+  description = "With manage_dns, delegate the domain to these name servers."
+  value       = one(aws_route53_zone.main[*].name_servers)
+}

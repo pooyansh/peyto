@@ -9,9 +9,12 @@ locals {
   # Values known only after apply, substituted into {name} placeholders of the rendered
   # environment and commands. Unknown names stay as they are.
   placeholders = {
-    app_db_host      = aws_db_instance.app.address
-    features_db_host = aws_db_instance.features.address
-    artifacts_bucket = aws_s3_bucket.artifacts.bucket
+    app_db_host       = aws_db_instance.app.address
+    features_db_host  = aws_db_instance.features.address
+    artifacts_bucket  = aws_s3_bucket.artifacts.bucket
+    alb_arn           = aws_lb.main.arn
+    cognito_issuer    = local.cognito_issuer
+    cognito_client_id = aws_cognito_user_pool_client.alb.id
   }
 
   resolved = {
@@ -106,6 +109,8 @@ resource "aws_ecs_service" "unit" {
   deployment_minimum_healthy_percent = var.rollout.minimum_healthy_percent
   deployment_maximum_percent         = var.rollout.maximum_percent
   enable_execute_command             = false
+  # A new task has this long before the ALB health check counts against it.
+  health_check_grace_period_seconds = each.value.route == null ? null : var.rollout.health_check_grace_period_seconds
 
   network_configuration {
     subnets          = aws_subnet.private[*].id
@@ -127,6 +132,18 @@ resource "aws_ecs_service" "unit" {
       }
     }
   }
+
+  dynamic "load_balancer" {
+    for_each = each.value.route == null ? [] : [each.value]
+    content {
+      target_group_arn = aws_lb_target_group.unit[each.key].arn
+      container_name   = each.key
+      container_port   = load_balancer.value.port
+    }
+  }
+
+  # The target group must be attached to a listener before a service registers with it.
+  depends_on = [aws_lb_listener_rule.route]
 
   deployment_circuit_breaker {
     enable   = true
