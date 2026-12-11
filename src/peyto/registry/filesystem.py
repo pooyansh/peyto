@@ -18,9 +18,11 @@ from peyto.registry.deps import write_requirements_file
 from peyto.registry.loader import LoadedModel, load_forecaster
 from peyto.registry.port import (
     ALIAS_CHALLENGER,
+    FetchedArtifact,
     ModelVersion,
     RegistrationManifest,
     VersionNotFound,
+    artifact_id_for,
     validate_alias,
     validate_model_name,
 )
@@ -222,6 +224,20 @@ class FilesystemRegistry:
         if not numbers:
             raise VersionNotFound(f"unknown model {name!r}")
         return tuple(self.get_version(name, n) for n in numbers)
+
+    def fetch_artifact(self, name: str, version: int) -> FetchedArtifact:
+        """The version's ``model/`` directory (read-only use) and its manifest.
+
+        Raises:
+            VersionNotFound: If unknown.
+        """
+        directory = self._require(name, version)
+        artifact = _artifact_from_json(_read_json(directory / _ARTIFACT))
+        return FetchedArtifact(
+            path=directory / _MODEL,
+            manifest=artifact,
+            artifact_id=artifact_id_for(name, version, artifact),
+        )
 
     def load(
         self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None

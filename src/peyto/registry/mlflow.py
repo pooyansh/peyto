@@ -30,9 +30,11 @@ from peyto.registry.filesystem import _artifact_from_json, _artifact_to_json
 from peyto.registry.loader import LoadedModel, load_forecaster
 from peyto.registry.port import (
     ALIAS_CHALLENGER,
+    FetchedArtifact,
     ModelVersion,
     RegistrationManifest,
     VersionNotFound,
+    artifact_id_for,
     validate_alias,
     validate_model_name,
 )
@@ -72,12 +74,14 @@ class MlflowRegistry:
         self._key_locks: dict[tuple[str, int], threading.Lock] = {}
         self._page_size = _SEARCH_PAGE_SIZE
         self._cache: dict[tuple[str, int], LoadedModel] = {}
+        self._fetched: dict[tuple[str, int], FetchedArtifact] = {}
         self._cache_dir = Path(tempfile.mkdtemp(prefix="peyto-mlflow-"))
 
     def close(self) -> None:
         """Drop the model cache and remove the download directory."""
         with self._cache_lock:
             self._cache.clear()
+            self._fetched.clear()
             self._key_locks.clear()
         shutil.rmtree(self._cache_dir, ignore_errors=True)
 
@@ -340,6 +344,28 @@ class MlflowRegistry:
             raise VersionNotFound(f"unknown model {name!r}")
         return tuple(self._to_version(mv, aliases) for mv in sorted(found, key=_number))
 
+    def fetch_artifact(self, name: str, version: int) -> FetchedArtifact:
+        """Download the version's artifact files into the cache directory (cached).
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        key = (name, version)
+        with self._cache_lock:
+            cached = self._fetched.get(key)
+            if cached is not None:
+                return cached
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._cache_lock:
+                cached = self._fetched.get(key)
+            if cached is not None:
+                return cached
+            fetched = self._download(name, version)
+            with self._cache_lock:
+                self._fetched[key] = fetched
+            return fetched
+
     def load(
         self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
     ) -> LoadedModel:
@@ -349,21 +375,29 @@ class MlflowRegistry:
             cached = self._cache.get(key)
             if cached is not None:
                 return cached
+        fetched = self.fetch_artifact(name, version)
+        with self._cache_lock:
             key_lock = self._key_locks.setdefault(key, threading.Lock())
         with key_lock:
             with self._cache_lock:
                 cached = self._cache.get(key)
             if cached is not None:
                 return cached
-            loaded = self._download_and_load(name, version, plugins)
+            info = self.get_version(name, version)
+            forecaster = load_forecaster(
+                str(fetched.path),
+                fetched.manifest,
+                image_tag=info.tags.get("image_tag"),
+                plugins=plugins,
+            )
+            loaded = LoadedModel(
+                name=name, version=version, artifact=fetched.manifest, forecaster=forecaster
+            )
             with self._cache_lock:
                 self._cache[key] = loaded
             return loaded
 
-    def _download_and_load(
-        self, name: str, version: int, plugins: Mapping[str, type[Any]] | None
-    ) -> LoadedModel:
-        info = self.get_version(name, version)
+    def _download(self, name: str, version: int) -> FetchedArtifact:
         mv = self._get_mv(name, version)
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         dest = Path(tempfile.mkdtemp(dir=self._cache_dir, prefix=f"{version}-"))
@@ -371,16 +405,14 @@ class MlflowRegistry:
             local = Path(self._client.download_artifacts(mv.run_id, _MODEL_PATH, str(dest)))
             data = json.loads((local / "artifacts" / "artifact_manifest.json").read_text("utf-8"))
             artifact = _artifact_from_json(data)
-            forecaster = load_forecaster(
-                str(local / "artifacts" / "model_dir"),
-                artifact,
-                image_tag=info.tags.get("image_tag"),
-                plugins=plugins,
-            )
         except BaseException:
             shutil.rmtree(dest, ignore_errors=True)
             raise
-        return LoadedModel(name=name, version=version, artifact=artifact, forecaster=forecaster)
+        return FetchedArtifact(
+            path=local / "artifacts" / "model_dir",
+            manifest=artifact,
+            artifact_id=artifact_id_for(name, version, artifact),
+        )
 
 
 def _number(mv: Any) -> int:

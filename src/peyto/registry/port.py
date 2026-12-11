@@ -214,6 +214,16 @@ class ModelRegistry(Protocol):
         """Set or overwrite a version tag."""
         ...
 
+    def fetch_artifact(self, name: str, version: int) -> FetchedArtifact:
+        """The version's artifact files on local disk, without loading its plugin.
+
+        The directory is the registry's own copy and must be treated as read-only.
+
+        Raises:
+            VersionNotFound: If the name or version is unknown.
+        """
+        ...
+
     def load(
         self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
     ) -> LoadedModel:
@@ -232,7 +242,7 @@ _WRITE_METHODS = frozenset({"register", "set_alias", "delete_alias", "set_tag"})
 
 
 class ReadOnlyRegistry:
-    """Inference-side view: only resolve, get_version, metrics, list_versions and load."""
+    """Inference-side view: the reads, ``fetch_artifact`` and ``load``; no writes."""
 
     def __init__(self, inner: ModelRegistry) -> None:
         self._inner = inner
@@ -256,6 +266,10 @@ class ReadOnlyRegistry:
     def list_versions(self, name: str) -> tuple[ModelVersion, ...]:
         """See :meth:`ModelRegistry.list_versions`."""
         return self._inner.list_versions(name)
+
+    def fetch_artifact(self, name: str, version: int) -> FetchedArtifact:
+        """See :meth:`ModelRegistry.fetch_artifact`."""
+        return self._inner.fetch_artifact(name, version)
 
     def load(
         self, name: str, version: int, *, plugins: Mapping[str, type[Any]] | None = None
