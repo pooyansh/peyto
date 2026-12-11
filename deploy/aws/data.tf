@@ -11,6 +11,18 @@ locals {
   }
 }
 
+# A final snapshot name must be new each time an instance is destroyed. The suffix is stable
+# while the instance lives and changes when it is replaced (a changed identifier or database
+# name), because those are its keepers. The random provider holds no secret.
+resource "random_id" "final_snapshot" {
+  for_each    = local.databases
+  byte_length = 4
+  keepers = {
+    identifier = "${var.name}-${each.key}"
+    db_name    = each.value.db_name
+  }
+}
+
 resource "aws_db_subnet_group" "data" {
   name       = "${var.name}-data"
   subnet_ids = aws_subnet.data[*].id
@@ -45,7 +57,7 @@ resource "aws_db_instance" "app" {
   vpc_security_group_ids      = [aws_security_group.db.id]
   deletion_protection         = var.deletion_protection
   skip_final_snapshot         = !var.deletion_protection
-  final_snapshot_identifier   = var.deletion_protection ? "${var.name}-app-final" : null
+  final_snapshot_identifier   = var.deletion_protection ? "${var.name}-app-final-${random_id.final_snapshot["app"].hex}" : null
   backup_retention_period     = 7
   auto_minor_version_upgrade  = true
   copy_tags_to_snapshot       = true
@@ -68,7 +80,7 @@ resource "aws_db_instance" "features" {
   vpc_security_group_ids      = [aws_security_group.db.id]
   deletion_protection         = var.deletion_protection
   skip_final_snapshot         = !var.deletion_protection
-  final_snapshot_identifier   = var.deletion_protection ? "${var.name}-features-final" : null
+  final_snapshot_identifier   = var.deletion_protection ? "${var.name}-features-final-${random_id.final_snapshot["features"].hex}" : null
   backup_retention_period     = 7
   auto_minor_version_upgrade  = true
   copy_tags_to_snapshot       = true

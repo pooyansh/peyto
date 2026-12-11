@@ -2,6 +2,8 @@
 # Run with the rendered variables:
 #   scripts/tofu -chdir=deploy/aws test -var-file=../../tests/unit/deploy/golden/aws/terraform.tfvars.json
 
+mock_provider "random" {}
+
 mock_provider "aws" {
   mock_data "aws_availability_zones" {
     defaults = { names = ["ca-central-1a", "ca-central-1b", "ca-central-1d"] }
@@ -707,5 +709,38 @@ run "generated_names_fit_their_aws_limits_with_the_longest_name" {
   assert {
     condition     = alltrue([for g in [aws_security_group.alb, aws_security_group.services, aws_security_group.db] : length(g.name_prefix) <= 100])
     error_message = "a security group name_prefix fits its limit"
+  }
+}
+
+run "final_snapshots_get_their_own_unique_names" {
+  command = apply
+
+  assert {
+    condition     = aws_db_instance.app.final_snapshot_identifier == "${aws_db_instance.app.identifier}-final-${random_id.final_snapshot["app"].hex}"
+    error_message = "the app final snapshot is named after the instance and a generated suffix"
+  }
+  assert {
+    condition     = aws_db_instance.features.final_snapshot_identifier == "${aws_db_instance.features.identifier}-final-${random_id.final_snapshot["features"].hex}"
+    error_message = "the features final snapshot is named after the instance and a generated suffix"
+  }
+  assert {
+    condition     = aws_db_instance.app.final_snapshot_identifier != aws_db_instance.features.final_snapshot_identifier
+    error_message = "the two instances never share a snapshot name"
+  }
+  assert {
+    condition     = random_id.final_snapshot["app"].keepers["identifier"] == aws_db_instance.app.identifier && random_id.final_snapshot["app"].keepers["db_name"] == "forecast_app"
+    error_message = "the suffix changes when the instance is replaced (identifier or database name)"
+  }
+}
+
+run "without_protection_no_final_snapshot_is_named" {
+  command = apply
+  variables {
+    deletion_protection = false
+  }
+
+  assert {
+    condition     = aws_db_instance.app.final_snapshot_identifier == null && aws_db_instance.app.skip_final_snapshot && aws_db_instance.features.skip_final_snapshot
+    error_message = "an unprotected deployment skips the final snapshot"
   }
 }
