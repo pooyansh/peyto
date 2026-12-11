@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from psycopg_pool import ConnectionPool
@@ -14,8 +14,8 @@ __all__ = ["RequestLog", "RequestRecord", "postgres_request_log"]
 
 _INSERT = (
     "INSERT INTO forecast.online_requests"
-    " (spec, origin, model_version, series_ids, response)"
-    " VALUES (%s, %s, %s, %s, %s::jsonb)"
+    " (spec, origin, model_version, series_ids, response, target)"
+    " VALUES (%s, %s, %s, %s, %s::jsonb, %s)"
 )
 
 
@@ -29,6 +29,7 @@ class RequestRecord:
         model_version: The model version that produced it.
         series: The requested series ids.
         response: The JSON-able response body, as sent.
+        target: The target time the caller asked for, if any; stored in UTC in its own column.
     """
 
     spec: str
@@ -36,6 +37,7 @@ class RequestRecord:
     model_version: int
     series: tuple[str, ...]
     response: dict[str, Any]
+    target: datetime | None = None
 
 
 RequestLog = Callable[[RequestRecord], None]
@@ -48,6 +50,7 @@ def postgres_request_log(pool: ConnectionPool[Any]) -> RequestLog:
     """
 
     def log(record: RequestRecord) -> None:
+        target = None if record.target is None else record.target.astimezone(UTC)
         with pool.connection() as conn:
             conn.execute(
                 _INSERT,
@@ -57,6 +60,7 @@ def postgres_request_log(pool: ConnectionPool[Any]) -> RequestLog:
                     record.model_version,
                     list(record.series),
                     json.dumps(record.response),
+                    target,
                 ),
             )
 
