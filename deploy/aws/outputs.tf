@@ -42,3 +42,24 @@ output "ecr_mlflow_url" {
   description = "Repository of the MLflow image."
   value       = aws_ecr_repository.mlflow.repository_url
 }
+
+output "cluster_name" {
+  description = "The ECS cluster."
+  value       = aws_ecs_cluster.main.name
+}
+
+output "one_shot_task_definitions" {
+  description = "Task definition family of each one-shot, for aws ecs run-task."
+  value       = { for k in keys(var.one_shots) : k => aws_ecs_task_definition.unit[k].family }
+}
+
+output "run_task_network" {
+  description = "Value of --network-configuration for aws ecs run-task."
+  value = jsonencode({
+    awsvpcConfiguration = {
+      subnets        = aws_subnet.private[*].id
+      securityGroups = [aws_security_group.services.id]
+      assignPublicIp = "DISABLED"
+    }
+  })
+}
