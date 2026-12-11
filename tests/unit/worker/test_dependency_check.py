@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from contract import make_manifest, save_model
@@ -20,6 +21,11 @@ from peyto.worker.handlers.predict import _forecast
 
 DRIFTED = ("numpy==0.0.1",)
 PLUGINS = {"seasonal_naive": SeasonalNaive}
+_RUN = (
+    MagicMock(),
+    MagicMock(),
+    MagicMock(),
+)  # conn, lease, keeper: the in-process path ignores them
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +60,7 @@ def _ctx(tmp_path: Path, policy: DepsPolicy) -> WorkerContext:
 
 def test_predict_under_refuse_returns_the_mismatch_message(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path, "refuse")
-    result = _forecast(ctx, _spec(), make_inputs(), 1, PLUGINS)
+    result = _forecast(ctx, *_RUN, _spec(), make_inputs(), 1, PLUGINS)
     assert isinstance(result, str)
     assert "numpy 0.0.1→" in result
 
@@ -64,7 +70,7 @@ def test_predict_under_warn_succeeds_and_logs(
 ) -> None:
     ctx = _ctx(tmp_path, "warn")
     with caplog.at_level(logging.WARNING):
-        result = _forecast(ctx, _spec(), make_inputs(), 1, PLUGINS)
+        result = _forecast(ctx, *_RUN, _spec(), make_inputs(), 1, PLUGINS)
     assert isinstance(result, ForecastOutput)
     assert any("numpy 0.0.1→" in r.getMessage() for r in caplog.records)
 
@@ -74,5 +80,5 @@ def test_predict_under_off_succeeds_silently(
 ) -> None:
     ctx = _ctx(tmp_path, "off")
     with caplog.at_level(logging.WARNING):
-        assert isinstance(_forecast(ctx, _spec(), make_inputs(), 1, PLUGINS), ForecastOutput)
+        assert isinstance(_forecast(ctx, *_RUN, _spec(), make_inputs(), 1, PLUGINS), ForecastOutput)
     assert not caplog.records
