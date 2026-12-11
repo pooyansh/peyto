@@ -28,7 +28,7 @@ resource "aws_lb" "main" {
 
 resource "aws_lb_target_group" "unit" {
   for_each             = local.routed_services
-  name                 = substr("${var.name}-${each.key}", 0, 32)
+  name_prefix          = substr(var.name, 0, 6) # at most 6 characters; AWS appends a suffix
   vpc_id               = aws_vpc.main.id
   target_type          = "ip"
   protocol             = "HTTP"
@@ -39,6 +39,10 @@ resource "aws_lb_target_group" "unit" {
     path    = each.value.health_path
     matcher = "200"
   }
+
+  # A changed port or protocol replaces the group, and its name is generated, so the new one can
+  # exist beside the old one while the service moves over.
+  lifecycle { create_before_destroy = true }
 }
 
 resource "aws_lb_listener" "https" {

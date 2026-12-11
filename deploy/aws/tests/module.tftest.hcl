@@ -668,3 +668,44 @@ run "without_manage_dns_a_certificate_is_required" {
   }
   expect_failures = [var.certificate_arn]
 }
+
+# The longest allowed name (20 characters) against each AWS length limit that a name feeds.
+run "generated_names_fit_their_aws_limits_with_the_longest_name" {
+  command = apply
+  variables {
+    name = "a2345678901234567890"
+  }
+
+  assert {
+    condition     = alltrue([for r in concat(values(aws_iam_role.execution), values(aws_iam_role.task)) : length(r.name_prefix) <= 38])
+    error_message = "an IAM role name_prefix is at most 38 characters"
+  }
+  assert {
+    condition     = length(toset([for r in concat(values(aws_iam_role.execution), values(aws_iam_role.task)) : r.name_prefix])) == length(local.units) * 2
+    error_message = "every unit keeps its own execution and task role prefix"
+  }
+  assert {
+    condition     = alltrue([for tg in values(aws_lb_target_group.unit) : length(tg.name_prefix) <= 6])
+    error_message = "a target group name_prefix is at most 6 characters"
+  }
+  assert {
+    condition     = length(aws_lb.main.name) <= 32
+    error_message = "the load balancer name is at most 32 characters"
+  }
+  assert {
+    condition     = length(aws_s3_bucket.artifacts.bucket_prefix) <= 37
+    error_message = "a bucket name_prefix is at most 37 characters"
+  }
+  assert {
+    condition     = length(aws_cognito_user_pool_domain.main.domain) <= 63
+    error_message = "a Cognito domain prefix is at most 63 characters"
+  }
+  assert {
+    condition     = length(aws_db_instance.app.identifier) <= 63 && length(aws_db_instance.features.identifier) <= 63
+    error_message = "an RDS identifier is at most 63 characters"
+  }
+  assert {
+    condition     = alltrue([for g in [aws_security_group.alb, aws_security_group.services, aws_security_group.db] : length(g.name_prefix) <= 100])
+    error_message = "a security group name_prefix fits its limit"
+  }
+}

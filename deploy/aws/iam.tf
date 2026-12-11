@@ -7,6 +7,11 @@ locals {
   units_with_secrets = {
     for k, u in local.units : k => u if length(u.secrets) > 0 || u.master_password != null
   }
+  # IAM allows a name_prefix of 38 characters at most. 26 characters of "<name>-<unit>", a hash of
+  # the unit (so truncated names stay distinct) and a 3-character kind fit in 34.
+  iam_prefix = {
+    for k, u in local.units : k => "${substr("${var.name}-${k}", 0, 26)}-${substr(sha1(k), 0, 4)}"
+  }
   # jsonencode, not a data source: a mocked data source returns no valid JSON.
   ecs_tasks_trust = jsonencode({
     Version = "2012-10-17"
@@ -20,7 +25,7 @@ locals {
 
 resource "aws_iam_role" "execution" {
   for_each           = local.units
-  name_prefix        = "${var.name}-${each.key}-exec-"
+  name_prefix        = "${local.iam_prefix[each.key]}-x-"
   assume_role_policy = local.ecs_tasks_trust
 }
 
@@ -49,7 +54,7 @@ resource "aws_iam_role_policy" "secrets" {
 
 resource "aws_iam_role" "task" {
   for_each           = local.units
-  name_prefix        = "${var.name}-${each.key}-task-"
+  name_prefix        = "${local.iam_prefix[each.key]}-t-"
   assume_role_policy = local.ecs_tasks_trust
 }
 
