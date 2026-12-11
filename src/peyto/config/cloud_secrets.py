@@ -22,12 +22,14 @@ __all__ = [
     "AzureKeyVaultProvider",
     "GcpSecretProvider",
     "build_cloud_provider",
+    "is_not_found",
 ]
 
 NOT_FOUND_NAMES = frozenset({"ResourceNotFoundException", "ResourceNotFoundError", "NotFound"})
 
 
-def _is_not_found(exc: Exception) -> bool:
+def is_not_found(exc: Exception) -> bool:
+    """True for the "no such secret (or no value yet)" errors of the cloud SDKs."""
     if type(exc).__name__ in NOT_FOUND_NAMES:
         return True
     response = getattr(exc, "response", None)
@@ -49,7 +51,7 @@ class _Provider:
         except SecretError:
             raise
         except Exception as exc:
-            if _is_not_found(exc):
+            if is_not_found(exc):
                 raise SecretError(f"secret {name!r} was not found") from None
             raise SecretError(f"cannot fetch secret {name!r}: {type(exc).__name__}") from None
         return _select_key(raw, key, ref) if key else raw

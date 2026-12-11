@@ -6,12 +6,14 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from peyto.deploy import cli
+from peyto.deploy.check import Probe, ProbeResult
 from peyto.secrets_cli.catalog import ensure_local_secrets
 from peyto.secrets_cli.stores import KeychainStore
 
@@ -41,6 +43,54 @@ def test_render_writes_the_files_and_prints_the_command(
     printed = capsys.readouterr().out
     assert "docker compose -p peyto-cloud" in printed
     assert f"--env-file {out}/peyto.env" in printed
+
+
+def test_render_aws_prints_the_tofu_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    config = EXAMPLES / "aws.peyto.deploy.yaml"
+    assert cli.main(["-c", str(config), "--root", str(ROOT), "render", "--out", str(out)]) == 0
+    assert (out / "terraform.tfvars.json").is_file()
+    printed = capsys.readouterr().out
+    assert f"tofu -chdir=deploy/aws plan -var-file={out}/terraform.tfvars.json" in printed
+    assert "docker compose" not in printed
+
+
+def test_check_live_on_aws_probes_the_public_host_with_the_public_ca_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    config = str(EXAMPLES / "aws.peyto.deploy.yaml")
+    base = ["-c", config, "--root", str(ROOT)]
+    assert cli.main([*base, "render", "--out", str(out)]) == 0
+    capsys.readouterr()
+    seen: list[list[Probe]] = []
+
+    def fake_run(probes: Sequence[Probe], client: Any) -> list[ProbeResult]:
+        seen.append(list(probes))
+        return [ProbeResult(p, True, "ok") for p in probes]
+
+    def no_loopback(*_: Any, **__: Any) -> Any:
+        raise AssertionError("aws is probed at its real address")
+
+    monkeypatch.setattr(cli, "run_probes", fake_run)
+    monkeypatch.setattr(cli, "resolve_to_loopback", no_loopback)
+    assert cli.main([*base, "check", "--out", str(out), "--live"]) == 0
+    assert seen[0][0].url == "https://peyto.example.com/healthz"
+    assert "FAIL" not in capsys.readouterr().out
+
+
+def test_a_value_error_from_a_command_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*_: Any, **__: Any) -> int:
+        raise ValueError("something odd")
+
+    monkeypatch.setattr(cli, "_render", boom)
+    config = str(EXAMPLES / "aws.peyto.deploy.yaml")
+    assert cli.main(["-c", config, "--root", str(ROOT), "render"]) == 2
+    assert "something odd" in capsys.readouterr().err
 
 
 def test_a_bad_file_exits_2_and_names_the_field(

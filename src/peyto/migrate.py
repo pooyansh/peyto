@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import hmac
 import os
 import re
 import secrets
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,9 @@ __all__ = [
     "EXIT_BAD_CONFIG",
     "EXIT_CHECKSUM",
     "EXIT_FAILED",
+    "ManagedBootstrapError",
     "main",
+    "managed_bootstrap",
     "resolve_dir",
     "scram_verifier",
 ]
@@ -74,12 +78,141 @@ def resolve_dir(value: str) -> Path:
     raise FileNotFoundError(f"migration directory not found: {value}")
 
 
+# Roles the migrations hand ownership to (ALTER ... OWNER TO, ALTER DEFAULT PRIVILEGES FOR ROLE,
+# SECURITY DEFINER functions). A non-superuser admin may only do that for roles it is a member
+# of, so --managed creates them first, with the attributes of the migration that would create
+# them, and grants the admin membership. On PostgreSQL 16 the creator of a role holds ADMIN
+# OPTION on it, which allows the self-grant. The membership also lets the admin run
+# core.register_api_key (owned by queue_owner, EXECUTE granted to nobody else).
+# Covers every OWNER TO and FOR ROLE target in db/migrations and db/features: queue_owner,
+# forecast_publisher, monitor_role (100) and mlflow_role (110), and feast (features 010-015).
+# A unit test parses the migrations, so a new owner role cannot be forgotten.
+MANAGED_ROLES: dict[str, dict[str, str]] = {
+    "migrations": {
+        "queue_owner": "NOLOGIN",
+        "forecast_publisher": "NOLOGIN",
+        "monitor_role": "LOGIN",
+        "mlflow_role": "LOGIN",
+    },
+    "features": {"feast": "LOGIN"},
+}
+# deploy/postgres-init.sql creates the mlflow database on the local stack.
+MANAGED_DATABASES: dict[str, tuple[str, ...]] = {"migrations": ("mlflow",), "features": ()}
+
+
+MIN_MANAGED_VERSION = 160000  # GRANT ... WITH INHERIT TRUE, SET TRUE is PostgreSQL 16 syntax
+_ALREADY_THERE = (psycopg.errors.DuplicateObject, psycopg.errors.DuplicateDatabase)
+
+
+class ManagedBootstrapError(RuntimeError):
+    """The server cannot be prepared for ``--managed``; the message says why."""
+
+
+def _create(conn: psycopg.Connection[Any], statement: sql.Composed) -> None:
+    """Run a CREATE; a concurrent migrator that got there first counts as done."""
+    with contextlib.suppress(*_ALREADY_THERE):  # autocommit: nothing to roll back
+        conn.execute(statement)
+
+
+def managed_bootstrap(conn: psycopg.Connection[Any], alias: str) -> None:
+    """Prepare a managed server (RDS and alike) for ``alias``'s migrations. Idempotent.
+
+    Holds the migration advisory lock, so two migrators cannot race on the same objects.
+
+    Args:
+        conn: Autocommit connection of the admin (``CREATE DATABASE`` cannot run in a
+            transaction).
+        alias: ``migrations`` or ``features``.
+
+    Raises:
+        ManagedBootstrapError: Unknown alias, or a server older than PostgreSQL 16.
+    """
+    if alias not in MANAGED_ROLES:
+        raise ManagedBootstrapError(f"--managed supports: {', '.join(MANAGED_ROLES)}")
+    conn.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY,))
+    try:
+        _check_version(conn)
+        _prepare(conn, alias)
+    finally:
+        conn.execute("SELECT pg_advisory_unlock(%s)", (LOCK_KEY,))
+
+
+def _check_version(conn: psycopg.Connection[Any]) -> None:
+    row = conn.execute("SHOW server_version_num").fetchone()
+    version = int(row[0]) if row else 0
+    if version < MIN_MANAGED_VERSION:
+        raise ManagedBootstrapError(
+            "--managed needs PostgreSQL 16 or later (GRANT ... WITH INHERIT, SET)"
+        )
+
+
+def _prepare(conn: psycopg.Connection[Any], alias: str) -> None:
+    for role, login in MANAGED_ROLES[alias].items():
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None:
+            _create(conn, sql.SQL("CREATE ROLE {} {}").format(sql.Identifier(role), sql.SQL(login)))
+        conn.execute(
+            sql.SQL("GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE").format(
+                sql.Identifier(role)
+            )
+        )
+    for database in MANAGED_DATABASES[alias]:
+        found = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,)).fetchone()
+        if found is None:
+            _create(conn, sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
+_MISSING_CREATE = """
+SELECT n.nspname, o.rolname
+FROM pg_namespace n CROSS JOIN pg_roles o
+WHERE o.rolname = ANY(%s)
+  AND n.nspname NOT LIKE 'pg\\_%%' AND n.nspname NOT IN ('information_schema', 'public')
+  AND pg_has_role(current_user, n.nspowner, 'USAGE')
+  AND NOT has_schema_privilege(o.oid, n.oid, 'CREATE')
+ORDER BY 1, 2
+"""
+
+
+def _lend_create(conn: psycopg.Connection[Any], owners: Sequence[str]) -> list[tuple[str, str]]:
+    """Give each owner role CREATE on the schemas the admin controls, where it has none.
+
+    ``ALTER ... OWNER TO`` needs the new owner to hold CREATE on the object's schema unless the
+    caller is a superuser, and a managed admin is not. The caller revokes the grants it got back
+    in the same transaction, so no owner keeps a privilege a superuser migration would not give.
+    """
+    rows = conn.execute(_MISSING_CREATE, (list(owners),)).fetchall()
+    lent = [(str(schema), str(role)) for schema, role in rows]
+    for schema, role in lent:
+        conn.execute(
+            sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                sql.Identifier(schema), sql.Identifier(role)
+            )
+        )
+    return lent
+
+
+def _take_back_create(conn: psycopg.Connection[Any], lent: Sequence[tuple[str, str]]) -> None:
+    for schema, role in lent:
+        conn.execute(
+            sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(
+                sql.Identifier(schema), sql.Identifier(role)
+            )
+        )
+
+
+def apply_directory(
+    conn: psycopg.Connection[Any], directory: Path, owners: Sequence[str] = ()
+) -> int:
     """Apply unapplied ``*.sql`` files in sorted order.
+
+    Args:
+        conn: Autocommit connection.
+        directory: Folder of migrations.
+        owners: ``--managed`` only. Owner roles that get CREATE on the schemas for the length of
+            each file (see ``_lend_create``); empty for a superuser migration, which needs none.
 
     Returns:
         0 on success, ``EXIT_CHECKSUM`` if an applied file changed (nothing further is applied).
@@ -100,7 +233,9 @@ def apply_directory(conn: psycopg.Connection[Any], directory: Path) -> int:
             if path.name in applied:
                 continue
             with conn.transaction():
+                lent = _lend_create(conn, owners) if owners else []
                 conn.execute(path.read_text(encoding="utf-8").encode())
+                _take_back_create(conn, lent)
                 conn.execute(
                     "INSERT INTO public.peyto_schema_migrations (name, sha256) VALUES (%s, %s)",
                     (path.name, digests[path]),
@@ -202,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="after migrating, ALTER ROLE each ROLE from $PEYTO_ROLE_PASSWORD_<ROLE> (also _FILE)",
     )
+    parser.add_argument(
+        "--managed",
+        action="store_true",
+        help="prepare a managed server where the admin is not a superuser (RDS, Azure, Cloud SQL)",
+    )
     args = parser.parse_args(argv)
     dsn = args.dsn or os.environ.get(DSN_ENV_BY_ALIAS.get(args.directory, ""))
     if not dsn:
@@ -213,14 +353,33 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD_CONFIG
     try:
         directory = resolve_dir(args.directory)
+    except FileNotFoundError as exc:
+        print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    if args.managed and directory.name not in MANAGED_ROLES:
+        known = ", ".join(MANAGED_ROLES)
+        print(
+            f"peyto-migrate: bad config: --managed needs a directory named one of: {known}",
+            file=sys.stderr,
+        )
+        return EXIT_BAD_CONFIG
+    try:
         conn = psycopg.connect(dsn, autocommit=True)
-    except (FileNotFoundError, psycopg.OperationalError) as exc:
+    except psycopg.OperationalError as exc:
         print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
         with conn:
-            code = apply_directory(conn, directory)
+            if args.managed:
+                managed_bootstrap(conn, directory.name)
+            if args.managed:
+                code = apply_directory(conn, directory, owners=tuple(MANAGED_ROLES[directory.name]))
+            else:
+                code = apply_directory(conn, directory)
             return code if code or not passwords else set_passwords(conn, passwords)
+    except ManagedBootstrapError as exc:
+        print(f"peyto-migrate: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except psycopg.Error as exc:
         print(f"peyto-migrate: failed: {exc}", file=sys.stderr)
         return EXIT_FAILED

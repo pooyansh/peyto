@@ -100,6 +100,11 @@ def test_units_are_listed_under_their_compose_names() -> None:
             "services.api.replicas > 1 needs target compose-cloud or aws",
         ),
         (AWS, {"aws": None}, "target aws needs an aws section"),
+        (
+            AWS,
+            {"aws": {"region": "ca-central-1"}},
+            "aws.certificate_arn is needed unless aws.manage_dns is true",
+        ),
         (AWS, {"lineage": True}, "lineage is not deployed on aws yet"),
         (
             AWS,
@@ -197,3 +202,36 @@ def test_values_written_to_the_env_file_reject_control_characters_and_hashes(
         load_config(path)
     assert "PEYTO_X" not in str(err.value)
     assert "should match pattern" in str(err.value)
+
+
+def test_aws_defaults_are_lean_and_in_canada() -> None:
+    aws = DeployConfig.model_validate(_with(AWS, aws={"manage_dns": True})).aws
+    assert aws is not None
+    assert (aws.region, aws.certificate_arn, aws.manage_dns) == ("ca-central-1", None, True)
+    assert (aws.app_db.instance_class, aws.app_db.multi_az) == ("db.t4g.micro", False)
+    assert DeployConfig.model_validate(AWS).aws.manage_dns is False  # type: ignore[union-attr]
+
+
+def test_postgres_version_defaults_to_16() -> None:
+    aws = DeployConfig.model_validate(AWS).aws
+    assert aws is not None and aws.postgres_version == "16"
+
+
+@pytest.mark.parametrize("version", ["15", "9.6", "latest", ""])
+def test_postgres_older_than_16_is_rejected_naming_the_field(version: str) -> None:
+    aws = {**AWS["aws"], "postgres_version": version}
+    with pytest.raises(ValueError, match="postgres_version"):
+        DeployConfig.model_validate(_with(AWS, aws=aws))
+
+
+@pytest.mark.parametrize("version", ["16", "17", "17.2"])
+def test_postgres_16_and_later_are_accepted(version: str) -> None:
+    aws = {**AWS["aws"], "postgres_version": version}
+    assert DeployConfig.model_validate(_with(AWS, aws=aws)).aws.postgres_version == version  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("cidr", ["10.40.0.1/16", "not-a-cidr", "fd00::/8", "10.40.0.0/33"])
+def test_a_bad_vpc_cidr_is_a_config_error_naming_the_field(cidr: str) -> None:
+    aws = {**AWS["aws"], "vpc_cidr": cidr}
+    with pytest.raises(ValueError, match="vpc_cidr"):
+        DeployConfig.model_validate(_with(AWS, aws=aws))

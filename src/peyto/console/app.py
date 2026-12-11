@@ -7,7 +7,9 @@ a banner instead of failing; ``/time`` never needs a database.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -16,6 +18,8 @@ from urllib.parse import quote
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import anyio
+import anyio.to_thread
 import psycopg
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -24,6 +28,18 @@ from psycopg.conninfo import conninfo_to_dict
 
 from peyto.config.secrets import resolve_or_exit
 from peyto.console import queries
+from peyto.console.alb import (
+    ACCESS_TOKEN_HEADER,
+    ALB_ARN_ENV,
+    ALB_REGION_ENV,
+    DEFAULT_GROUPS_CLAIM,
+    GROUPS_CLAIM_ENV,
+    AlbVerifier,
+    cognito_verifier_from_env,
+)
+from peyto.console.alb import (
+    HEADER as ALB_HEADER,
+)
 from peyto.console.auth import (
     PROXY_SECRET_ENV,
     AuthMode,
@@ -31,6 +47,7 @@ from peyto.console.auth import (
     RoleGroups,
     auth_mode_from_env,
     check_proxy_secret,
+    default_role_from_env,
     principal_from_headers,
 )
 from peyto.console.timepreview import preview
@@ -42,6 +59,7 @@ DSN_ENV = "PEYTO_CONSOLE_DSN"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
 HEALTHZ_PATH = "/healthz"
+ALB_MAX_THREADS = 4  # concurrent token verifications, so key fetches cannot exhaust threads
 REFRESH_SECONDS = 5
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 5000
@@ -175,6 +193,7 @@ def create_app(
     auth_mode: AuthMode | None = None,
     role_groups: RoleGroups | None = None,
     proxy_secret: str | None = None,
+    alb_verifier: AlbVerifier | None = None,
 ) -> FastAPI:
     """Build the console app.
 
@@ -187,10 +206,12 @@ def create_app(
         proxy_secret: The secret the proxy sends in ``X-Peyto-Proxy-Secret``; required in proxy
             mode, where a request without it is refused (403) before any identity header is
             read. Falls back to ``PEYTO_CONSOLE_PROXY_TOKEN`` (or ``..._FILE``).
+        alb_verifier: Verifier of the ALB-signed identity header, used in ``alb`` mode. Built
+            from ``PEYTO_CONSOLE_ALB_ARN`` and ``PEYTO_CONSOLE_ALB_REGION`` when not given.
 
     Raises:
-        ValueError: If the auth environment variables hold invalid values, or proxy mode has
-            no proxy secret.
+        ValueError: If the auth environment variables hold invalid values, proxy mode has
+            no proxy secret, or alb mode has no load balancer ARN and region.
     """
     app = FastAPI(title="peyto console", docs_url=None, redoc_url=None, openapi_url=None)
     db = _Db(dsn if dsn is not None else os.environ.get(DSN_ENV))
@@ -203,6 +224,20 @@ def create_app(
             f"{PROXY_SECRET_ENV} (or {PROXY_SECRET_ENV}_FILE) is required in proxy mode"
         )
 
+    if alb_verifier is not None and mode is not AuthMode.ALB:
+        raise ValueError("alb_verifier is only valid in alb mode")
+    default_role = default_role_from_env(os.environ) if mode is AuthMode.ALB else None
+    alb_limiter: list[anyio.CapacityLimiter] = []  # made on first use, inside the event loop
+    groups_claim = os.environ.get(GROUPS_CLAIM_ENV, "").strip() or DEFAULT_GROUPS_CLAIM
+    verifier = alb_verifier
+    if mode is AuthMode.ALB and verifier is None:
+        arn, region = os.environ.get(ALB_ARN_ENV, ""), os.environ.get(ALB_REGION_ENV, "")
+        if not arn or not region:
+            raise ValueError(f"{ALB_ARN_ENV} and {ALB_REGION_ENV} are required in alb mode")
+        verifier = AlbVerifier(
+            alb_arn=arn, region=region, access=cognito_verifier_from_env(os.environ)
+        )
+
     async def sign_in(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
@@ -210,8 +245,27 @@ def create_app(
         if request.url.path == HEALTHZ_PATH:
             return await call_next(request)
         try:
-            check_proxy_secret(request.headers, secret)  # before any identity header is read
-            request.state.principal = principal_from_headers(request.headers, groups_map)
+            if mode is AuthMode.ALB and verifier is not None:  # only the ALB-signed header counts
+                token = request.headers.get(ALB_HEADER, "")
+                if not token:
+                    raise AuthRejectedError(401, "sign-in required")
+                if not alb_limiter:
+                    alb_limiter.append(anyio.CapacityLimiter(ALB_MAX_THREADS))
+                # Key and JWKS fetches block, so verification runs in a worker thread.
+                request.state.principal = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        verifier.principal,
+                        token,
+                        groups_map,
+                        groups_claim,
+                        default_role,
+                        access_token=request.headers.get(ACCESS_TOKEN_HEADER),
+                    ),
+                    limiter=alb_limiter[0],
+                )
+            else:
+                check_proxy_secret(request.headers, secret)  # before any identity header is read
+                request.state.principal = principal_from_headers(request.headers, groups_map)
         except AuthRejectedError as exc:
             page = env.get_template("message.html").render(
                 request_path=request.url.path, live=False, refresh=0, principal=None,
@@ -220,7 +274,7 @@ def create_app(
             return HTMLResponse(page, status_code=exc.status_code)
         return await call_next(request)
 
-    if mode is AuthMode.PROXY:  # in the default mode the headers are never read
+    if mode is not AuthMode.NONE:  # in the default mode the headers are never read
         app.middleware("http")(sign_in)
 
     def render(
@@ -499,4 +553,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--port", type=int, default=int(os.environ.get("PEYTO_CONSOLE_PORT", DEFAULT_PORT))
     )
     args = parser.parse_args(argv)
-    uvicorn.run(create_app(args.dsn or None), host=args.host, port=args.port)
+    try:
+        app = create_app(args.dsn or None)
+    except ValueError as exc:
+        print(f"peyto-console: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    uvicorn.run(app, host=args.host, port=args.port)

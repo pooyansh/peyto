@@ -27,10 +27,12 @@ __all__ = [
     "RoleGroups",
     "auth_mode_from_env",
     "check_proxy_secret",
+    "default_role_from_env",
     "principal_from_headers",
 ]
 
 AUTH_ENV = "PEYTO_CONSOLE_AUTH"
+DEFAULT_ROLE_ENV = "PEYTO_CONSOLE_DEFAULT_ROLE"
 # Not ..._SECRET: peyto.config.secrets reads NAME_SECRET as a reference to a secret provider.
 PROXY_SECRET_ENV = "PEYTO_CONSOLE_PROXY_TOKEN"
 PROXY_SECRET_HEADER = "X-Peyto-Proxy-Secret"
@@ -46,6 +48,7 @@ class AuthMode(StrEnum):
 
     NONE = "none"
     PROXY = "proxy"
+    ALB = "alb"
 
 
 class Role(IntEnum):
@@ -91,7 +94,7 @@ def auth_mode_from_env(env: Mapping[str, str]) -> AuthMode:
     """Read ``PEYTO_CONSOLE_AUTH`` (``none`` by default).
 
     Raises:
-        ValueError: If the value is neither ``none`` nor ``proxy``.
+        ValueError: If the value is not a known mode.
     """
     raw = env.get(AUTH_ENV, "").strip().lower() or AuthMode.NONE.value
     try:
@@ -99,6 +102,23 @@ def auth_mode_from_env(env: Mapping[str, str]) -> AuthMode:
     except ValueError:
         allowed = ", ".join(m.value for m in AuthMode)
         raise ValueError(f"{AUTH_ENV} must be one of {allowed}, got {raw!r}") from None
+
+
+def default_role_from_env(env: Mapping[str, str]) -> Role | None:
+    """Read ``PEYTO_CONSOLE_DEFAULT_ROLE``: the role of a user no group maps to a role for.
+
+    The default is ``none``: such a user is refused (403), as in proxy mode. ``viewer`` is an
+    explicit opt-in. A default of ``approver`` or ``admin`` is never allowed.
+
+    Raises:
+        ValueError: If the value is not ``viewer`` or ``none``.
+    """
+    raw = env.get(DEFAULT_ROLE_ENV, "").strip().lower() or "none"
+    if raw == "none":
+        return None
+    if raw == Role.VIEWER.label:
+        return Role.VIEWER
+    raise ValueError(f"{DEFAULT_ROLE_ENV} must be viewer or none, got {raw!r}")
 
 
 def _split_groups(text: str) -> list[str]:

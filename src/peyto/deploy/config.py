@@ -8,11 +8,12 @@ into what the target needs.
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 __all__ = [
     "COMPOSE_TARGETS",
@@ -49,6 +50,7 @@ FARGATE_MEMORY = {
 # Values that land in peyto.env: one line, no control characters, no comment marker.
 ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
 EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
+MIN_POSTGRES_MAJOR = 16
 SINGLE_PORT_UNITS = ("api", "serve", "console", "mlflow")  # the dev stack publishes one port each
 
 
@@ -127,13 +129,35 @@ class Database(_Model):
 
 
 class Aws(_Model):
-    region: str = Field(pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
-    certificate_arn: str = Field(pattern=r"^arn:aws[a-z-]*:acm:")
+    region: str = Field(default="ca-central-1", pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
+    # The ACM certificate of front_door.host. Without one, manage_dns lets the module request
+    # the certificate and validate it through Route 53.
+    certificate_arn: str | None = Field(default=None, pattern=r"^arn:aws[a-z-]*:acm:")
+    manage_dns: bool = False  # Route 53 records and the ACM certificate are created by the module
     vpc_cidr: str = "10.40.0.0/16"
+    # RDS engine major (or major.minor). The migrations need 16: --managed grants roles with
+    # INHERIT and SET options.
+    postgres_version: str = Field(default="16", pattern=r"^\d+(\.\d+)?$")
     azs: int = Field(default=2, ge=2, le=3)
     app_db: Database = Database()
     features_db: Database = Database()
     deletion_protection: bool = True
+
+    @field_validator("vpc_cidr")
+    @classmethod
+    def _vpc_cidr_is_an_ipv4_network(cls, value: str) -> str:
+        try:
+            ipaddress.IPv4Network(value, strict=True)
+        except ValueError:
+            raise ValueError("must be an IPv4 network such as 10.40.0.0/16") from None
+        return value
+
+    @field_validator("postgres_version")
+    @classmethod
+    def _postgres_is_16_or_later(cls, value: str) -> str:
+        if int(value.split(".")[0]) < MIN_POSTGRES_MAJOR:
+            raise ValueError(f"must be {MIN_POSTGRES_MAJOR} or later")
+        return value
 
 
 class DeployConfig(_Model):
@@ -211,6 +235,8 @@ def _aws_problems(c: DeployConfig) -> list[str]:
     problems: list[str] = []
     if c.aws is None:
         problems.append("target aws needs an aws section")
+    elif c.aws.certificate_arn is None and not c.aws.manage_dns:
+        problems.append("aws.certificate_arn is needed unless aws.manage_dns is true")
     if c.front_door.host in (LOCAL_HOST, "localhost") or "." not in c.front_door.host:
         problems.append("front_door.host must be a public name for target aws")
     if c.lineage:

@@ -76,6 +76,8 @@ def _render(config: DeployConfig, root: Path, out: Path | None) -> int:
         print(f"wrote {written}")
     if "command.txt" in files:
         print(files["command.txt"], end="")
+    if "terraform.tfvars.json" in files:
+        print(f"next: tofu -chdir=deploy/aws plan -var-file={path / 'terraform.tfvars.json'}")
     return EXIT_OK
 
 
@@ -133,11 +135,15 @@ def probe_address(config: DeployConfig) -> str:
 def _live(config: DeployConfig, root: Path, timeout: float) -> int:
     import httpx  # only live probes need the HTTP client (deploy extra)
 
-    with (
-        resolve_to_loopback(config.front_door.host, probe_address(config)),
-        httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
-    ):
-        results = run_probes(probes_for(config), client)
+    if config.target == "aws":  # a public host name with a public certificate
+        with httpx.Client(timeout=timeout) as client:
+            results = run_probes(probes_for(config), client)
+    else:
+        with (
+            resolve_to_loopback(config.front_door.host, probe_address(config)),
+            httpx.Client(verify=_tls(config, root), timeout=timeout) as client,
+        ):
+            results = run_probes(probes_for(config), client)
     for result in results:
         print(f"{'ok  ' if result.ok else 'FAIL'} {result.probe.name}: {result.detail}")
     return EXIT_OK if all(r.ok for r in results) else EXIT_FAILED
@@ -218,7 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _check(config, root, ns.out, ns.live, ns.timeout)
         args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
         return _compose(config, root, ns.out, args)
-    except (ConfigError, RenderError, StoreError) as exc:
+    except (ConfigError, RenderError, StoreError, ValueError) as exc:
         print(f"peyto-deploy: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except OSError as exc:

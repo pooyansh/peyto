@@ -4,43 +4,29 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from peyto.deploy.config import DeployConfig, Secrets, load_config
-from peyto.deploy.render import RenderError, render, write_rendered
+from peyto.deploy.render import render, write_rendered
 from peyto.deploy.render.compose import compose_args
 from peyto.secrets_cli.catalog import COMPOSE_SECRETS, ensure_local_secrets, env_var_for
 from peyto.secrets_cli.stores import FileStore
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = ROOT / "deploy" / "examples"
-GOLDEN = Path(__file__).parent / "golden"
-UPDATE = os.environ.get("PEYTO_UPDATE_GOLDEN") == "1"
+GoldenCheck = Callable[[str, dict[str, str]], None]  # the check_golden fixture
 
 
 def _example(name: str) -> DeployConfig:
     return load_config(EXAMPLES / f"{name}.peyto.deploy.yaml")
 
 
-def check_golden(example: str, files: dict[str, str]) -> None:
-    """Compare ``files`` with golden/<example>/; PEYTO_UPDATE_GOLDEN=1 rewrites them."""
-    folder = GOLDEN / example
-    if UPDATE:
-        folder.mkdir(parents=True, exist_ok=True)
-        for name, text in files.items():
-            (folder / name).write_text(text)
-    assert sorted(files) == sorted(p.name for p in folder.iterdir())
-    for name, text in files.items():
-        assert text == (folder / name).read_text(), f"{example}/{name} differs from the golden file"
-
-
 @pytest.mark.parametrize("example", ["dev", "cloud"])
-def test_rendering_matches_the_golden_files(example: str) -> None:
+def test_rendering_matches_the_golden_files(example: str, check_golden: GoldenCheck) -> None:
     check_golden(example, render(_example(example)))
 
 
@@ -82,26 +68,12 @@ def test_the_repo_env_file_comes_first_so_the_rendered_one_wins() -> None:
     )
 
 
-def test_a_target_without_a_renderer_is_refused() -> None:
-    with pytest.raises(RenderError, match="no renderer for target 'aws'"):
-        render(_example("aws"))
-
-
 # --- Compose accepts the rendered files (cheap `config` only, no containers) ------------------
 
 
-def _compose_ok() -> bool:
-    if shutil.which("docker") is None:
-        return False
-    out = subprocess.run(
-        ["docker", "compose", "version", "--short"], capture_output=True, text=True, check=False
-    ).stdout
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
-    return bool(match) and tuple(map(int, match.groups())) >= (2, 24, 4)
-
-
-@pytest.mark.skipif(not _compose_ok(), reason="docker compose >= 2.24.4 needed")
-def test_compose_accepts_the_rendered_cloud_files(tmp_path: Path) -> None:
+def test_compose_accepts_the_rendered_cloud_files(tmp_path: Path, compose_ok: bool) -> None:
+    if not compose_ok:
+        pytest.skip("docker compose >= 2.24.4 needed")
     secrets_dir = tmp_path / "secrets"
     ensure_local_secrets(FileStore(secrets_dir))
     config = _example("cloud").model_copy(
@@ -146,7 +118,7 @@ def test_the_file_store_overlay_declares_no_secrets() -> None:
     assert "secrets:" not in render(_example("cloud"))["compose.peyto.yaml"]
 
 
-def test_keychain_rendering_matches_the_golden_files() -> None:
+def test_keychain_rendering_matches_the_golden_files(check_golden: GoldenCheck) -> None:
     check_golden("cloud-keychain", render(_example("cloud-keychain")))
 
 
@@ -158,8 +130,11 @@ def test_the_command_carries_the_deployments_https_port() -> None:
     assert "--https-port 18443 -- docker compose" in render(config)["command.txt"]
 
 
-@pytest.mark.skipif(not _compose_ok(), reason="docker compose >= 2.24.4 needed")
-def test_compose_accepts_the_keychain_overlay_without_any_secret_file(tmp_path: Path) -> None:
+def test_compose_accepts_the_keychain_overlay_without_any_secret_file(
+    tmp_path: Path, compose_ok: bool
+) -> None:
+    if not compose_ok:
+        pytest.skip("docker compose >= 2.24.4 needed")
     out = tmp_path / "rendered"
     files = render(_example("cloud-keychain"), out_rel=str(out))
     write_rendered(files, out)

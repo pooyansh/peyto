@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from peyto.deploy.config import COMPOSE_TARGETS, DeployConfig
+from peyto.deploy.render.aws import render_aws
 from peyto.deploy.render.compose import render_compose
 
 __all__ = ["DEFAULT_OUT", "RenderError", "default_out", "render", "write_rendered"]
@@ -42,6 +43,8 @@ def render(
     out = out_rel or default_out(config)
     if config.target in COMPOSE_TARGETS:
         return render_compose(config, out, repo_env=repo_env)
+    if config.target == "aws":
+        return render_aws(config)
     raise RenderError(f"no renderer for target {config.target!r} yet")
 
 

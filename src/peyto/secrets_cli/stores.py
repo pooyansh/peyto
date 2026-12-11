@@ -2,18 +2,29 @@
 
 A store maps a secret name (``dsn_api``, ``ca.crt``) to its value. ``FileStore`` is the CI and
 headless fallback (the phase 1 layout); ``KeychainStore`` is the OS keychain; ``AwsStore``
-(Chunk 3) is Secrets Manager. Values are never logged or put in error messages.
+is Secrets Manager, written through the developer's SSO session. Values are never logged or put
+in error messages.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-__all__ = ["INDEX_ITEM", "FileStore", "KeychainStore", "SecretStore", "StoreError", "open_keychain"]
+from peyto.config.cloud_secrets import is_not_found
+
+__all__ = [
+    "INDEX_ITEM",
+    "AwsStore",
+    "FileStore",
+    "KeychainStore",
+    "SecretStore",
+    "StoreError",
+    "open_keychain",
+]
 
 INDEX_ITEM = "__peyto_index__"  # keyring cannot list items, so the store keeps their names
 # The index is split into items of at most this many characters, well under a Windows item
@@ -161,6 +172,54 @@ class KeychainStore:
                 self._call("delete", self._backend.delete_password, name)
         for item in reversed(self._index_items()):
             self._call("delete", self._backend.delete_password, item)
+
+
+class AwsStore:
+    """Secrets Manager secrets ``<prefix><name>``, created empty by the OpenTofu module.
+
+    The client is injected (boto3 ``secretsmanager`` in ``peyto-secrets``, a fake in tests). A
+    secret without a value reads as ``None``; writing a slot the module did not create is an
+    error that names it. Errors carry the exception type only, never its message.
+    """
+
+    def __init__(self, client: Any, prefix: str, known: Sequence[str] = ()) -> None:
+        self._client = client
+        self.prefix = prefix
+        self.known = tuple(known)  # the slots this deployment has, for ``names``
+        self.label = f"Secrets Manager {prefix}*"
+
+    def get(self, name: str) -> str | None:
+        try:
+            response = self._client.get_secret_value(SecretId=f"{self.prefix}{name}")
+        except Exception as exc:  # SDK errors have no common base class
+            if is_not_found(exc):
+                return None
+            raise StoreError(
+                f"Secrets Manager read of {self.prefix}{name} failed: {type(exc).__name__}"
+            ) from None
+        value = response.get("SecretString")
+        if isinstance(value, str):
+            return value
+        if response.get("SecretBinary") is not None:
+            raise StoreError(
+                f"secret {self.prefix}{name} holds a binary value; peyto expects SecretString"
+            )
+        return None
+
+    def put(self, name: str, value: str) -> None:
+        try:
+            self._client.put_secret_value(SecretId=f"{self.prefix}{name}", SecretString=value)
+        except Exception as exc:  # SDK errors have no common base class
+            if is_not_found(exc):
+                raise StoreError(
+                    f"secret slot {self.prefix}{name} does not exist; run tofu apply first"
+                ) from None
+            raise StoreError(
+                f"Secrets Manager write of {self.prefix}{name} failed: {type(exc).__name__}"
+            ) from None
+
+    def names(self) -> list[str]:
+        return [name for name in self.known if self.get(name) is not None]
 
 
 def _dump(names: list[str]) -> str:

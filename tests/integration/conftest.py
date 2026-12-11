@@ -55,9 +55,14 @@ def _mountable_docker_socket() -> None:
         os.environ["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _docker_socket() -> None:
+    """Every integration test, including ones that start their own container."""
+    _mountable_docker_socket()
+
+
 @pytest.fixture(scope="session")
 def postgres_container() -> Iterator[PostgresContainer]:
-    _mountable_docker_socket()
     container = PostgresContainer(
         "postgres:16", username="postgres", password="postgres", dbname="postgres"
     )

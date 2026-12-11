@@ -1,0 +1,302 @@
+# Deploying peyto to AWS
+
+The `aws` target runs the same image on ECS Fargate (ARM64), with two RDS PostgreSQL instances, an
+S3 bucket for MLflow artifacts, Secrets Manager, an Application Load Balancer and Cognito for
+sign-in. `peyto-deploy render` turns a deployment file into `terraform.tfvars.json`, and the
+OpenTofu module in `deploy/aws` turns that into resources. Every step up to the first apply is
+checked offline (`tofu validate` and `tofu test` with a mocked provider, see Offline checks). A
+real apply needs an AWS account and the account owner's go-ahead, and this document describes it
+but nothing in the repository runs it.
+
+## From the cloud rehearsal to AWS
+
+| Cloud rehearsal | AWS |
+|---|---|
+| Caddy | Application Load Balancer with one HTTPS listener and path rules |
+| Dex and oauth2-proxy | Cognito user pool, signed in by the load balancer (`authenticate-cognito`) |
+| MinIO | S3 bucket with the AWS-managed KMS key |
+| Secret files and the keychain | Secrets Manager, read by each task's own execution role |
+| Docker networks | Public, private and data subnets with security groups |
+| Container names (`api:8000`) | ECS Service Connect, with the same names and ports |
+| `docker compose up` | ECS services, one per unit, started by `start_services` |
+| One-shot containers (`migrate`, `bootstrap-key`) | Task definitions started with `aws ecs run-task` |
+
+The routes match the rehearsal. `/v1/online/*` goes to serve, `/v1/*` and `/healthz` go to the API,
+and both keep API keys with no sign-in. The interactive API docs (`/docs`, `/redoc` and
+`/openapi.json`) are not routed: the load balancer would hand them to the console sign-in, so
+reach them from inside the VPC or on a local stack. `/mlflow/*` and everything else (the console) pass
+through the Cognito sign-in first. The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
+the identity the load balancer signs, and a person whose Cognito group maps to no role is refused.
+
+## Prerequisites
+
+- OpenTofu 1.9 or newer, or Docker, because `scripts/tofu` runs OpenTofu 1.13 from a container
+  and every `tofu` command below works with that wrapper in its place.
+- AWS CLI v2 and an IAM Identity Center profile (`aws sso login --profile peyto`).
+- Docker with buildx, to push the images.
+- A domain. Either an ACM certificate in the region that you issued for it, or `manage_dns` (see
+  The domain and the certificate).
+- The `deploy` and `secrets-aws` extras of peyto (`uv sync --extra deploy --extra secrets-aws`).
+
+A rough monthly cost, as an estimate and not a quote, for the default region (`ca-central-1`) and
+the example file. The lean sizing, with one task per unit and `db.t4g.micro` databases in one
+availability zone, is about 200 USD. The largest part is Fargate, followed by the databases, the
+NAT gateway and the load balancer. Doubling the replicas and moving to larger databases lands at
+300 to 400 USD. Transfer, logs, S3, ECR and Secrets Manager are a small part of either.
+
+## The deployment file
+
+`deploy/examples/aws.peyto.deploy.yaml` is the starting point. Copy it, set `name`,
+`front_door.host`, the `aws` section and the replicas, and keep the copy out of the repository
+(`/peyto.deploy.yaml` is git-ignored).
+
+| Setting | Meaning |
+|---|---|
+| `aws.region` | Defaults to `ca-central-1`. |
+| `aws.certificate_arn` | An ACM certificate of the host, in the region. Not needed with `manage_dns`. |
+| `aws.manage_dns` | Default `false`. When `true` the module creates the Route 53 zone, the certificate and the alias record. |
+| `aws.postgres_version` | RDS engine version, default `16`, never older than 16. |
+| `aws.app_db`, `aws.features_db` | `instance_class`, `storage_gb` and `multi_az` of each instance. |
+| `aws.azs`, `aws.vpc_cidr` | Two or three zones, and the network range. |
+| `aws.deletion_protection` | Default `true`. Protects the databases, the user pool and the load balancer. |
+
+### The domain and the certificate
+
+With `manage_dns: false` you bring the certificate, and after the apply you create a CNAME from
+the host to the `alb_dns_name` output.
+
+With `manage_dns: true` the module makes a Route 53 zone named after `front_door.host`, requests a
+DNS-validated certificate in it, waits for validation and points the host at the load balancer.
+The zone is new, so delegate the host to it first: add an NS record for the host in the parent
+zone with the values of the `dns_name_servers` output. The validation can only finish once that
+delegation exists, so on the first apply run `tofu apply -target=aws_route53_zone.main` first,
+create the NS record, and then apply the rest.
+
+## State bucket and encryption
+
+State holds the Cognito client secret and database endpoints, so encrypt it on the client. Create
+one versioned, encrypted S3 bucket by hand (once), and a KMS key for the state. Nothing of this is
+in the module.
+
+```bash
+export TF_ENCRYPTION='
+key_provider "aws_kms" "state" {
+  kms_key_id = "alias/peyto-tofu-state"
+  region     = "ca-central-1"
+  key_spec   = "AES_256"
+}
+method "aes_gcm" "state" {
+  keys = key_provider.aws_kms.state
+}
+state {
+  method   = method.aes_gcm.state
+  enforced = true
+}
+plan {
+  method   = method.aes_gcm.state
+  enforced = true
+}
+'
+```
+
+The backend is partial. Its values come from `-backend-config` at `init` time, and
+`use_lockfile = true` locks the state in the bucket.
+
+```bash
+tofu -chdir=deploy/aws init \
+  -backend-config="bucket=example-peyto-tofu-state" \
+  -backend-config="key=prod/terraform.tfstate" \
+  -backend-config="region=ca-central-1" \
+  -backend-config="use_lockfile=true"
+```
+
+## Render and plan
+
+```bash
+uv run peyto-deploy -c prod.peyto.deploy.yaml render
+tofu -chdir=deploy/aws plan \
+  -var-file="$PWD/build/deploy/prod/terraform.tfvars.json" -out=prod.tfplan
+```
+
+Read the plan. It is what the account owner approves. The files `*.tfplan`, `*.tfstate*` and
+`deploy/aws/.terraform/` are git-ignored.
+
+## Apply
+
+This step changes a real account.
+
+```bash
+tofu -chdir=deploy/aws apply prod.tfplan
+```
+
+It creates everything with every service at zero tasks (`start_services` is `false`). Nothing runs
+before the images, secrets and one-shots below are in place.
+
+## Images
+
+```bash
+aws ecr get-login-password --region ca-central-1 \
+  | docker login --username AWS --password-stdin "$(tofu -chdir=deploy/aws output -raw ecr_platform_url | cut -d/ -f1)"
+docker buildx build --platform linux/arm64 \
+  -t "$(tofu -chdir=deploy/aws output -raw ecr_platform_url):0.1.0" --push .
+docker buildx build --platform linux/arm64 \
+  -t "$(tofu -chdir=deploy/aws output -raw ecr_mlflow_url):3.18.0" --push deploy/mlflow
+```
+
+The tags are the `image.tag` and `image.mlflow_tag` of the deployment file, and the repositories
+refuse to overwrite a tag. The upstream MLflow image has a `linux/arm64` build, so both images run
+on ARM64. The platform image carries `/etc/peyto/monitoring.yaml`, the monitor's alert rules.
+
+## Secrets
+
+The module creates one empty slot per secret under `peyto/<name>/`. `peyto-secrets` fills them
+from your own sign-in, so no value passes through OpenTofu or its state.
+
+```bash
+export AWS_PROFILE=peyto
+aws sso login
+tofu -chdir=deploy/aws output -json > build/deploy/prod/outputs.json
+uv run peyto-secrets -c prod.peyto.deploy.yaml init \
+  --tofu-outputs build/deploy/prod/outputs.json
+```
+
+It writes role passwords, the two API keys and every database login (`sslmode=require`), built
+from the two database endpoints. It never prints a value, and it keeps existing values, so it is
+safe to run again. The RDS administrator password is not among them: RDS manages it and rotates
+it, and the one-shots that need it read it from the RDS secret.
+
+## The one-shots
+
+Run these in order. Each is a task definition, started on the cluster in the private subnets.
+
+1. `migrate-app`
+2. `migrate-features`
+3. `bootstrap-admin-key`
+4. `bootstrap-scheduler-key`
+5. `feast-apply`
+
+```bash
+cluster="$(tofu -chdir=deploy/aws output -raw cluster_name)"
+network="$(tofu -chdir=deploy/aws output -raw run_task_network)"
+task="$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
+  --task-definition prod-migrate-app --network-configuration "$network" \
+  --query 'tasks[0].taskArn' --output text)"
+aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+aws ecs describe-tasks --cluster "$cluster" --tasks "$task" \
+  --query 'tasks[0].containers[0].exitCode'
+```
+
+The task definition of a unit is `<name>-<unit>`, and the `one_shot_task_definitions` output lists
+them. An exit code other than 0 stops the sequence. The container's log is the CloudWatch group
+`/peyto/<name>/<unit>`. The two migrations run with `--managed`, because the RDS administrator is
+not a superuser, and they set the role passwords from the secrets. Running a migration again is
+safe.
+
+## Start
+
+```bash
+tofu -chdir=deploy/aws apply \
+  -var-file="$PWD/build/deploy/prod/terraform.tfvars.json" -var start_services=true
+```
+
+## DNS and users
+
+Without `manage_dns`, create a CNAME from the host to the `alb_dns_name` output. Cognito allows no
+self sign-up, so create each person and put them in a group. The groups are `peyto-viewer`,
+`peyto-approver` and `peyto-admin`.
+
+```bash
+pool="$(tofu -chdir=deploy/aws output -raw cognito_user_pool_id)"
+aws cognito-idp admin-create-user --user-pool-id "$pool" --username person@example.com
+aws cognito-idp admin-add-user-to-group --user-pool-id "$pool" \
+  --username person@example.com --group-name peyto-admin
+```
+
+## Check
+
+```bash
+uv run peyto-deploy -c prod.peyto.deploy.yaml check --live
+```
+
+It requests `/healthz` (expects 200) and the console and MLflow addresses (expect a redirect to
+the Cognito sign-in). It uses the public certificate store.
+
+## Loading data
+
+The `load` one-shot runs `peyto-load` as `feature_loader` inside the network, so the private
+feature store never needs to be opened. Its task role can only read the `ingest/` prefix of the
+artifact bucket.
+
+```bash
+aws s3 cp obs.parquet "$(tofu -chdir=deploy/aws output -raw ingest_uri)obs.parquet"
+uri="$(tofu -chdir=deploy/aws output -raw ingest_uri)obs.parquet"
+aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
+  --task-definition prod-load --network-configuration "$network" \
+  --overrides '{"containerOverrides":[{"name":"load","command":["peyto-load","--dataset","target_daily","--file","'"$uri"'","--loaded-at","2026-12-10T00:00:00Z"]}]}'
+```
+
+Wait for the task and read its exit code as above.
+
+## Updating a running deployment
+
+Push a new image tag, change `image.tag`, render, plan and apply. ECS then replaces the tasks one
+service at a time.
+
+- Every service keeps its full capacity during a deployment. A new task starts and has to be
+  healthy before an old one stops (100 percent minimum healthy, 200 percent maximum). A service
+  behind the load balancer gets 60 seconds of grace before a failing health check counts.
+- A deployment that does not become healthy rolls back by itself (the circuit breaker).
+- A worker has 120 seconds between SIGTERM and being killed. It then stops claiming jobs and
+  finishes the one it has. A job that runs longer is cut off. Its heartbeat stops, the lease
+  runs out and the queue hands the job to another worker, which runs it again.
+- A rolling update runs the old and the new code side by side, so a migration only adds columns,
+  tables and functions. Removals ship in a later release, once no running version uses the old
+  objects. Run the migration one-shots before the services are replaced.
+
+Canary releases for code and models are not part of this phase.
+
+## Rotation
+
+In this order.
+
+1. `uv run peyto-secrets -c prod.peyto.deploy.yaml init --force --tofu-outputs build/deploy/prod/outputs.json`
+   writes new values into every slot.
+2. Run the `migrate-app` and `migrate-features` one-shots again. Their commands carry
+   `--managed --set-passwords <roles>`, so Postgres takes the new role passwords.
+3. Run `bootstrap-admin-key` and `bootstrap-scheduler-key` again. They register the new keys.
+4. Restart every service so each task reads the new values.
+
+```bash
+aws ecs update-service --cluster "$cluster" --service api --force-new-deployment
+```
+
+`--force` also replaces the two API keys, and re-bootstrapping adds the new keys beside the old
+ones. A key registered earlier stays valid until it expires, and nothing in these steps revokes
+it. Give the old keys an end with `peyto-api rotate-key --principal P --grace 24h` (see API keys in
+`docs/deploy.md`), or avoid `--force` and rotate keys alone with that command. The RDS
+administrator password rotates on its own and needs no step here.
+
+## Offline checks
+
+```bash
+scripts/tofu -chdir=deploy/aws init -backend=false -input=false
+scripts/tofu -chdir=deploy/aws validate
+scripts/tofu -chdir=deploy/aws test \
+  -var-file=../../tests/unit/deploy/golden/aws/terraform.tfvars.json
+```
+
+`tofu test` uses a mocked AWS provider, so it needs no account, credentials or network except the
+one-time download of the provider. The test suite `tests/unit/deploy/test_aws_module.py` runs the
+same commands through `scripts/tofu` and skips when Docker is not available.
+
+## Teardown
+
+Set `aws.deletion_protection` to `false`, render and apply, so the databases, the user pool and
+the load balancer lose their protection, and then destroy.
+
+```bash
+tofu -chdir=deploy/aws destroy \
+  -var-file="$PWD/build/deploy/prod/terraform.tfvars.json"
+```
+
+Secrets are deleted at once when protection is off, and kept for 30 days when it is on.
