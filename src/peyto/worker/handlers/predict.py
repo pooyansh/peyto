@@ -127,7 +127,10 @@ def _publish_official(
         _discard_quietly(conn, lease)
 
 
-def _store_adhoc(conn: psycopg.Connection[Any], lease: Lease, rows: list[dict[str, Any]]) -> None:
+def _store_adhoc(
+    conn: psycopg.Connection[Any], lease: Lease, keeper: LeaseKeeper, rows: list[dict[str, Any]]
+) -> None:
+    keeper.check()  # the adhoc insert is not fenced by the lease token
     insert_adhoc(conn, lease.job.purpose, rows)
     QueueClient(conn).finish(lease, "SUCCEEDED", strict=True)
 
@@ -233,4 +236,4 @@ def handle_predict(
     if job.purpose == OFFICIAL:
         _publish_official(conn, lease, keeper, rows)
     else:
-        _store_adhoc(conn, lease, rows)
+        _store_adhoc(conn, lease, keeper, rows)

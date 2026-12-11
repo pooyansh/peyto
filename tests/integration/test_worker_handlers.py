@@ -18,18 +18,20 @@ from testcontainers.community.postgres import PostgresContainer
 
 from peyto.contracts import Capabilities
 from peyto.features import InMemoryFeatureSource
-from peyto.jobqueue import LeaseLost, QueueClient
+from peyto.jobqueue import LeaseKeeper, LeaseLost, QueueClient
 from peyto.plugins.discovery import discover_plugins
 from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.promotion.evidence import assemble_evidence
 from peyto.promotion.gate import evaluate as gate_evaluate
-from peyto.registry import FilesystemRegistry
+from peyto.registry import FilesystemRegistry, VersionNotFound
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecStore
 from peyto.testing.synthetic import make_inputs
 from peyto.timegrid import FixedGrid, last_complete
 from peyto.worker.context import WorkerContext
+from peyto.worker.handlers import train as train_handler
 from peyto.worker.handlers.backtest import handle_backtest
+from peyto.worker.handlers.train import handle_train
 from peyto.worker.loop import run_once
 
 pytestmark = pytest.mark.integration
@@ -777,3 +779,29 @@ def test_predict_stale_history_after_deadline_fails(
     assert row["state"] == "FAILED"
     assert row["error"].startswith("stale history")
     assert row["deferrals"] == 0
+
+
+def test_train_does_not_register_once_its_lease_was_released_during_the_fit(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.job(kind="train", queue="experiment")
+    ctx = env.ctx("exp_role")
+    conn = ctx.connect()
+    lease = QueueClient(conn).claim("experiment", "w1")
+    assert lease is not None
+    keeper = LeaseKeeper(ctx.connect, lease)
+    keeper.start()
+    real_fit = train_handler._fit
+
+    def fit_then_drain_releases(*args: Any, **kwargs: Any) -> Any:
+        out = real_fit(*args, **kwargs)
+        keeper.abandon()  # what the drain does just before it releases the job
+        return out
+
+    monkeypatch.setattr(train_handler, "_fit", fit_then_drain_releases)
+    with pytest.raises(LeaseLost):
+        handle_train(ctx, conn, lease, keeper)
+    keeper.stop()
+    conn.close()
+    with pytest.raises(VersionNotFound):  # nothing was registered
+        FilesystemRegistry(env.registry_root).list_versions(env.spec)

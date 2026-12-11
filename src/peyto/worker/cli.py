@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, psycopg.Error, OSError) as exc:
         print(f"peyto-worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
-    drain = Drain(ctx.connect, ctx.lineage, seconds=args.drain_seconds)
+    drain = Drain(ctx, seconds=args.drain_seconds)
     drain.start()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: drain.request_stop())

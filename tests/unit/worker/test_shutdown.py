@@ -108,9 +108,14 @@ def test_process_brackets_the_job_with_the_drain(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(loop, "QueueClient", lambda conn: MagicMock(claim=lambda *a, **k: lease))
     monkeypatch.setattr(loop, "LeaseKeeper", lambda *a, **k: MagicMock())
     monkeypatch.setattr(loop, "emit_start", lambda *a: None)
-    monkeypatch.setattr(loop, "emit_end", lambda *a: None)
+    monkeypatch.setattr(loop, "emit_start", lambda *a: "START")
+    calls: list[str] = []
+    monkeypatch.setattr(loop, "emit_end", lambda *a: calls.append("emit_end"))
     monkeypatch.setattr(loop, "_dispatch", lambda *a: None)
     drain = MagicMock()
+    drain.job_finished.side_effect = lambda: calls.append("job_finished")
     ctx = MagicMock()
     assert loop._process(ctx, "experiment", MagicMock(), drain) is True
     assert [c[0] for c in drain.method_calls] == ["job_started", "job_finished"]
+    assert drain.job_started.call_args.args[2] == "START"  # the drain can emit the end itself
+    assert calls == ["job_finished", "emit_end"]  # the drain is told before the terminal event

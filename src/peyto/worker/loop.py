@@ -69,10 +69,10 @@ def _process(
         return False
     keeper = LeaseKeeper(ctx.connect, lease)
     keeper.start()
-    if drain is not None:
-        drain.job_started(lease, keeper)
     failed_before = ctx.lineage.failures
     started = emit_start(ctx, conn, lease)
+    if drain is not None:
+        drain.job_started(lease, keeper, started)
     try:
         _dispatch(ctx, conn, lease, keeper, ctx.lineage.failures - failed_before)
     except LeaseLost:
@@ -83,9 +83,9 @@ def _process(
         _fail_job(ctx, conn, lease, f"{type(exc).__name__}: {exc}")
     finally:
         keeper.stop()
-        emit_end(ctx, conn, lease, started)
         if drain is not None:
-            drain.job_finished()
+            drain.job_finished()  # before the terminal event: a release then emits it instead
+        emit_end(ctx, conn, lease, started)
     return True
 
 

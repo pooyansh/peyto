@@ -246,6 +246,7 @@ def handle_train(
     version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
     tags = _tags(cls, lease, cfg_hash, choice, window)
     for key, value in tags.items():
+        keeper.check()  # a released job must not keep tagging a version it no longer owns
         ctx.registry.set_tag(name, version, key, value)
     queue = QueueClient(conn)
     queue.record_manifest(
