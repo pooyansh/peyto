@@ -724,6 +724,39 @@ def test_online_forecast_equals_the_published_batch_forecast(sl: Slice, served: 
     assert logged == [(1, sl.origin, ["s0", "s1", "s2"])]
 
 
+def test_online_forecast_with_a_target_returns_the_published_rows_of_that_period(
+    sl: Slice, served: Serving
+) -> None:
+    period = next_periods(sl.grid, sl.origin, 2)[1]  # the h=2 period
+    target = period.start + (period.end - period.start) / 2
+
+    got = _forecast(served, sl, target=target.isoformat())
+
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["h"] == 2
+    assert datetime.fromisoformat(body["target_period"]["start"]) == period.start
+    assert datetime.fromisoformat(body["target_period"]["end"]) == period.end
+    published = _published(sl)
+    assert sorted(r["series_id"] for r in body["rows"]) == [f"s{i}" for i in range(N_SERIES)]
+    for row in body["rows"]:
+        assert datetime.fromisoformat(row["ds"]) == period.start
+        stored = published[(row["series_id"], 2)]
+        assert np.float32(row["mean"]) == np.float32(stored["yhat"])
+        assert np.float32(row["quantiles"]["q50"]) == np.float32(stored["q50"])
+    logged = (
+        sl.db["super"]
+        .execute(
+            "SELECT target, response FROM forecast.online_requests WHERE spec = %s", (sl.name,)
+        )
+        .fetchall()
+    )
+    assert len(logged) == 1 and logged[0][0] == target
+    assert logged[0][1] == body  # the stored response is exactly what was sent
+    past = _forecast(served, sl, target=sl.origin.isoformat())
+    assert past.status_code == 422 and past.json()["detail"]["reason"] == "already_observed"
+
+
 def test_online_forecast_is_stale_once_the_clock_moves_past_the_loaded_history(
     sl: Slice, served: Serving
 ) -> None:

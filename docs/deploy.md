@@ -137,7 +137,8 @@ work as before. With `allow_stale` the period is matched against the origin the 
 at, not the clock's origin: the answer is flagged `stale: true`, and a time that is already
 observed at the clock's origin can still be forecast from the older one, with a larger `h`
 than a fresh answer would give. Without `allow_stale` a stale window is 409, as always. The request log keeps the `target`
-next to the response.
+(in UTC) in its own column, `forecast.online_requests.target` (migration 141), and the stored
+`response` is exactly what was sent.
 
 A time that cannot be answered is 422 before the model runs. The `detail` holds `message`,
 `reason` and `boundary`. The boundary is always inside the forecastable window, from the first
