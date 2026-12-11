@@ -123,6 +123,56 @@ every served spec has a champion loaded and the online store answers; `GET /heal
 liveness. Online answers need a fresh `target_recent`: the `materialize` step rebuilds it every
 period, and a request whose history ends before the origin is 409 unless `allow_stale` is set.
 
+#### Forecasting one time with `target`
+
+`POST /v1/online/forecast` takes an optional `target`, a time with a timezone (a time without one
+is 422). peyto finds the grid period of the spec that contains it (`start <= target < end`, so a
+time exactly at a bar start belongs to that bar) and returns only that period's rows, one per
+requested series, from the newest complete origin. The answer has the usual shape plus
+`target_period` (`start`, `end`) and `h`, the lag of that period. Without `target` neither field
+is present and the answer is unchanged. `model_version`, `allow_stale` and `PEYTO_SERVE_MAX_SERIES`
+work as before. With `allow_stale` the period is matched against the origin the answer is made
+at, so `h` can differ from the one at the clock's origin. The request log keeps the `target`
+next to the response.
+
+A time that cannot be answered is 422 before the model runs. The `detail` holds `message`,
+`reason` and `boundary`, a time you can retry with:
+
+| `reason` | Meaning | `boundary` |
+|---|---|---|
+| `not_a_period` | no period contains the time (a night on a session grid, a holiday on a market grid) | start of the next period |
+| `already_observed` | the period starts at or before the origin | the origin |
+| `in_forecast_gap` | the period lies in the horizon's `gap` | start of the first forecastable period |
+| `beyond_horizon` | the period starts after the last horizon step | start of the last forecastable period |
+
+On a 10-minute grid with the origin at 11:50 UTC and a horizon of 4 steps:
+
+```bash
+curl -s -X POST http://localhost:8001/v1/online/forecast -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"spec": "spec_a", "series": ["a", "b"], "target": "2026-12-08T12:14:00Z"}'
+```
+
+```json
+{
+  "origin": "2026-12-08T11:50:00Z",
+  "target_period": {"start": "2026-12-08T12:10:00Z", "end": "2026-12-08T12:20:00Z"},
+  "h": 2,
+  "rows": [
+    {"series_id": "a", "ds": "2026-12-08T12:10:00Z", "h": 2, "mean": 101.3,
+     "quantiles": {"q10": 99.1, "q50": 101.3, "q90": 103.6}}
+  ]
+}
+```
+
+(`spec`, `spec_version`, `model_version`, `as_of`, `stale` and the rows of `b` are as without
+`target`.) On a daily market-day grid a `target` of any time on Friday 2026-12-11 in the grid's
+timezone returns that day's period, and a time on the holiday Thursday 2026-12-10 is 422 with
+`reason: not_a_period` and `boundary` set to Friday's start, for example
+`2026-12-11T05:00:00+00:00` for `America/Toronto`.
+
+Matching a past moment (the forecast as it was at that time) is not supported; see I-40.
+
 With `PEYTO_SERVE_SPECS=*` serve lists `core.specs` at every refresh and serves each stored spec.
 A spec stored after a refresh is unknown (404) until the next one, and a spec that has no
 champion yet answers 503 without making `/readyz` fail. In both modes a spec that is added or
