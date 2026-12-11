@@ -17,6 +17,7 @@ __all__ = [
 ]
 
 _EPSILON = timedelta(microseconds=1)
+_MID_YEAR = 5000  # a time that overflows UTC is far past below this year, far future above
 
 
 class TargetError(ValueError):
@@ -74,7 +75,25 @@ def _next_start(grid: TimeGrid, at: datetime) -> datetime | None:
 
 
 def _iso(t: datetime) -> str:
-    return to_utc(t).isoformat()
+    try:
+        return to_utc(t).isoformat()
+    except OverflowError:
+        return t.isoformat()
+
+
+def _outside_utc_range(at: datetime, window: tuple[datetime, datetime]) -> TargetError:
+    """The error for a time whose UTC value is not representable: far past or far future."""
+    first, last = window
+    if at.year < _MID_YEAR:
+        return AlreadyObserved(
+            f"{_iso(at)} is long before the forecast; the first forecastable period starts at "
+            f"{_iso(first)}",
+            first,
+        )
+    return BeyondHorizon(
+        f"{_iso(at)} is past the horizon; the last forecastable period starts at {_iso(last)}",
+        last,
+    )
 
 
 def resolve_target(
@@ -87,6 +106,9 @@ def resolve_target(
 ) -> tuple[Period, int]:
     """Find the forecast period that contains ``at`` and its lag.
 
+    Every error carries a ``boundary`` inside the forecastable window, from the first to the
+    last target start, so retrying with it succeeds.
+
     Args:
         grid: The served grid.
         origin: Start of the origin period the forecast is made at.
@@ -98,39 +120,46 @@ def resolve_target(
         The period with ``start <= at < end`` and its lag ``h`` (``gap + 1`` for the first).
 
     Raises:
-        NotAPeriod: If no period of the grid contains ``at``.
-        AlreadyObserved: If the period starts at or before the origin.
-        InForecastGap: If the period lies between the origin and the first target.
-        BeyondHorizon: If the period starts after the last target.
+        NotAPeriod: If no period of the grid contains ``at`` but one lies ahead in the horizon.
+        AlreadyObserved: If ``at`` is before the end of the origin period.
+        InForecastGap: If ``at`` lies between the origin and the first target.
+        BeyondHorizon: If ``at`` is at or after the end of the last target.
     """
-    at, origin = to_utc(at), to_utc(origin)
-    period = _containing(grid, at)
+    first, last = targets[0].start, targets[-1].start
+    try:
+        at, origin = to_utc(at), to_utc(origin)
+    except OverflowError:
+        raise _outside_utc_range(at, (first, last)) from None
+    if at >= targets[-1].end:
+        raise BeyondHorizon(
+            f"{_iso(at)} is past the horizon; the last forecastable period starts at {_iso(last)}",
+            last,
+        )
+    period = None if at < origin else _containing(grid, at)
+    if at < origin or (period is not None and period.start <= origin):
+        raise AlreadyObserved(
+            f"{_iso(at)} is already observed (the origin period starts at {_iso(origin)}); "
+            f"the first forecastable period starts at {_iso(first)}",
+            first,
+        )
     if period is None:
         following = _next_start(grid, at)
-        if following is None:
-            raise NotAPeriod(f"{_iso(at)} is not in any period of the grid", None)
+        if following is None or following < first:
+            raise InForecastGap(
+                f"{_iso(at)} is in the forecast gap; the first forecastable period starts at "
+                f"{_iso(first)}",
+                first,
+            )
         raise NotAPeriod(
             f"{_iso(at)} is not in any period of the grid; the next period starts at "
             f"{_iso(following)}",
             following,
         )
-    if period.start <= origin:
-        raise AlreadyObserved(
-            f"{_iso(at)} is in a period that starts at or before the origin {_iso(origin)}; "
-            "it is already observed",
-            origin,
-        )
-    first, last = targets[0].start, targets[-1].start
     if period.start < first:
         raise InForecastGap(
             f"{_iso(at)} is in the forecast gap; the first forecastable period starts at "
             f"{_iso(first)}",
             first,
-        )
-    if period.start > last:
-        raise BeyondHorizon(
-            f"{_iso(at)} is past the horizon; the last forecastable period starts at {_iso(last)}",
-            last,
         )
     index = next(i for i, p in enumerate(targets) if p.start == period.start)
     return targets[index], gap + 1 + index

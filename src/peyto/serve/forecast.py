@@ -117,6 +117,26 @@ def _rows(table: pa.Table, quantiles: Sequence[float]) -> tuple[ForecastRow, ...
     )
 
 
+def _target_rows(
+    rows: tuple[ForecastRow, ...], series: Sequence[str], period: Period
+) -> tuple[ForecastRow, ...]:
+    """The rows at the period's start, chosen by time, not by the model's numbering of ``h``.
+
+    Raises:
+        SanityFailed: If the model gave anything but exactly one row per requested series there.
+    """
+    picked = tuple(r for r in rows if r.ds == period.start)
+    got = sorted(r.series_id for r in picked)
+    if got != sorted(set(series)):
+        raise SanityFailed(
+            [
+                f"target period {period.start.isoformat()}: expected one row per requested "
+                f"series ({len(set(series))}), the model gave {len(picked)}"
+            ]
+        )
+    return picked
+
+
 def _answer_origin(
     windows: Mapping[str, OnlineWindow | None],
     series: Sequence[str],
@@ -200,7 +220,7 @@ def online_forecast(
         raise SanityFailed(problems)
     rows = _rows(output.table, output.quantiles)
     if chosen is not None:
-        rows = tuple(r for r in rows if r.h == chosen[1])
+        rows = _target_rows(rows, series, chosen[0])
     return OnlineForecast(
         spec=spec.metadata.name,
         spec_version=served.version,

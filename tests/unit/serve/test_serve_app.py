@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as clock_time
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from fastapi.testclient import TestClient
 from serve_fakes import NAME, ORIGIN, STEP, Env
@@ -332,8 +334,8 @@ def test_a_naive_target_is_422(env: Env) -> None:
 @pytest.mark.parametrize(
     ("target", "reason", "boundary"),
     [
-        ("2026-12-08T11:55:00Z", "already_observed", "2026-12-08T11:50:00Z"),
-        ("2026-12-08T11:50:00Z", "already_observed", "2026-12-08T11:50:00Z"),
+        ("2026-12-08T11:55:00Z", "already_observed", "2026-12-08T12:00:00Z"),
+        ("2026-12-08T11:50:00Z", "already_observed", "2026-12-08T12:00:00Z"),
         ("2026-12-08T12:40:00Z", "beyond_horizon", "2026-12-08T12:30:00Z"),
     ],
 )
@@ -388,3 +390,111 @@ def test_a_target_error_does_not_run_the_model(env: Env) -> None:
 
     assert _post(env, target="2026-12-08T11:55:00Z").status_code == 422
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "target", ["2026-12-08T11:55:00Z", "2026-12-08T12:40:00Z", "2026-12-09T03:00:00Z"]
+)
+def test_retrying_with_the_boundary_of_a_422_is_answered(env: Env, target: str) -> None:
+    refused = _post(env, target=target)
+    assert refused.status_code == 422
+
+    boundary = refused.json()["detail"]["boundary"]
+    retried = _post(env, target=boundary)
+
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["target_period"]["start"] == boundary.replace("+00:00", "Z")
+
+
+def test_retrying_after_the_forecast_gap_and_a_night_is_answered() -> None:
+    gap_env = Env(gap=2)
+    gap_env.store.put("a", ORIGIN)
+    refused = _post(gap_env, series=["a"], target="2026-12-08T12:14:00Z")
+    assert (
+        _post(gap_env, series=["a"], target=refused.json()["detail"]["boundary"]).status_code == 200
+    )
+
+    days = [date(2026, 12, d) for d in range(1, 31)]
+    night = Env(grid=CalendarGrid(days, "UTC", STEP, (clock_time(0, 0), clock_time(12, 20))))
+    night.store.put("a", ORIGIN)
+    refused = _post(night, series=["a"], target="2026-12-08T12:25:00Z")
+    assert refused.json()["detail"]["reason"] == "not_a_period"
+    assert (
+        _post(night, series=["a"], target=refused.json()["detail"]["boundary"]).status_code == 200
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "reason"),
+    [
+        ("9999-12-31T23:59:59.999999Z", "beyond_horizon"),
+        ("0001-01-01T00:00:00+05:00", "already_observed"),
+        ("0001-01-01T00:00:00Z", "already_observed"),
+    ],
+)
+def test_an_extreme_target_is_422_never_500(env: Env, target: str, reason: str) -> None:
+    got = _post(env, target=target)
+
+    assert got.status_code == 422, got.text
+    assert got.json()["detail"]["reason"] == reason
+
+
+def test_the_target_row_is_chosen_by_its_time_not_by_the_model_numbering_of_h(env: Env) -> None:
+    model = env.cache.get_served(NAME, None)[1].model
+    original = model.predict
+
+    def renumbered(*a: Any, **k: Any) -> Any:
+        out = original(*a, **k)
+        table = out.table
+        at = table.schema.get_field_index("h")
+        table = table.set_column(
+            at, "h", pc.subtract(pa.scalar(5, pa.int32()), table["h"])
+        )  # 1..4 become 4..1
+        return type(out)(table, out.quantiles)
+
+    model.predict = renumbered  # type: ignore[method-assign]
+    data = _post(env, target=TARGET).json()
+
+    assert data["h"] == 2
+    assert [r["ds"] for r in data["rows"]] == ["2026-12-08T12:10:00Z"] * 2
+
+
+def test_a_model_without_exactly_one_row_per_series_at_the_target_is_500(env: Env) -> None:
+    model = env.cache.get_served(NAME, None)[1].model
+    original = model.predict
+
+    def shifted(*a: Any, **k: Any) -> Any:
+        out = original(*a, **k)
+        table = out.table
+        at = table.schema.get_field_index("ds")
+        table = table.set_column(at, "ds", pc.add(table["ds"], pa.scalar(timedelta(hours=1))))
+        return type(out)(table, out.quantiles)
+
+    model.predict = shifted  # type: ignore[method-assign]
+    got = _post(env, target=TARGET)
+
+    assert got.status_code == 500
+    assert "target" in got.json()["detail"]
+    assert env.logged == []
+
+
+def test_the_openapi_schema_has_target_fields_only_on_the_targeted_answer(env: Env) -> None:
+    spec = TestClient(env.app).get("/openapi.json").json()
+    schemas = spec["components"]["schemas"]
+
+    assert "target_period" not in schemas["ForecastOut"]["properties"]
+    assert "h" not in schemas["ForecastOut"]["properties"]
+    assert {"target_period", "h"} <= set(schemas["TargetForecastOut"]["required"])
+
+
+def test_a_stale_answer_with_a_target_is_matched_at_the_origin_it_is_made_at(env: Env) -> None:
+    env.now = env.now + 3 * STEP  # the clock's origin is 12:20; the window ends at 12:00
+    for sid in ("a", "b"):
+        env.store.put(sid, ORIGIN + STEP)
+
+    assert _post(env, target=TARGET).status_code == 409  # never silently stale
+    data = _post(env, target=TARGET, allow_stale=True).json()
+
+    # 12:14 is already observed against the clock origin but still forecastable from 12:00.
+    assert data["stale"] is True and data["origin"] == "2026-12-08T12:00:00Z"
+    assert data["h"] == 1

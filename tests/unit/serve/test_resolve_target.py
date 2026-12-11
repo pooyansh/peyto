@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -70,7 +70,7 @@ def test_a_time_at_or_before_the_origin_is_already_observed(minute: int) -> None
         _resolve(FixedGrid(STEP, "UTC"), ORIGIN, datetime(2026, 12, 8, 11, minute, tzinfo=UTC))
 
     assert "2026-12-08T11:50:00+00:00" in str(err.value)
-    assert err.value.boundary == ORIGIN
+    assert err.value.boundary == datetime(2026, 12, 8, 12, 0, tzinfo=UTC)  # the first forecastable
 
 
 def test_a_time_inside_the_gap_names_the_first_forecastable_period() -> None:
@@ -147,3 +147,70 @@ def test_a_session_grid_matches_a_bar_inside_the_session() -> None:
 def test_all_target_errors_share_a_base() -> None:
     for exc in (NotAPeriod, AlreadyObserved, InForecastGap, BeyondHorizon):
         assert issubclass(exc, TargetError)
+
+
+def test_every_boundary_is_a_time_that_resolves_when_retried() -> None:
+    grid = FixedGrid(STEP, "UTC")
+    for at in (
+        datetime(2026, 12, 8, 11, 55, tzinfo=UTC),  # observed
+        datetime(2026, 12, 8, 12, 5, tzinfo=UTC),  # gap
+        datetime(2026, 12, 8, 13, 0, tzinfo=UTC),  # beyond
+    ):
+        with pytest.raises(TargetError) as err:
+            _resolve(grid, ORIGIN, at, gap=1)
+        assert err.value.boundary is not None
+        _resolve(grid, ORIGIN, err.value.boundary, gap=1)  # does not raise
+
+
+def _night_grid() -> CalendarGrid:
+    days = [date(2026, 12, d) for d in range(7, 12)]
+    return CalendarGrid(days, "UTC", STEP * 3, (time(9, 30), time(10, 30)))
+
+
+def test_a_night_before_the_origin_is_already_observed_not_a_missing_period() -> None:
+    origin = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    with pytest.raises(AlreadyObserved) as err:
+        _resolve(_night_grid(), origin, datetime(2026, 12, 8, 22, 0, tzinfo=UTC), steps=2)
+
+    assert err.value.boundary == datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
+    _resolve(_night_grid(), origin, err.value.boundary, steps=2)
+
+
+def test_a_night_past_the_horizon_is_beyond_the_horizon_not_a_missing_period() -> None:
+    origin = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+    with pytest.raises(BeyondHorizon) as err:
+        _resolve(_night_grid(), origin, datetime(2026, 12, 10, 22, 0, tzinfo=UTC), steps=2)
+
+    assert err.value.boundary == datetime(2026, 12, 9, 10, 0, tzinfo=UTC)  # the last target
+    _resolve(_night_grid(), origin, err.value.boundary, steps=2)
+
+
+def test_a_night_between_the_origin_and_the_first_target_names_the_next_open() -> None:
+    origin = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+    with pytest.raises(NotAPeriod) as err:
+        _resolve(_night_grid(), origin, datetime(2026, 12, 8, 22, 0, tzinfo=UTC), steps=2)
+
+    assert err.value.boundary == datetime(2026, 12, 9, 9, 30, tzinfo=UTC)
+
+
+def test_a_night_inside_the_gap_is_clamped_to_the_first_forecastable_period() -> None:
+    origin = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+    with pytest.raises(InForecastGap) as err:
+        _resolve(_night_grid(), origin, datetime(2026, 12, 8, 22, 0, tzinfo=UTC), steps=2, gap=2)
+
+    assert err.value.boundary == datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
+    _resolve(_night_grid(), origin, err.value.boundary, steps=2, gap=2)
+
+
+def test_a_far_future_time_is_beyond_the_horizon() -> None:
+    at = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+    with pytest.raises(BeyondHorizon):
+        _resolve(FixedGrid(STEP, "UTC"), ORIGIN, at)
+
+
+def test_a_far_past_time_is_already_observed_even_when_its_utc_value_overflows() -> None:
+    at = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5)))
+    with pytest.raises(AlreadyObserved) as err:
+        _resolve(FixedGrid(STEP, "UTC"), ORIGIN, at)
+
+    assert err.value.boundary == datetime(2026, 12, 8, 12, 0, tzinfo=UTC)

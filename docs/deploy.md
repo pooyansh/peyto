@@ -129,21 +129,26 @@ period, and a request whose history ends before the origin is 409 unless `allow_
 is 422). peyto finds the grid period of the spec that contains it (`start <= target < end`, so a
 time exactly at a bar start belongs to that bar) and returns only that period's rows, one per
 requested series, from the newest complete origin. The answer has the usual shape plus
-`target_period` (`start`, `end`) and `h`, the lag of that period. Without `target` neither field
-is present and the answer is unchanged. `model_version`, `allow_stale` and `PEYTO_SERVE_MAX_SERIES`
+`target_period` (`start`, `end`) and `h`, the lag of that period. These two fields are present
+only when `target` was sent; without it the answer is unchanged. The rows are chosen by the
+period's start time, and a model that does not give exactly one row per requested series there
+is a 500. `model_version`, `allow_stale` and `PEYTO_SERVE_MAX_SERIES`
 work as before. With `allow_stale` the period is matched against the origin the answer is made
-at, so `h` can differ from the one at the clock's origin. The request log keeps the `target`
+at, not the clock's origin: the answer is flagged `stale: true`, and a time that is already
+observed at the clock's origin can still be forecast from the older one, with a larger `h`
+than a fresh answer would give. Without `allow_stale` a stale window is 409, as always. The request log keeps the `target`
 next to the response.
 
 A time that cannot be answered is 422 before the model runs. The `detail` holds `message`,
-`reason` and `boundary`, a time you can retry with:
+`reason` and `boundary`. The boundary is always inside the forecastable window, from the first
+to the last forecastable period's start, so sending it as the `target` is answered:
 
 | `reason` | Meaning | `boundary` |
 |---|---|---|
-| `not_a_period` | no period contains the time (a night on a session grid, a holiday on a market grid) | start of the next period |
-| `already_observed` | the period starts at or before the origin | the origin |
+| `not_a_period` | no period contains the time but a forecastable one follows (a night on a session grid, a holiday on a market grid) | start of the next period |
+| `already_observed` | the time is before the end of the origin period, in a period or in a night | start of the first forecastable period |
 | `in_forecast_gap` | the period lies in the horizon's `gap` | start of the first forecastable period |
-| `beyond_horizon` | the period starts after the last horizon step | start of the last forecastable period |
+| `beyond_horizon` | the time is at or after the end of the last horizon period, also in a night, and any far-future time | start of the last forecastable period |
 
 On a 10-minute grid with the origin at 11:50 UTC and a horizon of 4 steps:
 
@@ -168,7 +173,7 @@ curl -s -X POST http://localhost:8001/v1/online/forecast -H "X-API-Key: $KEY" \
 (`spec`, `spec_version`, `model_version`, `as_of`, `stale` and the rows of `b` are as without
 `target`.) On a daily market-day grid a `target` of any time on Friday 2026-12-11 in the grid's
 timezone returns that day's period, and a time on the holiday Thursday 2026-12-10 is 422 with
-`reason: not_a_period` and `boundary` set to Friday's start, for example
+`reason: not_a_period` and `boundary` set to Friday's start (when Friday is inside the horizon), for example
 `2026-12-11T05:00:00+00:00` for `America/Toronto`.
 
 Matching a past moment (the forecast as it was at that time) is not supported; see I-40.

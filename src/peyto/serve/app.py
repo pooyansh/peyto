@@ -108,8 +108,13 @@ class ForecastOut(BaseModel):
     as_of: AwareDatetime
     stale: bool
     rows: list[ForecastRowOut]
-    target_period: TargetPeriodOut | None = None
-    h: int | None = None
+
+
+class TargetForecastOut(ForecastOut):
+    """The response to a request with ``target``: the rows of one period, plus which period."""
+
+    target_period: TargetPeriodOut
+    h: int
 
 
 class FeaturesOut(BaseModel):
@@ -132,22 +137,20 @@ def get_clock(request: Request) -> Clock:
     return clock
 
 
-def _out(result: OnlineForecast) -> ForecastOut:
-    return ForecastOut(
-        spec=result.spec,
-        spec_version=result.spec_version,
-        model_version=result.model_version,
-        origin=result.origin,
-        as_of=result.as_of,
-        stale=result.stale,
-        rows=[ForecastRowOut(**vars(r)) for r in result.rows],
-        target_period=(
-            None
-            if result.target_period is None
-            else TargetPeriodOut(start=result.target_period.start, end=result.target_period.end)
-        ),
-        h=result.h,
-    )
+def _out(result: OnlineForecast) -> ForecastOut | TargetForecastOut:
+    common: dict[str, Any] = {
+        "spec": result.spec,
+        "spec_version": result.spec_version,
+        "model_version": result.model_version,
+        "origin": result.origin,
+        "as_of": result.as_of,
+        "stale": result.stale,
+        "rows": [ForecastRowOut(**vars(r)) for r in result.rows],
+    }
+    if result.target_period is None or result.h is None:
+        return ForecastOut(**common)
+    period = TargetPeriodOut(start=result.target_period.start, end=result.target_period.end)
+    return TargetForecastOut(**common, target_period=period, h=result.h)
 
 
 def _check_served(settings: ServeSettings, cache: ModelCache, name: str) -> None:
@@ -196,14 +199,14 @@ def _log(request_log: RequestLog, record: RequestRecord) -> None:
 router = APIRouter(prefix=PREFIX)
 
 
-@router.post("/forecast", response_model=ForecastOut, response_model_exclude_none=True)
+@router.post("/forecast", response_model=TargetForecastOut | ForecastOut)
 def post_forecast(
     body: ForecastBody,
     request: Request,
     background: BackgroundTasks,
     principal: Principal = Depends(require_role(VIEWER, resolver=get_principal)),
     clock: Clock = Depends(get_clock),
-) -> ForecastOut:
+) -> ForecastOut | TargetForecastOut:
     """Forecast the series at the newest complete origin with the champion (or a loaded version)."""
     if body.model_version is not None:
         require_any(principal, (MODELER,))
@@ -247,7 +250,7 @@ def post_forecast(
         origin=result.origin,
         model_version=result.model_version,
         series=series,
-        response=out.model_dump(mode="json", exclude_none=True),
+        response=out.model_dump(mode="json"),
         target=body.target,
     )
     background.add_task(_log, _state(request, "request_log"), record)
