@@ -329,6 +329,31 @@ class ArtifactManifest:
     params: Mapping[str, Any]
     extra: Mapping[str, Any] = field(default_factory=dict)
 
+    def to_json(self) -> dict[str, Any]:
+        """The manifest as a JSON-ready dict."""
+        return {
+            "files": dict(self.files),
+            "plugin": self.plugin,
+            "plugin_version": self.plugin_version,
+            "params": dict(self.params),
+            "extra": dict(self.extra),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Self:
+        """Rebuild a manifest written by :meth:`to_json`.
+
+        Raises:
+            KeyError: If a required field is missing.
+        """
+        return cls(
+            files=data["files"],
+            plugin=data["plugin"],
+            plugin_version=data["plugin_version"],
+            params=data["params"],
+            extra=data.get("extra", {}),
+        )
+
 
 @runtime_checkable
 class Forecaster(Protocol):

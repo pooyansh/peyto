@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from peyto.contracts import ArtifactManifest
@@ -17,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ALIAS_CHALLENGER",
     "ALIAS_CHAMPION",
+    "FetchedArtifact",
     "ModelRegistry",
     "ModelVersion",
     "ReadOnlyRegistry",
@@ -24,6 +28,7 @@ __all__ = [
     "RegistrationManifest",
     "RegistryError",
     "VersionNotFound",
+    "artifact_id_for",
     "validate_alias",
     "validate_model_name",
 ]
@@ -84,6 +89,25 @@ class ModelVersion:
             raise ValueError(f"version number must be >= 1, got {self.number}")
         if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise ValueError("created_at must be timezone-aware")
+
+
+@dataclass(frozen=True)
+class FetchedArtifact:
+    """A version's artifact files on local disk, with the manifest that describes them.
+
+    ``artifact_id`` is ``<model>:<version>:<sha256 of the manifest JSON>``: a version's artifact
+    is immutable, so the id stands for its bytes without hashing them.
+    """
+
+    path: Path
+    manifest: ArtifactManifest
+    artifact_id: str
+
+
+def artifact_id_for(name: str, version: int, manifest: ArtifactManifest) -> str:
+    """The stable id of a version's artifact: model, version and the hash of its manifest."""
+    text = json.dumps(manifest.to_json(), sort_keys=True, separators=(",", ":"))
+    return f"{name}:{version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
 
 @dataclass(frozen=True)

@@ -240,20 +240,8 @@ class FilesystemRegistry:
 
 
 def _artifact_to_json(artifact: ArtifactManifest) -> dict[str, Any]:
-    return {
-        "files": dict(artifact.files),
-        "plugin": artifact.plugin,
-        "plugin_version": artifact.plugin_version,
-        "params": dict(artifact.params),
-        "extra": dict(artifact.extra),
-    }
+    return artifact.to_json()
 
 
 def _artifact_from_json(data: Mapping[str, Any]) -> ArtifactManifest:
-    return ArtifactManifest(
-        files=data["files"],
-        plugin=data["plugin"],
-        plugin_version=data["plugin_version"],
-        params=data["params"],
-        extra=data.get("extra", {}),
-    )
+    return ArtifactManifest.from_json(data)
