@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 from peyto.contracts import TS_UTC, ForecastInputs
 from peyto.features import FeatureSource
 from peyto.features.errors import StaleHistory
+from peyto.runner.tables import slice_history as _slice_history
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, parse_duration, previous_periods, target_periods, to_utc
 
@@ -85,19 +86,6 @@ def _stale_series(history: pa.Table, expected: Sequence[str] | None, origin: dat
     fresh: set[str] = set(ids.filter(is_fresh).to_pylist())
     names = sorted(set(ids.to_pylist()) | set(expected or ()))
     return [n for n in names if n not in fresh]
-
-
-def _slice_history(
-    history: pa.Table, start: datetime | None, end: datetime, series: Sequence[str] | None
-) -> pa.Table:
-    """Rows of a pre-read ``history`` with ``start <= ds <= end`` (and in ``series``)."""
-    ds = history["ds"]
-    keep = pc.less_equal(ds, pa.scalar(end, TS_UTC))
-    if start is not None:
-        keep = pc.and_(keep, pc.greater_equal(ds, pa.scalar(start, TS_UTC)))
-    if series is not None:
-        keep = pc.and_(keep, pc.is_in(history["series_id"], pa.array(list(series), pa.string())))
-    return history.filter(keep)
 
 
 def forecast_inputs(
