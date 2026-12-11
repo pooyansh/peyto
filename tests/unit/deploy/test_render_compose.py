@@ -169,3 +169,12 @@ def test_workers_get_a_grace_period_that_outlasts_their_drain_window() -> None:
     assert inf["stop_grace_period"] == "105s"  # the default drain of 90 s
     assert inf["environment"] == {"PEYTO_WORKER_DRAIN_SECONDS": "90"}
     assert "stop_grace_period" not in overlay["api"]
+
+
+def test_the_monitor_learns_the_drain_windows_to_judge_job_durations() -> None:
+    config = _example("cloud")
+    overlay = yaml.safe_load(render(config)["compose.peyto.yaml"])["services"]
+    assert overlay["monitor"]["environment"] == {
+        "PEYTO_DRAIN_SECONDS_EXPERIMENT": "90",
+        "PEYTO_DRAIN_SECONDS_INFERENCE": "90",
+    }  # no platform maximum on compose

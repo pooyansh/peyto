@@ -224,3 +224,10 @@ def test_the_stop_timeout_and_drain_env_follow_each_workers_drain_window() -> No
     assert units["worker-exp"]["environment"]["PEYTO_WORKER_DRAIN_SECONDS"] == "105"
     assert units["worker-inf"]["stop_timeout"] == 15
     assert units["worker-inf"]["environment"]["PEYTO_WORKER_DRAIN_SECONDS"] == "0"
+
+
+def test_the_aws_monitor_gets_the_drain_windows_and_the_fargate_maximum() -> None:
+    env = json.loads(render(CONFIG)["terraform.tfvars.json"])["services"]["monitor"]["environment"]
+    assert env["PEYTO_DRAIN_SECONDS_EXPERIMENT"] == "90"
+    assert env["PEYTO_DRAIN_SECONDS_INFERENCE"] == "90"
+    assert env["PEYTO_DRAIN_MAX_SECONDS"] == "105"

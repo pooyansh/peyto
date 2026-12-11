@@ -178,6 +178,7 @@ def _services(c: DeployConfig, region: str, vpc_cidr: str) -> dict[str, dict[str
                 **worker,
                 "PEYTO_AUTO_PROMOTION": "1",
                 "PEYTO_MONITOR_ONLINE_USER": "feast_worker",
+                **c.drain_env(),
             },
             secrets={
                 "PEYTO_MONITOR_DSN": "dsn_monitor",

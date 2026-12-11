@@ -199,6 +199,23 @@ class DeployConfig(_Model):
         return self
 
     @property
+    def max_drain_seconds(self) -> int | None:
+        """The longest drain window the target allows (aws: 105), or None when unlimited."""
+        if self.target == "aws":
+            return FARGATE_MAX_STOP_TIMEOUT - STOP_MARGIN_SECONDS
+        return None
+
+    def drain_env(self) -> dict[str, str]:
+        """What the monitor needs to judge job durations against the drain windows."""
+        env = {
+            "PEYTO_DRAIN_SECONDS_EXPERIMENT": str(self.services.worker_exp.drain_seconds),
+            "PEYTO_DRAIN_SECONDS_INFERENCE": str(self.services.worker_inf.drain_seconds),
+        }
+        if self.max_drain_seconds is not None:
+            env["PEYTO_DRAIN_MAX_SECONDS"] = str(self.max_drain_seconds)
+        return env
+
+    @property
     def secret_namespace(self) -> str:
         """Keychain service name holding this deployment's secrets."""
         return self.secrets.namespace or f"peyto/{self.name}"
@@ -262,7 +279,7 @@ def _aws_problems(c: DeployConfig) -> list[str]:
         problems.append("lineage is not deployed on aws yet; set lineage: false")
     if c.services.scheduler == "prefect":
         problems.append("the prefect scheduler is not deployed on aws; use builtin or off")
-    max_drain = FARGATE_MAX_STOP_TIMEOUT - STOP_MARGIN_SECONDS
+    max_drain = c.max_drain_seconds or 0
     for name, unit in c.services.units().items():
         label = f"services.{name.replace('-', '_')}"
         if isinstance(unit, WorkerUnit) and unit.drain_seconds > max_drain:

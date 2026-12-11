@@ -80,6 +80,8 @@ def _overlay(config: DeployConfig) -> str:
         doc["services"][name]["environment"] = {
             "PEYTO_WORKER_DRAIN_SECONDS": str(worker.drain_seconds)
         }
+    # The monitor compares job durations with these windows (job_durations check).
+    doc["services"]["monitor"]["environment"] = config.drain_env()
     if config.secrets.store == "keychain":
         doc["secrets"] = {
             name: _Override({"environment": env_var_for(name)}) for name in COMPOSE_SECRETS

@@ -24,6 +24,9 @@ services:
   monitor:
     deploy:
       replicas: 1
+    environment:
+      PEYTO_DRAIN_SECONDS_EXPERIMENT: '90'
+      PEYTO_DRAIN_SECONDS_INFERENCE: '90'
   mlflow:
     deploy:
       replicas: 1
