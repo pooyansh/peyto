@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -182,9 +182,10 @@ class AwsStore:
     error that names it. Errors carry the exception type only, never its message.
     """
 
-    def __init__(self, client: Any, prefix: str) -> None:
+    def __init__(self, client: Any, prefix: str, known: Sequence[str] = ()) -> None:
         self._client = client
         self.prefix = prefix
+        self.known = tuple(known)  # the slots this deployment has, for ``names``
         self.label = f"Secrets Manager {prefix}*"
 
     def get(self, name: str) -> str | None:
@@ -197,7 +198,13 @@ class AwsStore:
                 f"Secrets Manager read of {self.prefix}{name} failed: {type(exc).__name__}"
             ) from None
         value = response.get("SecretString")
-        return value if isinstance(value, str) else None
+        if isinstance(value, str):
+            return value
+        if response.get("SecretBinary") is not None:
+            raise StoreError(
+                f"secret {self.prefix}{name} holds a binary value; peyto expects SecretString"
+            )
+        return None
 
     def put(self, name: str, value: str) -> None:
         try:
@@ -212,9 +219,7 @@ class AwsStore:
             ) from None
 
     def names(self) -> list[str]:
-        from peyto.secrets_cli.catalog import AWS_SECRET_NAMES  # catalog imports this module
-
-        return [name for name in AWS_SECRET_NAMES if self.get(name) is not None]
+        return [name for name in self.known if self.get(name) is not None]
 
 
 def _dump(names: list[str]) -> str:

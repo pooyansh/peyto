@@ -31,11 +31,11 @@ from typing import Any
 
 from peyto.deploy.config import ConfigError, load_config, resolve_dir
 from peyto.secrets_cli.catalog import (
-    AWS_SECRET_NAMES,
     COMPOSE_SECRETS,
     DEFAULT_HTTPS_PORT,
     DERIVED_AT_USE,
     FORCE_WARNING,
+    aws_secret_names,
     derived_at_use,
     ensure_aws_secrets,
     ensure_local_secrets,
@@ -61,6 +61,7 @@ class Settings:
     https_port: int
     region: str | None = None  # the aws store: the deployment's region and secret prefix
     secret_prefix: str | None = None
+    serve_enabled: bool = True  # whether the deployment has a dsn_serve slot
 
 
 def _settings(ns: argparse.Namespace) -> Settings:
@@ -78,6 +79,7 @@ def _settings(ns: argparse.Namespace) -> Settings:
         or int(os.environ.get(HTTPS_PORT_ENV) or DEFAULT_HTTPS_PORT),
         region=config.aws.region if config and config.aws else None,
         secret_prefix=config.secret_prefix if config and config.target == "aws" else None,
+        serve_enabled=config.services.serve.enabled if config else True,
     )
 
 
@@ -103,7 +105,8 @@ def open_store(settings: Settings) -> SecretStore:
     if settings.store == "aws":
         if settings.region is None or settings.secret_prefix is None:
             raise StoreError("the aws store needs a deployment file with target aws (-c FILE)")
-        return AwsStore(aws_client(settings.region), settings.secret_prefix)
+        known = aws_secret_names(serve_enabled=settings.serve_enabled)
+        return AwsStore(aws_client(settings.region), settings.secret_prefix, known)
     raise StoreError(f"peyto-secrets does not handle the {settings.store!r} store yet")
 
 
@@ -143,7 +146,8 @@ def _tofu_hosts(path: Path | None) -> tuple[str, str]:
         raise StoreError(f"cannot read the tofu outputs {path}: {type(exc).__name__}") from None
     hosts = []
     for key in ("app_db_address", "features_db_address"):
-        value = outputs.get(key, {}).get("value") if isinstance(outputs, dict) else None
+        entry = outputs.get(key) if isinstance(outputs, dict) else None
+        value = entry.get("value") if isinstance(entry, dict) else None
         if not isinstance(value, str) or not value:
             raise StoreError(f"the tofu outputs {path} lack a value for {key}")
         hosts.append(value)
@@ -156,7 +160,13 @@ def _init(
     if force:
         print(FORCE_WARNING, file=sys.stderr)
     if hosts is not None:
-        report = ensure_aws_secrets(store, app_host=hosts[0], features_host=hosts[1], force=force)
+        report = ensure_aws_secrets(
+            store,
+            app_host=hosts[0],
+            features_host=hosts[1],
+            force=force,
+            serve_enabled=settings.serve_enabled,
+        )
     else:
         report = ensure_local_secrets(
             store,
@@ -171,7 +181,7 @@ def _init(
 
 
 def _list(store: SecretStore) -> int:
-    catalog = AWS_SECRET_NAMES if isinstance(store, AwsStore) else COMPOSE_SECRETS
+    catalog = store.known if isinstance(store, AwsStore) else COMPOSE_SECRETS
     present = {name for name in catalog if store.get(name) is not None}
     for name in catalog:
         state = "present" if name in present else "derived" if name in DERIVED_AT_USE else "missing"

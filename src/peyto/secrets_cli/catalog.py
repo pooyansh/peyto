@@ -37,7 +37,6 @@ from peyto.secrets_cli.stores import SecretStore
 
 __all__ = [
     "APP_ROLES",
-    "AWS_SECRET_NAMES",
     "COMPOSE_SECRETS",
     "DB_SERVICES",
     "DEFAULT_HTTPS_PORT",
@@ -47,6 +46,7 @@ __all__ = [
     "FORCE_WARNING",
     "PUBLIC_HOST",
     "WINDOWS_ITEM_CHARS",
+    "aws_secret_names",
     "derived_at_use",
     "dex_config_text",
     "ensure_aws_secrets",
@@ -114,15 +114,20 @@ AWS_DSN_FILES = {
     if name not in ("dsn_migrate_app", "dsn_migrate_features", "dsn_features_reader")
 }
 AWS_KEY_SECRETS = ("bootstrap_admin_key", "scheduler_api_key")
-AWS_SECRET_NAMES = tuple(
-    sorted(
-        [
-            *AWS_DSN_FILES,
-            *AWS_KEY_SECRETS,
-            *(f"role_password_{role}" for role in (*APP_ROLES, *FEATURE_ROLES)),
-        ]
-    )
-)
+AWS_SERVE_DSN = "dsn_serve"  # only a deployment that runs serve has this login
+
+
+def aws_secret_names(*, serve_enabled: bool = True) -> tuple[str, ...]:
+    """The secret slots of an AWS deployment, sorted: what the renderer's ``secret_names`` holds.
+
+    Args:
+        serve_enabled: The deployment runs peyto-serve (``services.serve.enabled``). Without it
+            there is no ``dsn_serve`` slot.
+    """
+    dsns = [name for name in AWS_DSN_FILES if serve_enabled or name != AWS_SERVE_DSN]
+    roles = [f"role_password_{role}" for role in (*APP_ROLES, *FEATURE_ROLES)]
+    return tuple(sorted([*dsns, *AWS_KEY_SECRETS, *roles]))
+
 
 CA_NAME = "ca"
 SECRET_BYTES = 32
@@ -552,6 +557,7 @@ def ensure_aws_secrets(
     app_host: str,
     features_host: str,
     force: bool = False,
+    serve_enabled: bool = True,
 ) -> list[str]:
     """Create or complete the secrets of the AWS target in ``store`` (Secrets Manager).
 
@@ -564,6 +570,7 @@ def ensure_aws_secrets(
         app_host: Address of the application RDS instance (``app_db_address``).
         features_host: Address of the feature store RDS instance (``features_db_address``).
         force: Rotate every secret.
+        serve_enabled: The deployment runs peyto-serve; without it ``dsn_serve`` is not written.
 
     Returns:
         Report lines naming what was written (never values).
@@ -577,6 +584,8 @@ def ensure_aws_secrets(
     for name in AWS_KEY_SECRETS:
         gen.secret(name, "pk_" + secrets.token_hex(KEY_HEX_BYTES))
     for name, (user, _, password_file, database) in AWS_DSN_FILES.items():
+        if name == AWS_SERVE_DSN and not serve_enabled:
+            continue
         scheme = MLFLOW_DSN_SCHEME if name == "dsn_mlflow_backend" else "postgresql"
         host = features_host if database == FEATURES_DB else app_host
         gen.derived(name, _dsn(scheme, user, gen.read(password_file), host, database))

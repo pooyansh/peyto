@@ -11,7 +11,7 @@ import pytest
 from peyto.deploy.config import load_config
 from peyto.deploy.render import render
 from peyto.secrets_cli import cli
-from peyto.secrets_cli.catalog import AWS_SECRET_NAMES, ensure_aws_secrets
+from peyto.secrets_cli.catalog import aws_secret_names, ensure_aws_secrets
 from peyto.secrets_cli.stores import AwsStore, StoreError
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -69,8 +69,36 @@ def _outputs(tmp_path: Path, app: str = "app.db", features: str = "f.db") -> Pat
     return path
 
 
-def test_the_catalog_names_equal_the_secret_slots_the_renderer_asks_for() -> None:
-    assert list(AWS_SECRET_NAMES) == _tfvars()["secret_names"]
+def _serve_disabled(tmp_path: Path) -> Path:
+    text = AWS_CFG.read_text().replace("services:\n", "services:\n  serve: {enabled: false}\n", 1)
+    path = tmp_path / "noserve.peyto.deploy.yaml"
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("serve_enabled", [True, False])
+def test_the_catalog_names_equal_the_secret_slots_the_renderer_asks_for(
+    serve_enabled: bool, tmp_path: Path
+) -> None:
+    config = AWS_CFG if serve_enabled else _serve_disabled(tmp_path)
+    rendered = json.loads(render(load_config(config))["terraform.tfvars.json"])
+    assert list(aws_secret_names(serve_enabled=serve_enabled)) == rendered["secret_names"]
+    assert ("dsn_serve" in rendered["secret_names"]) is serve_enabled
+
+
+def test_init_and_list_follow_a_deployment_without_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _serve_disabled(tmp_path)
+    rendered = json.loads(render(load_config(config))["terraform.tfvars.json"])
+    client = FakeSecretsManager([PREFIX + n for n in rendered["secret_names"]])  # no dsn_serve slot
+    monkeypatch.setattr(cli, "aws_client", lambda region: client)
+    assert cli.main(["-c", str(config), "init", "--tofu-outputs", str(_outputs(tmp_path))]) == 0
+    assert all(v is not None for v in client.values.values())
+    capsys.readouterr()
+    assert cli.main(["-c", str(config), "list"]) == 0
+    listing = capsys.readouterr().out
+    assert "dsn_serve" not in listing and "present  dsn_api" in listing
 
 
 def test_aws_init_fills_exactly_the_slots_the_module_created() -> None:
@@ -139,7 +167,7 @@ def test_a_failing_session_is_reported_by_type_never_by_message() -> None:
 
 def test_names_lists_only_the_slots_that_hold_a_value() -> None:
     client = FakeSecretsManager(_rendered_names())
-    store = AwsStore(client, PREFIX)
+    store = AwsStore(client, PREFIX, known=aws_secret_names())
     assert store.names() == []
     store.put("dsn_api", "x")
     assert store.names() == ["dsn_api"]
@@ -202,3 +230,24 @@ def test_exec_is_refused_for_aws(
     monkeypatch.setattr(cli, "aws_client", lambda region: FakeSecretsManager([]))
     assert cli.main(["-c", str(AWS_CFG), "exec", "--", "true"]) == 2
     assert "services read Secrets Manager themselves" in capsys.readouterr().err
+
+
+def test_a_bare_string_tofu_output_is_a_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "aws_client", lambda region: FakeSecretsManager([]))
+    path = tmp_path / "outputs.json"
+    path.write_text(json.dumps({"app_db_address": "app.db", "features_db_address": "f.db"}))
+    assert cli.main(["-c", str(AWS_CFG), "init", "--tofu-outputs", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "lack a value for app_db_address" in err and "Traceback" not in err
+
+
+def test_a_binary_secret_is_an_error_naming_the_slot_not_an_empty_one() -> None:
+    class Binary:
+        def get_secret_value(self, SecretId: str) -> dict[str, bytes]:
+            return {"SecretBinary": b"\x00\x01"}
+
+    with pytest.raises(StoreError, match="peyto/prod/dsn_api holds a binary value") as caught:
+        AwsStore(Binary(), PREFIX).get("dsn_api")
+    assert "SecretString" in str(caught.value)
