@@ -246,9 +246,16 @@ service at a time.
   healthy before an old one stops (100 percent minimum healthy, 200 percent maximum). A service
   behind the load balancer gets 60 seconds of grace before a failing health check counts.
 - A deployment that does not become healthy rolls back by itself (the circuit breaker).
-- A worker has 120 seconds between SIGTERM and being killed. It then stops claiming jobs and
-  finishes the one it has. A job that runs longer is cut off. Its heartbeat stops, the lease
-  runs out and the queue hands the job to another worker, which runs it again.
+- A worker gets `drain_seconds + 15` seconds between SIGTERM and being killed (the ECS
+  `stopTimeout`, 105 seconds with the default drain of 90). It stops claiming jobs and lets the one
+  it has run for `drain_seconds`. If that job is still running then, the worker hands it back to the
+  queue at once and another worker runs it again from the start. The hand-back is a preemption and
+  does not spend one of the job's three attempts. A job preempted 10 times is failed.
+- Fargate caps `stopTimeout` at 120 seconds, so `drain_seconds` is at most 105 on aws and the
+  deployment file is refused above that. Jobs that regularly run longer than that are handed back
+  on every deploy; the monitor's `job_durations` alert names them and suggests a value (see
+  [deploy.md](deploy.md), Worker drain and preemption). Set it per queue with
+  `services.worker_exp.drain_seconds` and `services.worker_inf.drain_seconds`.
 - A rolling update runs the old and the new code side by side, so a migration only adds columns,
   tables and functions. Removals ship in a later release, once no running version uses the old
   objects. Run the migration one-shots before the services are replaced.

@@ -417,7 +417,7 @@ off, so the command names `.env` first and `peyto.env` second, and the rendered 
 | `target` | `compose`, `compose-cloud` or `aws`. |
 | `image` | `tag` of the peyto image (default `local`), `mlflow_tag`, and for aws a `repository`. |
 | `secrets` | `store` (`none` for compose, `file` or `keychain` for compose-cloud, `aws` for aws), `dir` for the file store, and optional `namespace` and `prefix`. |
-| `services` | Per unit `replicas` (and on aws `cpu` and `memory`); `serve` also has `enabled` and `specs`; `scheduler` is `builtin`, `prefect` or `off`. |
+| `services` | Per unit `replicas` (and on aws `cpu` and `memory`); `worker_exp` and `worker_inf` also have `drain_seconds` (default 90); `serve` also has `enabled` and `specs`; `scheduler` is `builtin`, `prefect` or `off`. |
 | `front_door` | `host`, and for compose-cloud `https_port` and `bind`. |
 | `sso` | `provider`: `none` for compose, `dex` for compose-cloud, `cognito` for aws. |
 | `lineage` | Marquez on or off. Compose targets always run it. |
@@ -430,8 +430,49 @@ The rules per target are checked when the file loads.
 - `compose-cloud` needs `front_door.host` to be `peyto.localhost`, always runs serve and never
   takes an `aws` section.
 - The monitor is a singleton, at most one replica.
+- On `aws`, a worker's `drain_seconds` is at most 105 (see Worker drain and preemption).
 - `aws` needs an `aws` section, a public host name, `lineage: false` and a scheduler other than
   `prefect`, and each unit's CPU and memory must be a Fargate combination.
+
+## Worker drain and preemption
+
+When a worker stops (a deploy, a scale-in, Ctrl-C) it stops claiming jobs and lets the running job
+continue for `drain_seconds`. If the job finishes in that time, nothing else happens. If not, the
+worker releases the job at once: it goes back to `PENDING` and another worker claims it again,
+without waiting for the 120 second lease to run out. A second SIGTERM or SIGINT during the drain
+releases at once.
+
+A release is a preemption and does not spend an attempt. Before this, a worker killed by the
+platform left an expired lease, which counted as a failed attempt, so three deploys during a long
+train failed the job with "lease expired; out of attempts". A preemption raises `deferrals` the
+way a deferral does, so `max_attempts` still counts only real failures. A separate cap of 10
+preemptions fails a job that never gets to finish (`preempted too many times`), and a resend
+starts the count again. The old worker's later finish or publish is refused by the fence, so a
+result is published once. The run row of a released attempt has `preempted = true`.
+
+The window is set per worker queue in the deployment file and reaches the worker as
+`PEYTO_WORKER_DRAIN_SECONDS` (or `peyto-worker --drain-seconds N`). 0 releases at once.
+
+```yaml
+services:
+  worker_exp: {drain_seconds: 900}
+  worker_inf: {drain_seconds: 30}
+```
+
+The platform waits `drain_seconds + 15` before it kills the container, and the extra 15 seconds
+cover the release, the lineage flush and the exit. On `compose` and `compose-cloud` the renderer
+writes that as `stop_grace_period` for the worker services and there is no upper limit. On `aws`
+the limit is 105 (see [deploy-aws.md](deploy-aws.md)).
+
+To pick a value, read the `job_durations` check of the monitor. Over the last 7 days of finished
+runs it reports p50, p95 and the maximum per queue and job kind, plus how many runs were
+preempted, in `monitoring.data_checks` and in the context of its alert. When a kind's p95 is longer
+than the queue's window it raises a `job_durations` alert such as "worker-exp: train p95 14m12s >
+drain 90s; these jobs are handed back on every deploy". It suggests p95 plus 20 percent, capped at
+what the platform allows. `peyto-deploy check --live` does not report this, since it only makes
+unauthenticated requests and cannot read the queue. A job that is handed back starts over, because
+backtests do not resume (issue I-39). A container per run for long training is the longer answer
+(I-23, approach C).
 
 ## Cloud rehearsal (compose.cloud.yaml)
 
