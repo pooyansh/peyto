@@ -11,6 +11,8 @@ from typing import Any
 
 import psycopg
 
+from peyto.executor import build_executor
+from peyto.executor.port import Executor
 from peyto.features.port import FeatureSource
 from peyto.lineage import LineageEmitter, emitter_from_env
 from peyto.monitor import MetricsSink
@@ -55,6 +57,7 @@ def build_context(
     sink: MetricsSink | None = None,
     deps_policy: DepsPolicy = "warn",
     lineage: LineageEmitter | None = None,
+    executor: Executor | None = None,
     workdir_prefix: str = "peyto-worker-",
 ) -> WorkerContext:
     """The context a handler runs with.
@@ -62,11 +65,14 @@ def build_context(
     The scratch directory is ``PEYTO_WORKDIR`` (created if missing), else a fresh temporary
     one; the worker id is ``PEYTO_WORKER_ID``, else ``<host>:<pid>``. Unless ``lineage`` is
     given, the lineage emitter comes from ``OPENLINEAGE_URL`` / ``OPENLINEAGE_FILE_DIR`` (none
-    set: lineage off); failed deliveries are recorded on ``sink`` when there is one.
+    set: lineage off); failed deliveries are recorded on ``sink`` when there is one. Model runs
+    go to ``executor``, else to the backend ``PEYTO_EXECUTOR`` names (default ``inprocess``),
+    with run directories under ``PEYTO_RUNS_DIR`` (default ``<workdir>/runs``).
 
     Raises:
         OSError: If the scratch directory cannot be created.
-        ConfigError: If lineage is configured but the ``lineage`` extra is not installed.
+        ConfigError: If lineage is configured but the ``lineage`` extra is not installed, or
+            ``PEYTO_EXECUTOR`` names an unknown backend.
     """
     workdir = Path(os.environ.get("PEYTO_WORKDIR") or tempfile.mkdtemp(prefix=workdir_prefix))
     workdir.mkdir(parents=True, exist_ok=True)
@@ -77,6 +83,12 @@ def build_context(
             raise ConfigError(
                 f"lineage is configured but the 'lineage' extra is missing: {exc}"
             ) from exc
+    if executor is None:
+        try:
+            executor = build_executor(os.environ)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    runs_dir = Path(os.environ.get("PEYTO_RUNS_DIR") or workdir / "runs")
     return WorkerContext(
         connect=connect,
         features=features,
@@ -87,4 +99,6 @@ def build_context(
         sink=sink,
         deps_policy=deps_policy,
         lineage=lineage,
+        executor=executor,
+        runs_dir=runs_dir,
     )
