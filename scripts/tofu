@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Run OpenTofu from a container, so no local install is needed:
+#   scripts/tofu -chdir=deploy/aws test
+# The repo is mounted at /workspace and the current directory is kept, so relative paths
+# work. Provider downloads are cached in ~/.cache/peyto-tofu. No cloud credentials or
+# environment are passed in: this wrapper is for offline work (validate, test with mocks).
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+case "$PWD/" in
+  "$root"/*) rel="${PWD#"$root"}" ;;
+  *) echo "scripts/tofu: run it from inside the repository ($root)" >&2; exit 2 ;;
+esac
+
+dockerfile="$root/deploy/tofu/Dockerfile"
+image="peyto-tofu:$(shasum -a 256 "$dockerfile" | cut -c1-12)"
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  docker build --quiet --tag "$image" --file "$dockerfile" "$root/deploy/tofu" >/dev/null
+fi
+
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/peyto-tofu"
+mkdir -p "$cache"
+
+tty=()
+if [ -t 0 ] && [ -t 1 ]; then tty=(--tty); fi
+
+exec docker run --rm --interactive ${tty[@]+"${tty[@]}"} \
+  --user "$(id -u):$(id -g)" \
+  --env HOME=/tmp --env TF_IN_AUTOMATION=1 --env TF_PLUGIN_CACHE_DIR=/cache \
+  --volume "$root":/workspace --workdir "/workspace$rel" \
+  --volume "$cache":/cache \
+  "$image" "$@"
