@@ -29,6 +29,8 @@ class RequestRecord:
         model_version: The model version that produced it.
         series: The requested series ids.
         response: The JSON-able response body, as sent.
+        target: The target time the caller asked for, if any. The table has no column for it,
+            so the stored JSON gets a ``target`` key next to the response.
     """
 
     spec: str
@@ -36,6 +38,7 @@ class RequestRecord:
     model_version: int
     series: tuple[str, ...]
     response: dict[str, Any]
+    target: datetime | None = None
 
 
 RequestLog = Callable[[RequestRecord], None]
@@ -48,6 +51,9 @@ def postgres_request_log(pool: ConnectionPool[Any]) -> RequestLog:
     """
 
     def log(record: RequestRecord) -> None:
+        stored = record.response
+        if record.target is not None:
+            stored = {**stored, "target": record.target.isoformat()}
         with pool.connection() as conn:
             conn.execute(
                 _INSERT,
@@ -56,7 +62,7 @@ def postgres_request_log(pool: ConnectionPool[Any]) -> RequestLog:
                     record.origin,
                     record.model_version,
                     list(record.series),
-                    json.dumps(record.response),
+                    json.dumps(stored),
                 ),
             )
 

@@ -68,8 +68,10 @@ CONTENT: dict[str, Any] = {
 }
 
 
-def make_spec() -> ForecastSpec:
-    return ForecastSpec.model_validate(copy.deepcopy(CONTENT))
+def make_spec(gap: int = 0) -> ForecastSpec:
+    content = copy.deepcopy(CONTENT)
+    content["horizon"]["gap"] = gap
+    return ForecastSpec.model_validate(content)
 
 
 def make_grid() -> TimeGrid:
@@ -144,11 +146,18 @@ def loaded(version: int) -> LoadedModel:
 
 
 class Env:
-    def __init__(self, *, max_series: int = 3, all_specs: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        max_series: int = 3,
+        all_specs: bool = False,
+        gap: int = 0,
+        grid: TimeGrid | None = None,
+    ) -> None:
         self.stored: list[str] = [NAME]  # what the spec lister returns when all_specs is set
         self.store = FakeStore()
         self.registry = FakeRegistry()
-        served = ServedSpec(3, make_spec(), make_grid())
+        served = ServedSpec(3, make_spec(gap), grid or make_grid())
         self.cache = ModelCache(
             self.registry,  # type: ignore[arg-type]
             () if all_specs else (NAME,),

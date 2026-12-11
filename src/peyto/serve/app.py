@@ -47,6 +47,8 @@ from peyto.serve.models import (
 )
 from peyto.serve.requests_log import RequestLog, RequestRecord, postgres_request_log
 from peyto.serve.settings import ServeSettings
+from peyto.serve.target import TargetError
+from peyto.timegrid import to_utc
 
 __all__ = ["create_app", "main"]
 
@@ -73,6 +75,17 @@ class ForecastBody(BaseModel):
     )
     model_version: Annotated[int, Field(ge=1)] | None = None
     allow_stale: bool = False
+    target: AwareDatetime | None = Field(
+        default=None,
+        description="Answer only the grid period that contains this time (timezone required).",
+    )
+
+
+class TargetPeriodOut(BaseModel):
+    """The grid period a ``target`` fell in."""
+
+    start: AwareDatetime
+    end: AwareDatetime
 
 
 class ForecastRowOut(BaseModel):
@@ -95,6 +108,8 @@ class ForecastOut(BaseModel):
     as_of: AwareDatetime
     stale: bool
     rows: list[ForecastRowOut]
+    target_period: TargetPeriodOut | None = None
+    h: int | None = None
 
 
 class FeaturesOut(BaseModel):
@@ -126,6 +141,12 @@ def _out(result: OnlineForecast) -> ForecastOut:
         as_of=result.as_of,
         stale=result.stale,
         rows=[ForecastRowOut(**vars(r)) for r in result.rows],
+        target_period=(
+            None
+            if result.target_period is None
+            else TargetPeriodOut(start=result.target_period.start, end=result.target_period.end)
+        ),
+        h=result.h,
     )
 
 
@@ -175,7 +196,7 @@ def _log(request_log: RequestLog, record: RequestRecord) -> None:
 router = APIRouter(prefix=PREFIX)
 
 
-@router.post("/forecast", response_model=ForecastOut)
+@router.post("/forecast", response_model=ForecastOut, response_model_exclude_none=True)
 def post_forecast(
     body: ForecastBody,
     request: Request,
@@ -205,10 +226,18 @@ def post_forecast(
                 series=series,
                 now=clock(),
                 allow_stale=body.allow_stale,
+                target=body.target,
             )
     except OnlineStale as exc:
         detail = {"message": str(exc), "origin": exc.origin.isoformat(), "stale": list(exc.stale)}
         raise HTTPException(status_code=409, detail=detail) from exc
+    except TargetError as exc:
+        problem = {
+            "message": str(exc),
+            "reason": exc.reason,
+            "boundary": None if exc.boundary is None else to_utc(exc.boundary).isoformat(),
+        }
+        raise HTTPException(status_code=422, detail=problem) from exc
     except SanityFailed as exc:
         _LOG.error("online forecast refused: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -218,7 +247,8 @@ def post_forecast(
         origin=result.origin,
         model_version=result.model_version,
         series=series,
-        response=out.model_dump(mode="json"),
+        response=out.model_dump(mode="json", exclude_none=True),
+        target=body.target,
     )
     background.add_task(_log, _state(request, "request_log"), record)
     return out
