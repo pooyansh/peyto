@@ -523,8 +523,12 @@ run "routes_match_the_rehearsal" {
     error_message = "serve answers /v1/online/*"
   }
   assert {
-    condition     = one(one(aws_lb_listener_rule.route["api"].condition).path_pattern).values == toset(["/v1/*", "/healthz", "/docs", "/redoc", "/openapi.json"])
-    error_message = "api answers /v1/* and its docs"
+    condition     = one(one(aws_lb_listener_rule.route["api"].condition).path_pattern).values == toset(["/v1/*", "/healthz"])
+    error_message = "api answers /v1/* and its health check"
+  }
+  assert {
+    condition     = length(setintersection(one(one(aws_lb_listener_rule.route["api"].condition).path_pattern).values, toset(["/docs", "/redoc", "/openapi.json"]))) == 0
+    error_message = "the interactive API docs are not public"
   }
   assert {
     condition     = one(one(aws_lb_listener_rule.route["mlflow"].condition).path_pattern).values == toset(["/mlflow", "/mlflow/*"])

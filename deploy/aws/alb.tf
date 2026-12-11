@@ -3,8 +3,9 @@
 
 locals {
   routes = {
-    serve   = { priority = 10, paths = ["/v1/online/*"] }
-    api     = { priority = 20, paths = ["/v1/*", "/healthz", "/docs", "/redoc", "/openapi.json"] }
+    serve = { priority = 10, paths = ["/v1/online/*"] }
+    # /docs, /redoc and /openapi.json are not routed: the interactive docs stay inside the VPC.
+    api     = { priority = 20, paths = ["/v1/*", "/healthz"] }
     mlflow  = { priority = 30, paths = ["/mlflow", "/mlflow/*"] }
     console = { priority = 40, paths = ["/*"] }
   }

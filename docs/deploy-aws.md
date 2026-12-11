@@ -21,8 +21,10 @@ but nothing in the repository runs it.
 | `docker compose up` | ECS services, one per unit, started by `start_services` |
 | One-shot containers (`migrate`, `bootstrap-key`) | Task definitions started with `aws ecs run-task` |
 
-The routes match the rehearsal. `/v1/online/*` goes to serve, `/v1/*` and the API docs go to the
-API, and both keep API keys with no sign-in. `/mlflow/*` and everything else (the console) pass
+The routes match the rehearsal. `/v1/online/*` goes to serve, `/v1/*` and `/healthz` go to the API,
+and both keep API keys with no sign-in. The interactive API docs (`/docs`, `/redoc` and
+`/openapi.json`) are not routed: the load balancer would hand them to the console sign-in, so
+reach them from inside the VPC or on a local stack. `/mlflow/*` and everything else (the console) pass
 through the Cognito sign-in first. The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
 the identity the load balancer signs, and a person whose Cognito group maps to no role is refused.
 
