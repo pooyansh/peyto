@@ -106,8 +106,8 @@ resource "aws_ecs_service" "unit" {
   desired_count   = var.start_services ? each.value.replicas : 0
   launch_type     = "FARGATE"
 
-  deployment_minimum_healthy_percent = var.rollout.minimum_healthy_percent
-  deployment_maximum_percent         = var.rollout.maximum_percent
+  deployment_minimum_healthy_percent = coalesce(each.value.minimum_healthy_percent, var.rollout.minimum_healthy_percent)
+  deployment_maximum_percent         = coalesce(each.value.maximum_percent, var.rollout.maximum_percent)
   enable_execute_command             = false
   # A new task has this long before the ALB health check counts against it.
   health_check_grace_period_seconds = each.value.route == null ? null : var.rollout.health_check_grace_period_seconds

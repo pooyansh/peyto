@@ -118,7 +118,7 @@ variable "secret_names" {
 }
 
 variable "rollout" {
-  description = "Gradual updates of the load-balanced services."
+  description = "Default gradual-update settings of every service. A unit may override the two percentages (the builtin scheduler runs 0 and 100 so two never run at once); the grace period applies to load-balanced services."
   type = object({
     minimum_healthy_percent           = number
     maximum_percent                   = number
@@ -141,9 +141,12 @@ variable "services" {
     s3_ingest       = bool
     master_password = string
     stop_timeout    = number
-    replicas        = number
-    cpu             = number
-    memory          = number
+
+    minimum_healthy_percent = number
+    maximum_percent         = number
+    replicas                = number
+    cpu                     = number
+    memory                  = number
   }))
   validation {
     condition     = alltrue([for u in values(var.services) : contains(["platform", "mlflow"], u.image)])
@@ -178,9 +181,12 @@ variable "one_shots" {
     s3_ingest       = bool
     master_password = string
     stop_timeout    = number
-    replicas        = number
-    cpu             = number
-    memory          = number
+
+    minimum_healthy_percent = number
+    maximum_percent         = number
+    replicas                = number
+    cpu                     = number
+    memory                  = number
   }))
   validation {
     condition     = alltrue([for u in values(var.one_shots) : contains(["platform", "mlflow"], u.image)])

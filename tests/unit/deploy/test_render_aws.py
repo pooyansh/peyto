@@ -194,3 +194,16 @@ def test_each_service_gets_the_same_secrets_as_in_the_cloud_rehearsal(
         env = compose_cloud_services[name].get("environment", {})
         expected = {k.removesuffix("_FILE") for k in env if k.endswith("_FILE")} - not_on_aws
         assert set(aws[name]["secrets"]) == expected, name
+
+
+def test_the_builtin_scheduler_is_replaced_never_doubled() -> None:
+    scheduler = _vars()["services"]["scheduler"]
+    assert (scheduler["minimum_healthy_percent"], scheduler["maximum_percent"]) == (0, 100)
+
+
+def test_other_units_take_the_default_rollout() -> None:
+    units = {**_vars()["services"], **_vars()["one_shots"]}
+    for name, unit in units.items():
+        if name != "scheduler":
+            assert unit["minimum_healthy_percent"] is None, name
+            assert unit["maximum_percent"] is None, name

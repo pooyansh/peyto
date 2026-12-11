@@ -18,7 +18,7 @@ from typing import Any
 from peyto.deploy.config import DeployConfig
 from peyto.secrets_cli.catalog import APP_DB, APP_ROLES, FEATURE_ROLES, FEATURES_DB
 
-__all__ = ["ROLLOUT", "WORKER_STOP_TIMEOUT", "render_aws"]
+__all__ = ["ROLLOUT", "SINGLETON_ROLLOUT", "WORKER_STOP_TIMEOUT", "render_aws"]
 
 ADMIN_USER = "peyto_admin"  # RDS master user; password: the RDS-managed secret (PGPASSWORD)
 ADMIN_DSN = {
@@ -35,6 +35,9 @@ ROLLOUT = {
     "maximum_percent": 200,
     "health_check_grace_period_seconds": 60,
 }
+# A unit that must never run twice at once (the builtin scheduler) is stopped before its
+# replacement starts, so a deployment has a short gap and never an overlap.
+SINGLETON_ROLLOUT = {"minimum_healthy_percent": 0, "maximum_percent": 100}
 # Seconds ECS waits after SIGTERM before it kills a worker: it stops claiming and finishes or
 # releases its lease in that time.
 WORKER_STOP_TIMEOUT = 120
@@ -65,6 +68,7 @@ def _unit(
     ingest: bool = False,
     master: str | None = None,
     stop_timeout: int | None = None,
+    rollout: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     return {
         "command": list(command),
@@ -79,6 +83,9 @@ def _unit(
         "s3_ingest": ingest,
         "master_password": master,
         "stop_timeout": stop_timeout,
+        # null takes the deployment's `rollout` default
+        "minimum_healthy_percent": (rollout or {}).get("minimum_healthy_percent"),
+        "maximum_percent": (rollout or {}).get("maximum_percent"),
     }
 
 
@@ -206,6 +213,7 @@ def _services(c: DeployConfig, region: str, vpc_cidr: str) -> dict[str, dict[str
                 ],
                 env={"PEYTO_SCHEDULER_MODE": "builtin"},
                 secrets={"PEYTO_SCHEDULER_KEY": "scheduler_api_key"},
+                rollout=SINGLETON_ROLLOUT,
             )
             | SCHEDULER_SIZE
         )

@@ -446,8 +446,16 @@ run "updates_are_gradual_and_roll_back" {
     error_message = "a new load-balanced task has 60 seconds before the ALB health check counts"
   }
   assert {
-    condition     = alltrue([for k, s in aws_ecs_service.unit : s.deployment_minimum_healthy_percent == 100 && s.deployment_maximum_percent == 200])
-    error_message = "every service rolls 100 to 200 percent (duplicate scheduler enqueues collapse on API idempotency keys)"
+    condition     = alltrue([for k, s in aws_ecs_service.unit : k == "scheduler" || (s.deployment_minimum_healthy_percent == 100 && s.deployment_maximum_percent == 200)])
+    error_message = "every service but the scheduler rolls 100 to 200 percent"
+  }
+  assert {
+    condition     = aws_ecs_service.unit["scheduler"].deployment_minimum_healthy_percent == 0 && aws_ecs_service.unit["scheduler"].deployment_maximum_percent == 100
+    error_message = "the builtin scheduler is stopped before its replacement starts, so two never run at once"
+  }
+  assert {
+    condition     = alltrue([for k in ["worker-exp", "worker-inf"] : aws_ecs_service.unit[k].deployment_minimum_healthy_percent == 100 && aws_ecs_service.unit[k].deployment_maximum_percent == 200])
+    error_message = "workers keep 100 to 200 percent (the queue lease makes two safe)"
   }
 }
 
