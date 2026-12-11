@@ -18,7 +18,6 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
-from peyto.plugins.discovery import discover_plugins
 from peyto.registry.loader import LoadedModel
 from peyto.registry.port import ModelRegistry, RegistryError
 
@@ -297,13 +296,19 @@ def load_checked(
         VersionNotFound: If the name or version is unknown.
         PluginNotInstalled: If the plugin is missing or its version differs.
     """
-    installed = discover_plugins() if plugins is None else plugins
+    if plugins is None:
+        # Let the registry's loader discover plugins (one discovery point), then check the
+        # class it actually loaded. The per-version cache still makes a refusal fail fast.
+        loaded = registry.load(name, version)
+        if policy != "off":
+            check_dependencies(registry, name, version, type(loaded.forecaster), policy)
+        return loaded
     tagged = registry.get_version(name, version).tags.get("plugin") if policy != "off" else None
-    if tagged is not None and tagged in installed:
-        check_dependencies(registry, name, version, installed[tagged], policy)
-    loaded = registry.load(name, version, plugins=installed)
-    if tagged is None or tagged not in installed:
-        cls = installed.get(loaded.artifact.plugin)
+    if tagged is not None and tagged in plugins:
+        check_dependencies(registry, name, version, plugins[tagged], policy)
+    loaded = registry.load(name, version, plugins=plugins)
+    if tagged is None or tagged not in plugins:
+        cls = plugins.get(loaded.artifact.plugin)
         if cls is not None:
             check_dependencies(registry, name, version, cls, policy)
     return loaded
