@@ -202,13 +202,23 @@ def _read_result(out: Path, status: RunStatus) -> RunResult:
         raise RunFailed(f"runner contract mismatch: {exc}", category="bad_request") from exc
 
 
-def _forecast_table(path: Path, request: RunRequest) -> pa.Table:
+def _quantiles_of(table: pa.Table) -> tuple[float, ...]:
+    """The quantiles a forecast table carries: its ``qNN`` columns after ``mean``, in order."""
+    names = table.column_names[5:]
+    if table.column_names[4:5] != ["mean"] or not all(re.fullmatch(r"q\d{2}", n) for n in names):
+        raise ValueError("not a forecast table")
+    return tuple(int(n[1:]) / 100 for n in names)
+
+
+def _forecast_table(path: Path) -> tuple[pa.Table, tuple[float, ...]]:
+    """Read a forecast file and check its schema; the plugin chose the quantile order."""
     try:
         table = read_table(path)
-        ForecastOutput(table, request.quantiles)
+        quantiles = _quantiles_of(table)
+        ForecastOutput(table, quantiles)
     except (ContractError, ValueError) as exc:
         raise _invalid(f"{path.name}: {exc}") from exc
-    return table
+    return table, quantiles
 
 
 def _artifact(out: Path, result: RunResult) -> tuple[Path, ArtifactManifest]:
@@ -248,7 +258,7 @@ def _fold_tables(
         budget[0] -= path.stat().st_size if path.exists() else 0
         if budget[0] < 0:
             raise RunFailed("model output too large", category="output")
-        tables[key] = _forecast_table(path, request)
+        tables[key] = _forecast_table(path)[0]
     return tables, tuple(keys)
 
 
@@ -286,8 +296,7 @@ def read_outcome(
         budget[0] -= path.stat().st_size if path.exists() else 0
         if budget[0] < 0:
             raise RunFailed("model output too large", category="output")
-        return RunOutcome(
-            forecast=ForecastOutput(_forecast_table(path, request), request.quantiles)
-        )
+        table, quantiles = _forecast_table(path)
+        return RunOutcome(forecast=ForecastOutput(table, quantiles))
     tables, order = _fold_tables(out, request, result, budget)
     return RunOutcome(folds=tables, fold_order=order, folds_reused=result.folds_reused)

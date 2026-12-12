@@ -175,3 +175,42 @@ def test_missing_result_other_exit_names_the_code(tmp_path: Path) -> None:
     directory = _prepare(tmp_path)
     with pytest.raises(RunFailed, match="code 1"):
         read_outcome(directory, LAUNCH, RunStatus("exited", exit_code=1))
+
+
+class _Sorted(SeasonalNaive):
+    """Answers with sorted quantile columns plus an extra one, whatever was asked."""
+
+    def predict(self, inputs: Any, *, quantiles: Any = (0.5,)) -> Any:
+        return super().predict(inputs, quantiles=sorted({*quantiles, 0.99}))
+
+
+@pytest.mark.parametrize("executor", ["inprocess", "files"])
+def test_predict_accepts_the_quantiles_the_plugin_answered_with(
+    tmp_path: Path, executor: str
+) -> None:
+    from peyto.executor.inprocess import InProcessExecutor
+    from peyto.executor.port import PreparedRun
+    from peyto.runner.ops import Workspace
+
+    inputs = make_inputs(n_series=2, n_periods=30)
+    request = make_request(inputs, "predict", quantiles=(0.9, 0.1, 0.5))
+    model = _Sorted(_Sorted.params_schema(season_length=5))
+    plugins = {"seasonal_naive": _Sorted}
+    if executor == "inprocess":
+        run = PreparedRun(
+            request, LAUNCH, tmp_path / "x",
+            workspace=Workspace(request, inputs.history, loaded=model), plugins=plugins,
+        )  # fmt: skip
+        runner = InProcessExecutor()
+        forecast = runner.result(runner.start(run)).forecast
+    else:
+        staged = stage_inputs(tmp_path, history=inputs.history)
+        directory = materialize(staged, tmp_path, request, LAUNCH)
+        manifest = model.save(str(tmp_path / "m"))
+        (directory / "in" / "artifact").symlink_to(tmp_path / "m")
+        (directory / "in" / "artifact_manifest.json").write_text(json.dumps(manifest.to_json()))
+        run_dir(directory, LAUNCH, plugins=plugins, exit_fn=_exits)
+        forecast = read_outcome(directory, LAUNCH, OK).forecast
+    assert forecast is not None
+    assert forecast.quantiles == (0.1, 0.5, 0.9, 0.99)
+    assert forecast.table.column_names[-4:] == ["q10", "q50", "q90", "q99"]

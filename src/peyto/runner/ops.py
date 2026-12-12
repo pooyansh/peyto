@@ -209,16 +209,13 @@ def _run_fit_incremental(ws: Workspace, cls: type[Forecaster]) -> RunOutcome:
     return RunOutcome(artifact_dir=directory, artifact=manifest)
 
 
-def _checked(output: Any, quantiles: tuple[float, ...]) -> ForecastOutput:
-    """A plugin's output, re-validated against the contract."""
+def _checked(output: Any) -> ForecastOutput:
+    """A plugin's output, which must be a ``ForecastOutput`` (it validated itself on creation)."""
     if not isinstance(output, ForecastOutput):
         raise OpError(
             CATEGORY_OUTPUT, TypeError(f"predict returned {type(output).__name__}, not a forecast")
         )
-    try:
-        return ForecastOutput(output.table, quantiles)
-    except ValueError as exc:
-        raise OpError(CATEGORY_OUTPUT, exc) from exc
+    return output
 
 
 def _run_predict(ws: Workspace, cls: type[Forecaster]) -> RunOutcome:
@@ -228,7 +225,7 @@ def _run_predict(ws: Workspace, cls: type[Forecaster]) -> RunOutcome:
         output = model.predict(inputs, quantiles=ws.request.quantiles)
     except Exception as exc:
         raise OpError(_classify(exc), exc) from exc
-    return RunOutcome(forecast=_checked(output, ws.request.quantiles))
+    return RunOutcome(forecast=_checked(output))
 
 
 def fold_fingerprints(ws: Workspace) -> tuple[str, ...]:
@@ -273,7 +270,7 @@ def _run_folds(
             output = model.predict(inputs, quantiles=request.quantiles)
         except Exception as exc:
             raise OpError(_classify(exc), exc) from exc
-        table = _checked(output, request.quantiles).table
+        table = _checked(output).table
         done[key] = table
         if on_fold is not None:
             on_fold(key, table)
