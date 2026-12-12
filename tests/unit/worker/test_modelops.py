@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -14,7 +15,7 @@ import pytest
 
 from peyto.executor.port import PreparedRun, RunHandle
 from peyto.executor.subprocess import SubprocessExecutor
-from peyto.jobqueue.client import Job, Lease
+from peyto.jobqueue.client import Job, Lease, LeaseLost
 from peyto.plugins.ar_recursive import ARRecursive
 from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.registry.port import FetchedArtifact, artifact_id_for
@@ -355,3 +356,71 @@ def test_fingerprint_changes_with_the_image_and_profile() -> None:
     assert modelops._fingerprint(request, "in", image, DEFAULT_PROFILE) != base
     assert modelops._fingerprint(request, "in", None, ResourceProfile("big", 8, 8192)) != base
     assert modelops._fingerprint(request, "other", None, DEFAULT_PROFILE) != base
+
+
+def _runs(ctx: WorkerContext) -> list[Path]:
+    return list(ctx.runs_root.iterdir()) if ctx.runs_root.exists() else []
+
+
+def test_runs_dir_is_empty_after_a_successful_folds_run(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path, SubprocessExecutor())
+    _folds_run(ctx, _lease(), "candidate")
+    assert _runs(ctx) == []
+
+
+def test_runs_dir_is_empty_after_a_fit_is_discarded(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path, SubprocessExecutor())
+    inputs = make_inputs(n_series=1, n_periods=30)
+    fitted = modelops.fit(ctx, MagicMock(), _lease(), MagicMock(), SN, inputs, seed=1)
+    assert _runs(ctx) != []  # the artifact is still needed for registering
+    fitted.discard()
+    assert _runs(ctx) == []
+
+
+def test_runs_dir_is_empty_after_a_failed_run(tmp_path: Path) -> None:
+    from peyto.executor.port import RunFailed
+
+    script = tmp_path / "dies.py"
+    script.write_text("import sys\nsys.exit(1)\n")
+    ctx = _ctx(tmp_path, SubprocessExecutor(command=[sys.executable, str(script)]))
+    with pytest.raises(RunFailed):
+        _folds_run(ctx, _lease(), "candidate")
+    assert _runs(ctx) == []
+
+
+def test_runs_dir_is_empty_after_the_lease_is_lost(tmp_path: Path) -> None:
+    script = tmp_path / "sleeper.py"
+    script.write_text("import time\ntime.sleep(120)\n")
+    ctx = _ctx(tmp_path, SubprocessExecutor(command=[sys.executable, str(script)]))
+    keeper = MagicMock()
+    keeper.check.side_effect = LeaseLost("lost")
+    history = _history()
+    with pytest.raises(LeaseLost):
+        modelops.folds(
+            ctx, MagicMock(), _lease(), keeper, SN, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+    assert _runs(ctx) == []
+
+
+def test_a_detached_run_is_left_alone(tmp_path: Path) -> None:
+    from peyto.executor.port import Detached
+
+    script = tmp_path / "sleeper.py"
+    script.write_text("import time\ntime.sleep(120)\n")
+    executor = SubprocessExecutor(command=[sys.executable, str(script)], kill_grace_seconds=0.5)
+    ctx = _ctx(tmp_path, executor)
+    ctx.detaching.set()
+    keeper = MagicMock()
+    keeper.check.side_effect = LeaseLost("lost")
+    history = _history()
+    with pytest.raises(Detached):
+        modelops.folds(
+            ctx, MagicMock(), _lease(), keeper, SN, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+    (run,) = _runs(ctx)
+    assert (run / "in").is_dir()
+    (handle,) = executor.list_runs()
+    assert executor.status(handle).state == "running"
+    executor.kill(handle, "test cleanup")

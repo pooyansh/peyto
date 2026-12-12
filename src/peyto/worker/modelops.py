@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import hashlib
 import logging
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,6 +27,7 @@ import pyarrow as pa
 from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, ForecastOutput
 from peyto.executor.port import (
     DEFAULT_PROFILE,
+    Detached,
     ImageRef,
     PreparedRun,
     ResourceProfile,
@@ -298,7 +300,11 @@ def _run_files(
     )
     request = replace(request, run_key=key, wall_seconds=profile.wall_seconds)
     launch_id = new_launch_id()
-    run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+    try:
+        run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+    except BaseException:
+        shutil.rmtree(staged.root, ignore_errors=True)
+        raise
     prepared = PreparedRun(
         request=request,
         launch_id=launch_id,
@@ -308,19 +314,33 @@ def _run_files(
         job_id=str(lease.job.id),
         queue=lease.job.queue,
     )
-    handle = executor.start(prepared)
-    attempt = _attempt_runs(lease)
-    attempt.runs[key] = _handle_entry(handle)
-    _record(conn, lease, attempt)
-    wait_for(
-        executor,
-        handle,
-        check=keeper.check,
-        detaching=ctx.detaching,
-        confirm_ended=lambda: _confirm_ended(ctx, lease),
-        wall_seconds=profile.wall_seconds,
-    )
-    return executor.result(handle), handle
+    handle: RunHandle | None = None
+    try:
+        handle = executor.start(prepared)
+        attempt = _attempt_runs(lease)
+        attempt.runs[key] = _handle_entry(handle)
+        _record(conn, lease, attempt)
+        wait_for(
+            executor,
+            handle,
+            check=keeper.check,
+            detaching=ctx.detaching,
+            confirm_ended=lambda: _confirm_ended(ctx, lease),
+            wall_seconds=profile.wall_seconds,
+        )
+        return executor.result(handle), handle
+    except Detached:
+        raise  # the run is left alone on purpose
+    except BaseException:
+        _release(executor, handle, run_dir)
+        raise
+
+
+def _release(executor: Any, handle: RunHandle | None, run_dir: Path) -> None:
+    """Remove a run's launch directory and its inputs: nothing of it is needed any more."""
+    if handle is not None:
+        executor.cleanup(handle)
+    shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def _execute(
@@ -352,7 +372,7 @@ def _execute(
     )
 
     def discard() -> None:
-        ctx.executor.cleanup(handle)
+        _release(ctx.executor, handle, Path(handle.run_dir))
 
     if not keep_files:
         discard()
