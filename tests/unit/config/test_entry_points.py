@@ -8,10 +8,13 @@ import pytest
 # Deployment tooling runs on a developer machine and never reads service secrets (services never
 # import it), so it does not resolve ``X_FILE`` / ``X_SECRET`` references.
 TOOLING = {"peyto-deploy", "peyto-secrets"}
+# The model runner is the model's side of the executor contract: it runs with a bare environment
+# (no connection strings, no secrets) and has nothing to resolve.
+MODEL_SIDE = {"peyto-model-runner"}
 SCRIPTS = sorted(
     ep.name
     for ep in entry_points(group="console_scripts")
-    if ep.value.startswith("peyto.") and ep.name not in TOOLING
+    if ep.value.startswith("peyto.") and ep.name not in TOOLING | MODEL_SIDE
 )
 
 
