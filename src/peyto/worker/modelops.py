@@ -108,6 +108,7 @@ class FitResult:
         requirements: The environment the model was fitted in, when the run captured it;
             ``None`` means the registering process's own environment.
         image: The image the fit ran in, if any.
+        python: The Python version the fit ran under, when the run reported it.
         discard: Releases the run's files once the artifact has been registered.
     """
 
@@ -116,6 +117,7 @@ class FitResult:
     requirements: tuple[str, ...] | None
     image: ImageRef | None
     discard: Callable[[], None] = field(default=_nothing)
+    python: str | None = None
 
 
 @dataclass
@@ -400,7 +402,12 @@ def _fit_dir(ctx: WorkerContext, lease: Lease) -> Path:
 def _fit_result(outcome: RunOutcome, ref: ModelRef, discard: Callable[[], None]) -> FitResult:
     assert outcome.artifact_dir is not None and outcome.artifact is not None
     return FitResult(
-        outcome.artifact_dir, outcome.artifact, outcome.requirements, ref.image, discard
+        outcome.artifact_dir,
+        outcome.artifact,
+        outcome.requirements,
+        ref.image,
+        discard,
+        outcome.python,
     )
 
 

@@ -86,6 +86,7 @@ class RunOutcome:
         artifact_dir: Where the saved artifact is (fit, incremental fit).
         artifact: Its manifest.
         requirements: The environment's ``name==version`` list, when it was captured.
+        python: The Python version of the environment that ran a fit, when it was reported.
     """
 
     forecast: ForecastOutput | None = None
@@ -95,6 +96,7 @@ class RunOutcome:
     artifact_dir: Path | None = None
     artifact: ArtifactManifest | None = None
     requirements: tuple[str, ...] | None = None
+    python: str | None = None
 
 
 def build_plugin(cls: type[Forecaster], params: Mapping[str, Any]) -> Forecaster:

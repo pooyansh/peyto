@@ -127,6 +127,8 @@ class RegistrationManifest:
     params: Mapping[str, Any] = field(default_factory=dict)
     backtest_run_id: str = ""
     requirements: tuple[str, ...] = ()
+    model_image: str = ""
+    python: str = ""
 
     def with_requirements(self) -> RegistrationManifest:
         """This manifest, with the registering process's environment if none was given."""
@@ -150,6 +152,10 @@ class RegistrationManifest:
         }
         if self.requirements:
             tags["deps_hash"] = compute_deps_hash(self.requirements)
+        if self.model_image:
+            tags[MODEL_IMAGE_TAG] = self.model_image
+        if self.python:
+            tags["python"] = self.python
         return tags
 
 

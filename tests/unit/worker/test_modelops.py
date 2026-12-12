@@ -514,3 +514,48 @@ def test_invalid_profiles_stop_the_worker_at_start(
             image_tag=None,
             lineage=MagicMock(),
         )
+
+
+def test_missing_image_raises_ImageUnavailable_before_start(tmp_path: Path) -> None:
+    started: list[PreparedRun] = []
+
+    class NoImage(SubprocessExecutor):
+        def start(self, run: PreparedRun) -> RunHandle:
+            started.append(run)
+            return super().start(run)
+
+    ref = ModelRef("seasonal_naive", SeasonalNaive.version, {}, image=IMAGE, cls=SeasonalNaive)
+    inputs = make_inputs(n_series=1, n_periods=30)
+    with pytest.raises(ImageUnavailable):
+        modelops.fit(
+            _ctx(tmp_path, NoImage()), MagicMock(), _lease(), MagicMock(), ref, inputs, seed=1
+        )
+    assert started == []
+    assert not (tmp_path / "work" / "runs").exists() or not any(
+        (tmp_path / "work" / "runs").iterdir()
+    )
+
+
+def test_a_fit_in_an_image_reports_the_python_and_image_it_ran_with(tmp_path: Path) -> None:
+    class Accepting(SubprocessExecutor):
+        def check_image(self, image: ImageRef) -> None:
+            return None
+
+    ref = ModelRef("seasonal_naive", SeasonalNaive.version, {"season_length": 5}, image=IMAGE)
+    inputs = make_inputs(n_series=1, n_periods=30)
+    result = modelops.fit(
+        _ctx(tmp_path, Accepting()), MagicMock(), _lease(), MagicMock(), ref, inputs, seed=1
+    )
+    try:
+        assert result.image == IMAGE
+        assert result.python is not None and result.python.count(".") >= 1
+        assert result.requirements and any(r.startswith("pyarrow==") for r in result.requirements)
+    finally:
+        result.discard()
+
+
+def test_inprocess_train_records_no_model_image(tmp_path: Path) -> None:
+    result = modelops.fit(
+        _ctx(tmp_path), MagicMock(), _lease(), MagicMock(), SN, make_inputs(n_series=1), seed=1
+    )
+    assert result.image is None and result.python is None

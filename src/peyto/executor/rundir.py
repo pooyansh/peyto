@@ -238,6 +238,11 @@ def _requirements(result: RunResult) -> tuple[str, ...] | None:
     return None if recorded is None else tuple(str(r) for r in recorded)
 
 
+def _python(result: RunResult) -> str | None:
+    recorded = result.environment.get("python")
+    return None if recorded is None else str(recorded)
+
+
 def _fold_tables(
     out: Path, request: RunRequest, result: RunResult, budget: list[int]
 ) -> tuple[dict[str, pa.Table], tuple[str, ...]]:
@@ -283,7 +288,10 @@ def read_outcome(
     if request.op in ("fit", "fit_incremental"):
         directory, manifest = _artifact(out, result)
         return RunOutcome(
-            artifact_dir=directory, artifact=manifest, requirements=_requirements(result)
+            artifact_dir=directory,
+            artifact=manifest,
+            requirements=_requirements(result),
+            python=_python(result),
         )
     if request.op == "predict":
         path = out / "forecast.arrow"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
@@ -51,3 +52,26 @@ def test_to_tags_includes_spec_name() -> None:
     from contract import make_manifest
 
     assert make_manifest().to_tags()["spec_name"] == "demo"
+
+
+def _manifest(**changes: object) -> RegistrationManifest:
+    base = RegistrationManifest(
+        run_id="r1",
+        spec_name="s",
+        spec_version=4,
+        spec_hash="h",
+        plugin="p",
+        plugin_version="1",
+        feast_repo_sha="sha",
+        image_tag="img",
+    )
+    return dataclasses.replace(base, **changes)  # type: ignore[arg-type]
+
+
+def test_model_image_tag_only_when_set() -> None:
+    assert "model_image" not in _manifest().to_tags()
+    assert "python" not in _manifest().to_tags()
+    ref = f"registry.example.com/peyto/models@sha256:{'a' * 64}"
+    tags = _manifest(model_image=ref, python="3.12.4").to_tags()
+    assert (tags["model_image"], tags["python"]) == (ref, "3.12.4")
+    assert tags["image_tag"] == "img"  # the platform image tag stays what it was

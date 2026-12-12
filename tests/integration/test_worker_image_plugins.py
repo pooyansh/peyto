@@ -164,6 +164,9 @@ def test_train_image_only_plugin_reaches_modelops(env: ImageEnv) -> None:
     assert tags["plugin"] == PLUGIN
     assert tags["conformance"] == "passed"  # recorded at build time, not computed from a class
     assert tags["backtest_run_id"] == str(backtest)  # same fit image, so it is evidence
+    assert tags["model_image"] == IMAGE_REF
+    assert tags["python"].count(".") >= 1
+    assert tags["deps_hash"]  # the image's own environment, captured by the run
     assert set(env.executor.checked) == {IMAGE_REF}
     manifest = (
         env.db["super"]

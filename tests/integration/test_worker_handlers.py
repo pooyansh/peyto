@@ -381,6 +381,13 @@ def test_train_version_passes_gate_backtest_exists_and_loadable(env: Env) -> Non
     assert status["loadable_here"] == "passed"
 
 
+def test_inprocess_train_records_no_model_image_or_python_tag(env: Env) -> None:
+    env.backtest()
+    env.train()
+    tags = _tags(env, 1)
+    assert "model_image" not in tags and "python" not in tags
+
+
 def test_train_ignores_a_backtest_from_another_plugin_version(env: Env) -> None:
     job_id = env.backtest()
     env.db["super"].execute(

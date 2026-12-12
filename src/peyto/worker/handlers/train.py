@@ -316,6 +316,8 @@ def _register_and_finish(
         params=spec.model.params,
         backtest_run_id=str(evidence.job_id) if evidence else "",
         requirements=fitted.requirements or (),
+        model_image="" if fitted.image is None else str(fitted.image),
+        python=(fitted.python or "") if fitted.image is not None else "",
     )
     keeper.check()
     metrics = evidence.metrics if evidence else {}
