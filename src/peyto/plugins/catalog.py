@@ -8,7 +8,6 @@ gate never need the plugin class unless they run the model in-process.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -23,9 +22,8 @@ from peyto.plugins.discovery import discover_plugins
 from peyto.retrain import supports_incremental
 from peyto.runner.contract import ContractError, check_contract
 
-__all__ = ["CACHE_TTL_SECONDS", "PluginCatalog", "PluginInfo"]
+__all__ = ["PluginCatalog", "PluginInfo"]
 
-CACHE_TTL_SECONDS = 60.0
 _COLUMNS = (
     "ref, plugin, plugin_version, capabilities, params_schema, retrain_strategies, contract,"
     " conformance"
@@ -103,8 +101,6 @@ class PluginCatalog:
     Args:
         connect: Opens a connection on the app DSN.
         discover: Lists the installed plugins by name.
-        ttl: Seconds a read of the image list stays valid.
-        clock: Monotonic seconds, replaceable in tests.
     """
 
     def __init__(
@@ -112,15 +108,9 @@ class PluginCatalog:
         connect: Callable[[], psycopg.Connection[Any]],
         *,
         discover: Callable[[], Mapping[str, type[Forecaster]]] | None = None,
-        ttl: float = CACHE_TTL_SECONDS,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._connect = connect
         self._discover = discover or _discover_installed
-        self._ttl = ttl
-        self._clock = clock
-        self._cached: list[PluginInfo] | None = None
-        self._read_at = 0.0
 
     def classes(self) -> dict[str, type[Forecaster]]:
         """Every installed plugin class by name."""
@@ -140,19 +130,15 @@ class PluginCatalog:
     def images(self, plugin: str | None = None) -> list[PluginInfo]:
         """Active image-provided plugins, newest first, optionally of one plugin.
 
-        Retired rows and rows of an unsupported contract major are skipped. The list is cached
-        for the TTL.
+        Retired rows and rows of an unsupported contract major are skipped. Read fresh every
+        time: a recorded or retired image must show in the next validation or placement.
         """
-        now = self._clock()
-        if self._cached is None or now - self._read_at >= self._ttl:
-            with self._connect() as conn:
-                rows = conn.execute(
-                    f"SELECT {_COLUMNS} {_ACTIVE} ORDER BY created_at DESC, ref"
-                ).fetchall()
-            infos = (_from_row(row) for row in rows)
-            self._cached = [info for info in infos if info is not None]
-            self._read_at = now
-        return [i for i in self._cached if plugin is None or i.name == plugin]
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} {_ACTIVE} ORDER BY created_at DESC, ref"
+            ).fetchall()
+        infos = (_from_row(row) for row in rows)
+        return [i for i in infos if i is not None and (plugin is None or i.name == plugin)]
 
     def newest_image(self, name: str, version_spec: str = "") -> PluginInfo | None:
         """The newest active image of ``name`` whose plugin version satisfies ``version_spec``."""

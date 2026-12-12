@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -72,11 +71,9 @@ class FakeConn:
         return self._rows[0] if self._rows else None
 
 
-def make_catalog(
-    rows: list[tuple[Any, ...]], *, clock: Callable[[], float] = lambda: 0.0
-) -> tuple[PluginCatalog, list[str]]:
+def make_catalog(rows: list[tuple[Any, ...]]) -> tuple[PluginCatalog, list[str]]:
     log: list[str] = []
-    return PluginCatalog(lambda: FakeConn(rows, log), clock=clock), log  # type: ignore[arg-type]
+    return PluginCatalog(lambda: FakeConn(rows, log)), log  # type: ignore[arg-type]
 
 
 def test_installed_infos_match_discover() -> None:
@@ -155,14 +152,12 @@ def test_capabilities_json_roundtrip() -> None:
     assert set(data) == {f.name for f in dataclasses.fields(Capabilities)}
 
 
-def test_image_list_is_cached_for_the_ttl() -> None:
-    now = [0.0]
-    catalog, log = make_catalog([row("a")], clock=lambda: now[0])
-    catalog.images()
-    catalog.images("needs_dep")
-    assert len(log) == 1
-    now[0] = 61.0
-    catalog.images()
+def test_image_list_is_read_fresh_every_time() -> None:
+    rows = [row("a")]
+    catalog, log = make_catalog(rows)
+    assert len(catalog.images()) == 1
+    rows.append(row("b"))  # recorded since the last read
+    assert len(catalog.images("needs_dep")) == 2
     assert len(log) == 2
 
 
