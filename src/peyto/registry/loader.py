@@ -115,9 +115,10 @@ def _image_problems(
 ) -> list[str]:
     if not container_backend:
         return [f"needs model image {image}; this deployment has no container executor"]
-    info = catalog.image(image) if catalog is not None else None
+    # A retired image still runs the versions trained in it: only new placements avoid it.
+    info = catalog.image(image, include_retired=True) if catalog is not None else None
     if info is None:
-        return [f"model image {image} is not an active catalog image"]
+        return [f"model image {image} is not in the catalog"]
     max_horizon = info.capabilities.max_horizon
     if max_horizon is not None and horizon_requested > max_horizon:
         return [f"horizon {horizon_requested} exceeds model max_horizon {max_horizon}"]

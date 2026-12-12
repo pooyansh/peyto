@@ -437,3 +437,29 @@ def test_an_inprocess_train_run_has_no_fit_image(
         .fetchone()
     )
     assert row is not None and "fit_image" not in row[0]
+
+
+def test_an_official_predict_of_a_champion_in_a_retired_image_is_still_accepted(
+    api_settings: ApiSettings, db: Db, spec: str, tmp_path: Path
+) -> None:
+    from api_fixtures import make_key
+    from api_job_support import IMAGE_REF, insert_model_image
+    from fastapi.testclient import TestClient
+
+    from peyto.api.app import create_app
+    from peyto.registry import FilesystemRegistry
+
+    db["super"].execute("DELETE FROM core.model_images")
+    insert_model_image(db["super"], plugin="seasonal_naive", version="0.1.0")
+    try:
+        version = register_model(db, _root(api_settings), spec, tmp_path)
+        FilesystemRegistry(_root(api_settings)).set_tag(spec, version, "model_image", IMAGE_REF)
+        db["super"].execute("UPDATE core.model_images SET retired_at = now()")
+        settings = api_settings.model_copy(update={"container_backend": True})
+        key = make_key(db["api"], "svc", ["service"])
+        app = create_app(settings, registry=FilesystemRegistry(_root(settings)))
+        with TestClient(app, headers={"X-API-Key": key}) as client:
+            r = client.post("/v1/runs", json={"spec": spec, "kind": "predict", "origin": ORIGIN})
+        assert r.status_code == 202, r.text
+    finally:
+        db["super"].execute("DELETE FROM core.model_images")

@@ -133,7 +133,8 @@ class _Catalog:
         )
         self._ref = ref
 
-    def image(self, ref: object) -> object:
+    def image(self, ref: object, *, include_retired: bool = False) -> object:
+        assert include_retired, "an existing version must be found even when its image is retired"
         return self._info if str(ref) == self._ref else None
 
 
@@ -150,7 +151,7 @@ def test_runnable_model_image_needs_container_backend(tmp_path: Path) -> None:
     assert problems == [f"needs model image {IMAGE}; this deployment has no container executor"]
 
 
-def test_runnable_model_image_must_be_an_active_catalog_row(tmp_path: Path) -> None:
+def test_runnable_model_image_must_be_in_the_catalog(tmp_path: Path) -> None:
     artifact = _artifact(tmp_path, plugin="ghost", plugin_version="1.0")
     version = _version(artifact, model_image=IMAGE)
     other = _Catalog(IMAGE.replace("a" * 64, "b" * 64))
@@ -162,7 +163,7 @@ def test_runnable_model_image_must_be_an_active_catalog_row(tmp_path: Path) -> N
         catalog=other,  # type: ignore[arg-type]
         container_backend=True,
     )
-    assert problems == [f"model image {IMAGE} is not an active catalog image"]
+    assert problems == [f"model image {IMAGE} is not in the catalog"]
 
 
 def test_runnable_model_image_checks_the_images_max_horizon(tmp_path: Path) -> None:

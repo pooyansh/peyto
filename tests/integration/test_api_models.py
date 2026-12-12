@@ -530,3 +530,31 @@ def test_gate_sees_an_image_version_as_loadable_through_the_catalog(
     )
     assert without.loadable.plugin_installed is False
     assert with_image.loadable.plugin_installed is True
+
+
+def test_retiring_an_image_does_not_unrun_the_versions_trained_in_it(
+    make_env: Callable[..., Env],
+    image_catalog_row: None,
+    api_settings: ApiSettings,
+    db: Db,
+    connect_as: Callable[..., psycopg.Connection[Any]],
+) -> None:
+    from api_fixtures import make_key
+    from fastapi.testclient import TestClient
+
+    from peyto.api.app import create_app
+    from peyto.plugins.catalog import PluginCatalog
+
+    env = make_env()
+    v = _image_version(env)
+    db["super"].execute("UPDATE core.model_images SET retired_at = now()")
+    key = make_key(db["api"], "tester", ["viewer"])
+    settings = api_settings.model_copy(update={"container_backend": True})
+    with TestClient(create_app(settings, registry=env.registry), headers={"X-API-Key": key}) as c:
+        body = c.get(f"/v1/models/{env.name}/versions/{v}/runnable").json()
+    assert body == {"runnable": True, "problems": []}
+    catalog = PluginCatalog(lambda: connect_as("api_role"))
+    _, evidence = assemble_evidence(
+        db["api"], env.registry, env.name, v, catalog=catalog, container_backend=True
+    )
+    assert evidence.loadable.plugin_installed is True
