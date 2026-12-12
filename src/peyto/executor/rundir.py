@@ -89,14 +89,6 @@ class StagedInputs:
     fingerprint: str
 
 
-def _link_or_copy(source: str, target: str) -> str:
-    try:
-        os.link(source, target)
-    except OSError:
-        shutil.copy2(source, target)
-    return target
-
-
 def stage_inputs(
     runs_root: Path,
     *,
@@ -108,7 +100,7 @@ def stage_inputs(
     """Write the inputs of a run to a staging directory and fingerprint them.
 
     The fingerprint is part of the run key, which names the final directory, so the tables
-    have to exist before the request can be completed. An artifact is linked (or copied).
+    have to exist before the request can be completed. An artifact is copied, never linked.
     """
     runs_root.mkdir(parents=True, exist_ok=True)
     root = runs_root / f".staging-{uuid.uuid4().hex}"
@@ -117,7 +109,9 @@ def stage_inputs(
     try:
         write_tables(inputs, history, future, static)
         if artifact is not None:
-            shutil.copytree(artifact.path, inputs / "artifact", copy_function=_link_or_copy)
+            shutil.copytree(
+                artifact.path, inputs / "artifact"
+            )  # a copy: a run must not touch the registry
             write_json_atomic(inputs / "artifact_manifest.json", artifact.manifest.to_json())
         return StagedInputs(root, input_fingerprint(inputs))
     except BaseException:

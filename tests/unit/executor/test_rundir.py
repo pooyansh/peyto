@@ -82,7 +82,10 @@ def test_stage_inputs_links_the_artifact(tmp_path: Path) -> None:
     artifact = FetchedArtifact(source, manifest, artifact_id_for("m", 1, manifest))
     inputs = make_inputs(n_series=1, n_periods=10)
     staged = stage_inputs(tmp_path / "runs", history=inputs.history, artifact=artifact)
-    assert (staged.root / "in" / "artifact" / "params.json").is_file()
+    staged_file = staged.root / "in" / "artifact" / "params.json"
+    assert staged_file.is_file()
+    staged_file.write_text("tampered")
+    assert (source / "params.json").read_text() != "tampered"  # the registry's file is untouched
     document = json.loads((staged.root / "in" / "artifact_manifest.json").read_text())
     assert document["plugin"] == "seasonal_naive"
 
