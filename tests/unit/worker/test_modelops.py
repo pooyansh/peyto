@@ -559,3 +559,19 @@ def test_inprocess_train_records_no_model_image(tmp_path: Path) -> None:
         _ctx(tmp_path), MagicMock(), _lease(), MagicMock(), SN, make_inputs(n_series=1), seed=1
     )
     assert result.image is None and result.python is None
+
+
+@pytest.mark.parametrize("profiles", ['{"x": {"cpu": "4"}}', '{"x": {"isolated": "false"}}'])
+def test_mistyped_profile_fields_stop_the_worker_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles: str
+) -> None:
+    monkeypatch.setenv("PEYTO_WORKDIR", str(tmp_path))
+    monkeypatch.setenv("PEYTO_EXECUTOR_PROFILES", profiles)
+    with pytest.raises(ConfigError, match="must be"):
+        build_context(
+            MagicMock(),
+            features=MagicMock(),
+            registry=MagicMock(),
+            image_tag=None,
+            lineage=MagicMock(),
+        )

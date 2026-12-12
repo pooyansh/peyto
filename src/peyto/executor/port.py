@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_PROFILE",
+    "PROFILE_NAME_PATTERN",
     "WALL_GRACE_SECONDS",
     "Detached",
     "Executor",
@@ -43,6 +44,7 @@ __all__ = [
     "wait_for",
 ]
 
+PROFILE_NAME_PATTERN = r"^[a-z][a-z0-9-]{0,31}$"  # also what ``model.compute`` accepts
 WALL_GRACE_SECONDS = 60  # past the runner's own wall time, the executor kills
 DEFAULT_WALL_SECONDS = 21600
 DEFAULT_DISK_GIB = 21

@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from peyto.executor.port import ImageRef
+from peyto.executor.port import PROFILE_NAME_PATTERN, ImageRef
 from peyto.timegrid import Duration, TimeConfig
 
 __all__ = [
@@ -110,7 +110,7 @@ class ModelSpec(_SpecModel):
     quantiles: list[Quantile] = Field(default_factory=lambda: [0.5])
     seed: int | None = None
     image: str | None = None
-    compute: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")] = DEFAULT_COMPUTE
+    compute: Annotated[str, Field(pattern=PROFILE_NAME_PATTERN)] = DEFAULT_COMPUTE
 
     @field_validator("image")
     @classmethod

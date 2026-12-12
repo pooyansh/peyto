@@ -44,6 +44,34 @@ def test_invalid_profiles_are_refused(text: str) -> None:
         parse(text)
 
 
+@pytest.mark.parametrize("name", ["Big", "1x", "has space", "a" * 33, "under_score", ""])
+def test_profile_names_follow_the_compute_pattern(name: str) -> None:
+    with pytest.raises(ValueError, match="profile name"):
+        parse(json.dumps({name: {}}))
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ({"cpu": "4"}, "cpu"),
+        ({"cpu": True}, "cpu"),
+        ({"memory_mib": 1.5}, "memory_mib"),
+        ({"memory_mib": "2048"}, "memory_mib"),
+        ({"gpu": "1"}, "gpu"),
+        ({"wall_seconds": None}, "wall_seconds"),
+        ({"isolated": "false"}, "isolated"),
+        ({"isolated": 1}, "isolated"),
+    ],
+)
+def test_profile_fields_are_type_checked(body: dict[str, object], key: str) -> None:
+    with pytest.raises(ValueError, match=key):
+        parse(json.dumps({"p": body}))
+
+
+def test_a_fractional_cpu_is_fine() -> None:
+    assert parse('{"p": {"cpu": 0.5}}')["p"].cpu == 0.5
+
+
 def test_from_env_reads_the_variable() -> None:
     assert "x" in profiles_from_env({"PEYTO_EXECUTOR_PROFILES": '{"x": {}}'})
 
