@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from peyto.deploy.config import COMPOSE_TARGETS, DeployConfig
+from peyto.deploy.config import COMPOSE_TARGETS, PLANNED_TARGETS, DeployConfig
 from peyto.deploy.render.aws import render_aws
 from peyto.deploy.render.compose import render_compose
 
@@ -45,6 +45,11 @@ def render(
         return render_compose(config, out, repo_env=repo_env)
     if config.target == "aws":
         return render_aws(config)
+    if config.target in PLANNED_TARGETS:
+        raise RenderError(
+            f"target {config.target} is planned (I-41) and has no renderer yet; "
+            "v0 deploys compose, compose-cloud or aws"
+        )
     raise RenderError(f"no renderer for target {config.target!r} yet")
 
 
