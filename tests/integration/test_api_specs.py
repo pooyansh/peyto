@@ -422,3 +422,68 @@ def test_cron_with_non_ascii_digit_is_a_validation_issue(
     resp = api_client(("modeler",)).post("/v1/specs", json=body)
     assert resp.status_code == 422
     assert resp.json()["errors"][0]["path"] == "retrain[0].cron"
+
+
+IMAGE_REF = f"registry.example.com/peyto/models@sha256:{'c' * 64}"
+
+
+@pytest.fixture
+def image_row(db: Db) -> Any:
+    """An active catalog row for a plugin that is not installed in the platform image."""
+    db["super"].execute("DELETE FROM core.model_images")
+    caps = (
+        '{"requires_fit": true, "global_model": true, "past_covariates": false,'
+        ' "future_covariates": false, "static_covariates": false, "output": "quantile"}'
+    )
+    schema = '{"type": "object", "properties": {"depth": {"type": "integer"}}}'
+    db["super"].execute(
+        "INSERT INTO core.model_images (ref, repository, lock_hash, plugin, plugin_version,"
+        " capabilities, params_schema, contract, python, peyto_version, conformance,"
+        " requirements, created_by) VALUES (%s, 'peyto/models', 'l', 'catalog_only', '1.0.0',"
+        " %s, %s, '1.0', '3.12', '0.1', 'passed', '{}', 'tester')",
+        (IMAGE_REF, caps, schema),
+    )
+    yield
+    db["super"].execute("DELETE FROM core.model_images")
+
+
+def _image_spec(name: str) -> dict[str, Any]:
+    body = _spec(name)
+    body["model"] = {
+        "plugin": "catalog_only",
+        "plugin_version": ">=1,<2",
+        "params": {"depth": 3},
+        "quantiles": [0.1, 0.5, 0.9],
+    }
+    return body
+
+
+def test_a_plugin_that_lives_only_in_a_model_image_validates_and_registers(
+    api_client: ApiClientFactory, image_row: None, name: str
+) -> None:
+    client = api_client(("modeler",))
+    assert client.post("/v1/specs:validate", json=_image_spec(name)).json()["valid"] is True
+    assert client.post("/v1/specs", json=_image_spec(name)).status_code == 201
+
+
+def test_a_plugin_unknown_to_installs_and_catalog_is_still_refused(
+    api_client: ApiClientFactory, db: Db, name: str
+) -> None:
+    db["super"].execute("DELETE FROM core.model_images")
+    resp = api_client(("modeler",)).post("/v1/specs", json=_image_spec(name))
+    assert resp.status_code == 422
+
+
+def test_image_pin_and_compute_profile_are_checked_at_registration(
+    api_client: ApiClientFactory, image_row: None, name: str
+) -> None:
+    client = api_client(("modeler",))
+    pinned = _image_spec(name)
+    pinned["model"]["image"] = IMAGE_REF
+    assert client.post("/v1/specs", json=pinned).status_code == 201
+    pinned["model"]["image"] = IMAGE_REF.replace("c" * 64, "d" * 64)
+    assert client.post("/v1/specs", json=pinned).status_code == 422
+    unknown_profile = _image_spec(name)
+    unknown_profile["model"]["compute"] = "gpu-xl"
+    resp = client.post("/v1/specs:validate", json=unknown_profile)
+    assert [e["path"] for e in resp.json()["errors"]] == ["model.compute"]

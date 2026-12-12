@@ -456,3 +456,77 @@ def test_promotions_history_newest_first_and_paged(
     second = client.get(f"/v1/models/{env.name}/promotions?limit=1&offset=1").json()
     assert [i["to_version"] for i in second["items"]] == [v2]
     assert client.get("/v1/models/ghost/promotions").status_code == 404
+
+
+MODEL_IMAGE = f"registry.example.com/peyto/models@sha256:{'f' * 64}"
+
+
+@pytest.fixture
+def image_catalog_row(db: Db) -> Any:
+    db["super"].execute("DELETE FROM core.model_images")
+    caps = (
+        '{"requires_fit": true, "global_model": true, "past_covariates": false,'
+        ' "future_covariates": false, "static_covariates": false, "output": "point"}'
+    )
+    db["super"].execute(
+        "INSERT INTO core.model_images (ref, repository, lock_hash, plugin, plugin_version,"
+        " capabilities, params_schema, contract, python, peyto_version, conformance,"
+        " requirements, created_by) VALUES (%s, 'peyto/models', 'l', 'catalog_only', '1.0.0',"
+        " %s, '{}', '1.0', '3.12', '0.1', 'passed', '{}', 'tester')",
+        (MODEL_IMAGE, caps),
+    )
+    yield
+    db["super"].execute("DELETE FROM core.model_images")
+
+
+def _image_version(env: Env) -> int:
+    v = env.version(GOOD, plugin="catalog_only", plugin_version="1.0.0", model_image=MODEL_IMAGE)
+    return v
+
+
+def test_a_version_trained_in_an_image_is_runnable_only_with_a_container_backend(
+    make_env: Callable[..., Env],
+    image_catalog_row: None,
+    api_settings: ApiSettings,
+    db: Db,
+) -> None:
+    from api_fixtures import make_key
+    from fastapi.testclient import TestClient
+
+    from peyto.api.app import create_app
+
+    env = make_env()
+    v = _image_version(env)
+    key = make_key(db["api"], "tester", ["viewer"])
+
+    def runnable(*, backend: bool) -> dict[str, Any]:
+        settings = api_settings.model_copy(update={"container_backend": backend})
+        with TestClient(
+            create_app(settings, registry=env.registry), headers={"X-API-Key": key}
+        ) as c:
+            body: dict[str, Any] = c.get(f"/v1/models/{env.name}/versions/{v}/runnable").json()
+            return body
+
+    assert runnable(backend=True) == {"runnable": True, "problems": []}
+    refused = runnable(backend=False)
+    assert refused["runnable"] is False
+    assert "no container executor" in refused["problems"][0]
+
+
+def test_gate_sees_an_image_version_as_loadable_through_the_catalog(
+    make_env: Callable[..., Env],
+    image_catalog_row: None,
+    db: Db,
+    connect_as: Callable[..., psycopg.Connection[Any]],
+) -> None:
+    from peyto.plugins.catalog import PluginCatalog
+
+    env = make_env()
+    v = _image_version(env)
+    catalog = PluginCatalog(lambda: connect_as("api_role"))
+    _, without = assemble_evidence(db["api"], env.registry, env.name, v)
+    _, with_image = assemble_evidence(
+        db["api"], env.registry, env.name, v, catalog=catalog, container_backend=True
+    )
+    assert without.loadable.plugin_installed is False
+    assert with_image.loadable.plugin_installed is True

@@ -64,9 +64,11 @@ from uuid import UUID
 
 import psycopg
 
+from peyto.executor import container_backend
 from peyto.jobqueue.chains import create_chain
 from peyto.jobqueue.retrain import decay_chain_key, in_flight, retrain_payload
 from peyto.monitor.checks.base import LoadedSpec
+from peyto.plugins.catalog import PluginCatalog
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
 from peyto.promotion.gate import evaluate as evaluate_gate
@@ -391,7 +393,14 @@ class DecayRetrain:
         spec_name, version = pending.spec, pending.version
         with contextlib.closing(self._connect()) as actions:
             try:
-                config, evidence = assemble_evidence(actions, self._registry, spec_name, version)
+                config, evidence = assemble_evidence(
+                    actions,
+                    self._registry,
+                    spec_name,
+                    version,
+                    catalog=PluginCatalog(self._connect),
+                    container_backend=container_backend(os.environ),
+                )
                 gate = evaluate_gate(config, evidence, approver=AUTO_APPROVER)
                 if not gate.passed:
                     return "gate_failed", "; ".join(gate.reasons)

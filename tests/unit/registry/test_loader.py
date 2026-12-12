@@ -105,3 +105,83 @@ def test_runnable_reports_horizon_and_missing_features(tmp_path: Path) -> None:
         features_exist=lambda _v: False,
     )
     assert problems == ["horizon 5 exceeds model max_horizon 3", "feature service missing"]
+
+
+class _Catalog:
+    """The catalog's ``image`` lookup for ``runnable``: active refs by digest reference."""
+
+    def __init__(self, ref: str, *, max_horizon: int | None = None) -> None:
+        from peyto.executor.port import ImageRef
+        from peyto.plugins.catalog import PluginInfo
+
+        caps = Capabilities(
+            requires_fit=True,
+            global_model=True,
+            past_covariates=False,
+            future_covariates=False,
+            static_covariates=False,
+            output="point",
+            max_horizon=max_horizon,
+        )
+        self._info = PluginInfo(
+            name="ghost",
+            version="1.0",
+            capabilities=caps,
+            params_schema={},
+            incremental=False,
+            image=ImageRef.parse(ref),
+        )
+        self._ref = ref
+
+    def image(self, ref: object) -> object:
+        return self._info if str(ref) == self._ref else None
+
+
+IMAGE = f"registry.example.com/peyto/models@sha256:{'a' * 64}"
+
+
+def test_runnable_model_image_needs_container_backend(tmp_path: Path) -> None:
+    artifact = _artifact(tmp_path, plugin="ghost", plugin_version="1.0")
+    version = _version(artifact, model_image=IMAGE)
+    catalog = _Catalog(IMAGE)
+    kwargs = {"installed": {}, "horizon_requested": 3, "catalog": catalog}
+    assert runnable(version, artifact, container_backend=True, **kwargs) == []  # type: ignore[arg-type]
+    problems = runnable(version, artifact, container_backend=False, **kwargs)  # type: ignore[arg-type]
+    assert problems == [f"needs model image {IMAGE}; this deployment has no container executor"]
+
+
+def test_runnable_model_image_must_be_an_active_catalog_row(tmp_path: Path) -> None:
+    artifact = _artifact(tmp_path, plugin="ghost", plugin_version="1.0")
+    version = _version(artifact, model_image=IMAGE)
+    other = _Catalog(IMAGE.replace("a" * 64, "b" * 64))
+    problems = runnable(
+        version,
+        artifact,
+        installed={},
+        horizon_requested=1,
+        catalog=other,  # type: ignore[arg-type]
+        container_backend=True,
+    )
+    assert problems == [f"model image {IMAGE} is not an active catalog image"]
+
+
+def test_runnable_model_image_checks_the_images_max_horizon(tmp_path: Path) -> None:
+    artifact = _artifact(tmp_path, plugin="ghost", plugin_version="1.0")
+    version = _version(artifact, model_image=IMAGE)
+    problems = runnable(
+        version,
+        artifact,
+        installed={},
+        horizon_requested=9,
+        catalog=_Catalog(IMAGE, max_horizon=4),  # type: ignore[arg-type]
+        container_backend=True,
+    )
+    assert problems == ["horizon 9 exceeds model max_horizon 4"]
+
+
+def test_a_version_without_model_image_still_needs_its_plugin_installed(tmp_path: Path) -> None:
+    artifact = _artifact(tmp_path, plugin="ghost", plugin_version="1.0")
+    problems = runnable(
+        _version(artifact), artifact, installed={}, horizon_requested=1, container_backend=True
+    )
+    assert problems and "not installed" in problems[0]

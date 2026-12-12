@@ -20,14 +20,21 @@ from psycopg_pool import ConnectionPool
 
 from peyto.contracts import Forecaster
 from peyto.promotion.service import ALIAS_PREVIOUS
-from peyto.registry import DependencyCheckFailed, DependencyMismatch, DepsPolicy, load_checked
-from peyto.registry.port import ALIAS_CHAMPION, ModelRegistry
+from peyto.registry import (
+    DependencyCheckFailed,
+    DependencyMismatch,
+    DepsPolicy,
+    PluginNotInstalled,
+    load_checked,
+)
+from peyto.registry.port import ALIAS_CHAMPION, MODEL_IMAGE_TAG, ModelRegistry
 from peyto.specs.loading import load_spec_with_grid
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid
 
 __all__ = [
     "MAX_VERSIONS_PER_SPEC",
+    "ImageOnlyModel",
     "LoadedModel",
     "ModelCache",
     "ModelLoader",
@@ -113,6 +120,17 @@ ModelLoader = Callable[[str, int], LoadedModel]
 """Loads ``(spec, version)``; called only from :meth:`ModelCache.refresh`."""
 
 
+class ImageOnlyModel(Exception):
+    """The version was trained in a model image and its plugin is not installed here.
+
+    Online serving runs models in-process in v1, so such a version cannot be served.
+    """
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        super().__init__(f"needs model image {image}; online serving runs in-process (I-23)")
+
+
 class VersionNotServed(LookupError):
     """The requested version is not loaded for the spec (the API answers 409)."""
 
@@ -128,11 +146,18 @@ def registry_loader(registry: ModelRegistry, deps_policy: DepsPolicy = "warn") -
     """Loader that restores a version through the registry (model name = spec name).
 
     Under ``deps_policy="refuse"`` a version whose plugin dependencies drifted from the
-    registered ones raises ``DependencyMismatch``, so it is not served.
+    registered ones raises ``DependencyMismatch``, so it is not served. A version trained in a
+    model image whose plugin is not installed raises ``ImageOnlyModel``.
     """
 
     def load(spec: str, version: int) -> LoadedModel:
-        loaded = load_checked(registry, spec, version, deps_policy)
+        try:
+            loaded = load_checked(registry, spec, version, deps_policy)
+        except PluginNotInstalled as exc:
+            image = registry.get_version(spec, version).tags.get(MODEL_IMAGE_TAG)
+            if image:
+                raise ImageOnlyModel(image) from exc
+            raise
         return LoadedModel(
             version=version,
             model=loaded.forecaster,
@@ -180,6 +205,7 @@ class ModelCache:
         self._snapshot: _Snapshot = MappingProxyType({})
         self._refreshed = False
         self._refused: set[tuple[str, str]] = set()
+        self._refusals: Mapping[str, str] = MappingProxyType({})
         self._listed = False
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
@@ -222,6 +248,10 @@ class ModelCache:
             raise VersionNotServed(spec, version, tuple(sorted(state.models)))
         return model
 
+    def refusals(self) -> Mapping[str, str]:
+        """Why a spec's champion is not served, for the specs whose last refresh refused it."""
+        return self._refusals
+
     def versions(self, spec: str) -> tuple[int, ...]:
         """Loaded versions of ``spec``, ascending (empty if unknown)."""
         state = self._snapshot.get(spec)
@@ -253,11 +283,13 @@ class ModelCache:
             self._discover()
             old = self._snapshot
             new: dict[str, _SpecState] = {}
+            refusals: dict[str, str] = {}
             for spec in self._specs:
-                state = self._refresh_spec(spec, old.get(spec))
+                state = self._refresh_spec(spec, old.get(spec), refusals)
                 if state is not None:
                     new[spec] = state
             self._snapshot = MappingProxyType(new)
+            self._refusals = MappingProxyType(refusals)
             self._refreshed = True
 
     def _discover(self) -> None:
@@ -270,7 +302,9 @@ class ModelCache:
         except Exception:
             logger.exception("cannot list the stored specs; keeping the previous list")
 
-    def _refresh_spec(self, spec: str, old: _SpecState | None) -> _SpecState | None:
+    def _refresh_spec(
+        self, spec: str, old: _SpecState | None, refusals: dict[str, str]
+    ) -> _SpecState | None:
         loaded = old.models if old is not None else {}
         try:
             served = self._spec_loader(spec)
@@ -278,8 +312,9 @@ class ModelCache:
             if champion is None:
                 raise LookupError(f"spec {spec!r} has no @{ALIAS_CHAMPION}")
             models = {champion: self._load(spec, champion, loaded)}
-        except (DependencyMismatch, DependencyCheckFailed) as exc:
+        except (DependencyMismatch, DependencyCheckFailed, ImageOnlyModel) as exc:
             self._log_refused(spec, exc)
+            refusals[spec] = str(exc)
             return old
         except Exception:
             logger.exception("refresh of spec %r failed; keeping previous state", spec)
@@ -289,7 +324,7 @@ class ModelCache:
                 continue
             try:
                 models[version] = self._load(spec, version, loaded)
-            except (DependencyMismatch, DependencyCheckFailed) as exc:
+            except (DependencyMismatch, DependencyCheckFailed, ImageOnlyModel) as exc:
                 self._log_refused(spec, exc)
             except Exception:
                 logger.exception("cannot load version %s of spec %r; skipping it", version, spec)

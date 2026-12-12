@@ -30,8 +30,10 @@ from peyto.api.deps import (
     MODELER,
     SERVICE,
     VIEWER,
+    PlacementContext,
     Principal,
     get_conn,
+    get_placement_context,
     get_principal,
     get_registry,
     require_role,
@@ -46,6 +48,8 @@ from peyto.registry import (
     VersionNotFound,
     runnable,
 )
+from peyto.registry.loader import tag_artifact
+from peyto.registry.port import MODEL_IMAGE_TAG
 from peyto.specs.model import ForecastSpec
 
 __all__ = ["insert_job", "router"]
@@ -150,7 +154,11 @@ def _purpose(body: RunCreate) -> RunPurpose:
 
 
 def _resolve_model(
-    body: RunCreate, spec: ForecastSpec, purpose: str, registry: ModelRegistry
+    body: RunCreate,
+    spec: ForecastSpec,
+    purpose: str,
+    registry: ModelRegistry,
+    placement: PlacementContext,
 ) -> int | None:
     """Pick the model version and check it can run; None when the kind needs no model."""
     if body.kind not in NEEDS_MODEL:
@@ -164,7 +172,12 @@ def _resolve_model(
         return None
     try:
         info = registry.get_version(body.spec, version)
-        artifact = registry.load(body.spec, version).artifact
+        # A version trained in a model image runs in that image: it need not load here.
+        artifact = (
+            tag_artifact(info)
+            if info.tags.get(MODEL_IMAGE_TAG)
+            else registry.load(body.spec, version).artifact
+        )
     except VersionNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PluginNotInstalled as exc:
@@ -172,7 +185,12 @@ def _resolve_model(
     except RegistryError as exc:
         raise Conflict("model version cannot be loaded", [str(exc)]) from exc
     problems = runnable(
-        info, artifact, installed=discover_plugins(), horizon_requested=spec.horizon.steps
+        info,
+        artifact,
+        installed=discover_plugins(),
+        horizon_requested=spec.horizon.steps,
+        catalog=placement.catalog,
+        container_backend=placement.container_backend,
     )
     if problems:
         raise Conflict("model version is not runnable", problems)
@@ -203,6 +221,7 @@ def post_run(
     principal: Principal = Depends(get_principal),
     conn: psycopg.Connection[Any] = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> JobAccepted | JSONResponse:
     """Submit one job. Official runs resolve the champion; an explicit version is ad hoc."""
     purpose = _purpose(body)
@@ -211,7 +230,7 @@ def post_run(
     grid = spec_grid(conn, spec)
     origin = resolve_origin(grid, spec.time.data_lag, body.origin, datetime.now(UTC))
     try:
-        model_version = _resolve_model(body, spec, purpose, registry)
+        model_version = _resolve_model(body, spec, purpose, registry, placement)
     except Conflict as exc:
         return JSONResponse(status_code=409, content={"detail": exc.detail, "reasons": exc.reasons})
     key = _key(body, purpose, origin)

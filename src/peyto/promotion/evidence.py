@@ -30,13 +30,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
 
-from peyto.contracts import ArtifactManifest
 from peyto.plugins.discovery import discover_plugins
 from peyto.promotion.gate import (
     BacktestEvidence,
@@ -46,9 +45,13 @@ from peyto.promotion.gate import (
     LoadableEvidence,
 )
 from peyto.registry import ALIAS_CHAMPION, ModelRegistry, ModelVersion, runnable
+from peyto.registry.loader import tag_artifact
 from peyto.specs.loading import load_spec
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecNotFound
+
+if TYPE_CHECKING:
+    from peyto.plugins.catalog import PluginCatalog
 
 __all__ = ["GateSetupError", "assemble_evidence", "version_problems"]
 
@@ -72,16 +75,26 @@ class GateSetupError(Exception):
     """The gate cannot be configured (spec or its gate block is missing or invalid)."""
 
 
-def version_problems(version: ModelVersion, horizon: int) -> list[str]:
-    """Reasons ``version`` cannot run in this image (empty when it can)."""
-    tags = version.tags
-    artifact = ArtifactManifest(
-        files={},
-        plugin=tags.get("plugin", ""),
-        plugin_version=tags.get("plugin_version", ""),
-        params={},
+def version_problems(
+    version: ModelVersion,
+    horizon: int,
+    *,
+    catalog: PluginCatalog | None = None,
+    container_backend: bool = False,
+) -> list[str]:
+    """Reasons ``version`` cannot run (empty when it can).
+
+    A version without a ``model_image`` tag must have its plugin installed here; one with the tag
+    runs in that image, so it needs the image active in ``catalog`` and a container backend.
+    """
+    return runnable(
+        version,
+        tag_artifact(version),
+        installed=discover_plugins(),
+        horizon_requested=horizon,
+        catalog=catalog,
+        container_backend=container_backend,
     )
-    return runnable(version, artifact, installed=discover_plugins(), horizon_requested=horizon)
 
 
 _BACKTEST_SQL = (
@@ -177,9 +190,18 @@ def _load_spec(
 
 
 def assemble_evidence(
-    conn: psycopg.Connection[Any], registry: ModelRegistry, name: str, number: int
+    conn: psycopg.Connection[Any],
+    registry: ModelRegistry,
+    name: str,
+    number: int,
+    *,
+    catalog: PluginCatalog | None = None,
+    container_backend: bool = False,
 ) -> tuple[GateConfig, Evidence]:
     """Gate config (from the spec) and evidence for a candidate version.
+
+    ``catalog`` and ``container_backend`` decide whether a version trained in a model image can
+    run (see :func:`version_problems`).
 
     Raises:
         VersionNotFound: If the model or version is unknown.
@@ -194,7 +216,9 @@ def assemble_evidence(
     tags = version.tags
     record = _backtest(conn, version)
     missing = tuple(k for k in REQUIRED_TAGS if not tags.get(k))
-    problems = version_problems(version, DEFAULT_HORIZON)
+    problems = version_problems(
+        version, DEFAULT_HORIZON, catalog=catalog, container_backend=container_backend
+    )
     evidence = Evidence(
         candidate_version=number,
         expected_spec_version=int(tags["spec_version"]),

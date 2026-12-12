@@ -11,10 +11,10 @@ import builtins
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psycopg
 import yaml
@@ -25,6 +25,9 @@ from peyto.publish import register_spec
 from peyto.specs.model import ForecastSpec
 from peyto.specs.validation import FeatureCatalog, ValidationReport, validate_spec
 from peyto.timegrid import CalendarSource, build_grid
+
+if TYPE_CHECKING:
+    from peyto.plugins.catalog import PluginCatalog
 
 __all__ = [
     "RegisterResult",
@@ -171,15 +174,25 @@ class SpecStore:
         calendars: CalendarSource | None = None,
         features: FeatureCatalog | None = None,
         at: datetime | None = None,
+        catalog: PluginCatalog | None = None,
+        compute_profiles: Collection[str] | None = None,
     ) -> RegisterResult:
         """Validate and store ``spec``; idempotent on identical content.
 
-        ``at`` anchors the initial partition window (default: now, UTC).
+        ``at`` anchors the initial partition window (default: now, UTC). ``catalog`` and
+        ``compute_profiles`` are passed to :func:`validate_spec`.
 
         Raises:
             SpecInvalid: If validation reports any issue (nothing is written).
         """
-        report = validate_spec(spec, plugins=plugins, calendars=calendars, features=features)
+        report = validate_spec(
+            spec,
+            plugins=plugins,
+            calendars=calendars,
+            features=features,
+            catalog=catalog,
+            compute_profiles=compute_profiles,
+        )
         if not report.ok:
             raise SpecInvalid(report)
         name = spec.metadata.name

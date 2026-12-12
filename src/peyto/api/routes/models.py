@@ -14,7 +14,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from peyto.api.deps import APPROVER, VIEWER, Principal, get_conn, get_registry, require_role
+from peyto.api.deps import (
+    APPROVER,
+    VIEWER,
+    PlacementContext,
+    Principal,
+    get_conn,
+    get_placement_context,
+    get_registry,
+    require_role,
+)
 from peyto.lineage.promotion import promotion_hook
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence, version_problems
@@ -108,11 +117,22 @@ def _not_found(exc: RegistryError) -> HTTPException:
 
 
 def _evidence(
-    conn: Conn, registry: ModelRegistry, name: str, version: int
+    conn: Conn,
+    registry: ModelRegistry,
+    name: str,
+    version: int,
+    placement: PlacementContext,
 ) -> tuple[GateConfig, Evidence]:
     """Gate config and evidence for a candidate; the seam M6 replaces (see module docstring)."""
     try:
-        return assemble_evidence(conn, registry, name, version)
+        return assemble_evidence(
+            conn,
+            registry,
+            name,
+            version,
+            catalog=placement.catalog,
+            container_backend=placement.container_backend,
+        )
     except VersionNotFound as exc:
         raise _not_found(exc) from exc
     except GateSetupError as exc:
@@ -120,9 +140,14 @@ def _evidence(
 
 
 def _gate(
-    conn: Conn, registry: ModelRegistry, name: str, version: int, approver: str | None
+    conn: Conn,
+    registry: ModelRegistry,
+    name: str,
+    version: int,
+    approver: str | None,
+    placement: PlacementContext,
 ) -> GateResult:
-    config, evidence = _evidence(conn, registry, name, version)
+    config, evidence = _evidence(conn, registry, name, version, placement)
     return evaluate(config, evidence, approver=approver)
 
 
@@ -166,10 +191,16 @@ def get_runnable(
     horizon: Annotated[int, Query(ge=1)] = DEFAULT_HORIZON,
     _: Principal = Depends(require_role(VIEWER)),
     registry: ModelRegistry = Depends(get_registry),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> dict[str, Any]:
     """Why a version cannot serve a request; ``problems`` is empty when it can."""
     try:
-        problems = version_problems(registry.get_version(name, version), horizon)
+        problems = version_problems(
+            registry.get_version(name, version),
+            horizon,
+            catalog=placement.catalog,
+            container_backend=placement.container_backend,
+        )
     except VersionNotFound as exc:
         raise _not_found(exc) from exc
     return {"runnable": not problems, "problems": problems}
@@ -182,9 +213,10 @@ def get_gate(
     _: Principal = Depends(require_role(VIEWER)),
     conn: Conn = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> dict[str, Any]:
     """Dry-run the promotion gate (no approver, so approval stays pending)."""
-    return _gate(conn, registry, name, version, None).to_dict()
+    return _gate(conn, registry, name, version, None, placement).to_dict()
 
 
 @router.put("/models/{name}/aliases/champion", response_model=ChampionChange)
@@ -195,9 +227,10 @@ def promote(
     principal: Principal = Depends(require_role(APPROVER)),
     conn: Conn = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> ChampionChange | JSONResponse:
     """Evaluate the gate for the caller as approver and promote on success."""
-    result = _gate(conn, registry, name, body.version, principal.name)
+    result = _gate(conn, registry, name, body.version, principal.name, placement)
     try:
         record = service.promote(
             conn,
