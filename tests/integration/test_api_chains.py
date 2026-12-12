@@ -386,3 +386,16 @@ def test_a_chain_without_fit_steps_needs_no_image(
             json={"spec": image_spec, "steps": ["predict"], "origin": ORIGIN.isoformat()},
         )
     assert r.status_code == 201, r.text
+
+
+def test_reposting_a_chain_after_its_image_was_retired_collapses_onto_it(
+    api_settings: Any, db: Db, image_spec: str
+) -> None:
+    body = {"spec": image_spec, "steps": ["backtest", "train"], "origin": ORIGIN.isoformat()}
+    with _client(api_settings, db, backend=True) as client:
+        first = client.post("/v1/chains", json=body)
+        assert first.status_code == 201, first.text
+        db["super"].execute("UPDATE core.model_images SET retired_at = now()")
+        again = client.post("/v1/chains", json=body)
+    assert again.status_code == 200, again.text
+    assert again.json()["chain_id"] == first.json()["chain_id"]

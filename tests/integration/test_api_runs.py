@@ -425,6 +425,27 @@ def test_a_train_run_pins_the_fit_image_and_a_rerun_keeps_it(
         db["super"].execute("DELETE FROM core.model_images")
 
 
+def test_replaying_a_train_run_after_its_image_was_retired_returns_the_same_job(
+    api_settings: ApiSettings, db: Db, connect_as: Any
+) -> None:
+    from api_job_support import image_only_spec, insert_model_image
+
+    db["super"].execute("DELETE FROM core.model_images")
+    insert_model_image(db["super"])
+    try:
+        name = image_only_spec(db, lambda: connect_as("api_role"))
+        body = {"spec": name, "kind": "train", "origin": ORIGIN, "idempotency_key": "replay"}
+        with _modeler_client(api_settings, db, backend=True) as client:
+            first = client.post("/v1/runs", json=body)
+            assert first.status_code == 202, first.text
+            db["super"].execute("UPDATE core.model_images SET retired_at = now()")
+            again = client.post("/v1/runs", json=body)
+        assert again.status_code == 202, again.text
+        assert again.json()["job_id"] == first.json()["job_id"]
+    finally:
+        db["super"].execute("DELETE FROM core.model_images")
+
+
 def test_an_inprocess_train_run_has_no_fit_image(
     api_client: ApiClientFactory, spec: str, db: Db
 ) -> None:

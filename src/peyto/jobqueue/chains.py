@@ -13,7 +13,7 @@ never reused.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -84,7 +84,7 @@ def create_chain(
     job_keys: Mapping[str, str] | None = None,
     spec_version: int | None = None,
     rule: str | None = None,
-    fit_image: str | None = None,
+    fit_image: str | Callable[[], str | None] | None = None,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -109,7 +109,8 @@ def create_chain(
 
     ``fit_image`` (a model image digest reference, absent for an in-process fit) goes into the
     payload of every ``backtest`` and ``train`` step, so the backtest that becomes a version's
-    evidence ran in the environment that is trained.
+    evidence ran in the environment that is trained. It may be a callable, called only when the
+    chain is new: a resend of an existing chain keeps its jobs and never needs the placement.
 
     Raises:
         ValueError: If neither/both of scheduled_at/origin are given, steps are empty
@@ -120,7 +121,6 @@ def create_chain(
     """
     payloads: Mapping[str, Mapping[str, Any]] = steps if isinstance(steps, Mapping) else {}
     steps = list(steps)
-    payloads = with_fit_image(payloads, steps, fit_image)
     if (scheduled_at is None) == (origin is None):
         raise ValueError("exactly one of scheduled_at or origin is required")
     if not steps:
@@ -186,6 +186,10 @@ def create_chain(
         else:
             chain_id = row["id"]
 
+        image = fit_image() if callable(fit_image) and created else fit_image
+        if callable(image):
+            image = None
+        payloads = with_fit_image(payloads, steps, image)
         job_ids: list[UUID] = []
         for step, key in zip(steps, keys, strict=True):
             kind, queue = STEP_TARGETS[step]

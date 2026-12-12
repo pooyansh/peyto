@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
@@ -149,20 +150,27 @@ def _chain_kwargs(body: ChainCreate, spec: ForecastSpec, spec_version: int) -> d
     }
 
 
-def _fit_image(body: ChainCreate, spec: ForecastSpec, placement: PlacementContext) -> str | None:
-    """The image the chain's fit steps run in (None: in-process, or no fit step)."""
+def _fit_image(
+    body: ChainCreate, spec: ForecastSpec, placement: PlacementContext
+) -> Callable[[], str | None] | None:
+    """How to pin the image the chain's fit steps run in; None when it has no fit step.
+
+    Called only when the chain is created, so re-posting an existing chain never re-places it
+    (its image may have been retired since). Raises ``PlacementError`` when called.
+    """
     if not FIT_STEPS & set(body.steps):
         return None
-    try:
+
+    def pin() -> str | None:
         image = pin_fit_image(
             spec,
             placement.catalog,
             placement.profiles,
             container_backend=placement.container_backend,
         )
-    except PlacementError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return None if image is None else str(image)
+        return None if image is None else str(image)
+
+    return pin
 
 
 def _retrain_blocked(conn: psycopg.Connection[Any], body: ChainCreate, rule: RetrainRule) -> bool:
@@ -263,7 +271,7 @@ def post_chain(
                 _pin(conn, result.job_ids, pinned)
                 if retrain_rule is not None:
                     _record_cron_retrain(conn, body, retrain_rule, result.chain_id)
-    except (InvalidOriginError, ValueError) as exc:
+    except (InvalidOriginError, ValueError, PlacementError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     conn.commit()
     response.status_code = 201 if result.created else 200

@@ -257,8 +257,10 @@ def post_run(
         model_version = _resolve_model(body, spec, purpose, registry, placement)
     except Conflict as exc:
         return JSONResponse(status_code=409, content={"detail": exc.detail, "reasons": exc.reasons})
-    payload = _fit_payload(body, spec, placement)
     key = _key(body, purpose, origin)
+    replay = conn.execute("SELECT 1 FROM core.jobs WHERE idempotency_key = %s", (key,)).fetchone()
+    # An idempotent replay keeps its job and image: never place it again.
+    payload = {} if replay else _fit_payload(body, spec, placement)
     with conn.transaction():
         if purpose == "official" and body.kind == "predict":
             ensure_origin_partition(conn, body.spec, origin)
