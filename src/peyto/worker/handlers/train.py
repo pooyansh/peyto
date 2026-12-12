@@ -44,6 +44,8 @@ _EVIDENCE_SQL = (
     " WHERE b.spec = %s AND b.spec_version = %s AND b.config_hash = %s"
     " AND b.plugin = %s AND b.plugin_version = %s"
     " AND r.manifest #>> '{{backtest,window}}' = %s"  # trained on the window it was scored on
+    # ... and in the environment it is trained in (no image, in-process, is the empty string)
+    " AND coalesce(r.manifest #>> '{{executor,fit_image}}', '') = %s"
     " {extra} ORDER BY b.created_at DESC LIMIT 1"
 )
 
@@ -74,8 +76,9 @@ def _find_evidence(
     lost attempt is never attached.
 
     Preference: ``payload.backtest_job_id`` (no fallback when given), then a ``depends_on``
-    job, then the latest. A backtest that did not run on ``window`` (what this train fits on)
-    does not describe this model and is never evidence, whichever tier finds it.
+    job, then the latest. A backtest that did not run on ``window`` (what this train fits on),
+    or in another model image (``payload.fit_image``, recorded in its run manifest), does not
+    describe this model and is never evidence, whichever tier finds it.
     """
     job = lease.job
     base = (
@@ -85,6 +88,7 @@ def _find_evidence(
         cls.name,
         cls.version,
         window_label(window),
+        job.payload.get("fit_image") or "",
     )
     explicit = job.payload.get("backtest_job_id")
     tiers: list[tuple[str, tuple[Any, ...]]] = []

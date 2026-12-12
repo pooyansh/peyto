@@ -17,9 +17,20 @@ from peyto.api._specs_access import (
     period_end,
     spec_grid,
 )
-from peyto.api.deps import ADMIN, SERVICE, VIEWER, Principal, get_conn, require_role
+from peyto.api.deps import (
+    ADMIN,
+    SERVICE,
+    VIEWER,
+    PlacementContext,
+    Principal,
+    get_conn,
+    get_placement_context,
+    require_role,
+)
 from peyto.jobqueue import InvalidOriginError, create_chain, derive_chain_status
+from peyto.jobqueue.chains import FIT_STEPS
 from peyto.jobqueue.retrain import cron_chain_key, in_flight, retrain_payload
+from peyto.placement import PlacementError, pin_fit_image
 from peyto.specs.model import ForecastSpec, RetrainRule
 
 __all__ = ["router"]
@@ -138,6 +149,22 @@ def _chain_kwargs(body: ChainCreate, spec: ForecastSpec, spec_version: int) -> d
     }
 
 
+def _fit_image(body: ChainCreate, spec: ForecastSpec, placement: PlacementContext) -> str | None:
+    """The image the chain's fit steps run in (None: in-process, or no fit step)."""
+    if not FIT_STEPS & set(body.steps):
+        return None
+    try:
+        image = pin_fit_image(
+            spec,
+            placement.catalog,
+            placement.profiles,
+            container_backend=placement.container_backend,
+        )
+    except PlacementError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return None if image is None else str(image)
+
+
 def _retrain_blocked(conn: psycopg.Connection[Any], body: ChainCreate, rule: RetrainRule) -> bool:
     """RET-5 across triggers: another retrain of the spec is in flight and this is a new chain.
 
@@ -181,14 +208,20 @@ def post_chain(
     response: Response,
     principal: Principal = Depends(require_role(SERVICE, ADMIN)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> ChainCreated:
-    """Create the official chain of a spec and origin; 200 when it collapsed onto one."""
+    """Create the official chain of a spec and origin; 200 when it collapsed onto one.
+
+    A chain that fits a model (a ``backtest`` or ``train`` step) pins the image the fit runs in
+    once, here: 422 when the spec needs a container and none can run it.
+    """
     stored, spec = load_spec(conn, body.spec)
     grid = spec_grid(conn, spec)
     data_lag = spec.time.data_lag
     retrain_rule = _stored_cron_rule(spec, body.retrain.rule) if body.retrain else None
     if body.rule is not None and body.rule not in {r.name for r in spec.time.runs}:
         raise HTTPException(status_code=422, detail=f"spec has no run rule {body.rule!r}")
+    fit_image = _fit_image(body, spec, placement)
     try:
         with conn.transaction():
             if retrain_rule is not None and _retrain_blocked(conn, body, retrain_rule):
@@ -211,6 +244,7 @@ def post_chain(
                 origin=body.origin,
                 submitted_by=principal.name,
                 trigger=body.materialize_trigger,
+                fit_image=fit_image,
                 **_chain_kwargs(body, spec, stored.version),
             )
             row = conn.execute(

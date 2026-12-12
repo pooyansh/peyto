@@ -27,12 +27,14 @@ from peyto.jobqueue.keys import Purpose, job_key
 from peyto.timegrid.period import TimeGrid, last_complete, to_utc
 
 __all__ = [
+    "FIT_STEPS",
     "STEP_TARGETS",
     "ChainResult",
     "InvalidOriginError",
     "create_chain",
     "derive_chain_status",
     "reset_dead_jobs",
+    "with_fit_image",
 ]
 
 # step -> (job kind, queue)
@@ -43,6 +45,9 @@ STEP_TARGETS: dict[str, tuple[str, str]] = {
     "evaluate": ("evaluate", "monitoring"),
     "materialize": ("materialize", "inference"),
 }
+
+# Steps that fit a model: they carry the chain's ``fit_image``.
+FIT_STEPS = frozenset({"backtest", "train"})
 
 # Chain purposes that map onto job keys with spec + origin. rerun/dry_run are
 # request-scoped (no chain); materialize is a step, not a chain purpose.
@@ -79,6 +84,7 @@ def create_chain(
     job_keys: Mapping[str, str] | None = None,
     spec_version: int | None = None,
     rule: str | None = None,
+    fit_image: str | None = None,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -101,6 +107,10 @@ def create_chain(
     the run rule that fires the chain: it is part of the chain and job keys, so two rules on one
     origin keep separate chains (I-28); without it the keys are the rule-less legacy ones.
 
+    ``fit_image`` (a model image digest reference, absent for an in-process fit) goes into the
+    payload of every ``backtest`` and ``train`` step, so the backtest that becomes a version's
+    evidence ran in the environment that is trained.
+
     Raises:
         ValueError: If neither/both of scheduled_at/origin are given, steps are empty
             or unknown, the purpose is not official/adhoc/shadow, adhoc/shadow lacks
@@ -110,6 +120,7 @@ def create_chain(
     """
     payloads: Mapping[str, Mapping[str, Any]] = steps if isinstance(steps, Mapping) else {}
     steps = list(steps)
+    payloads = with_fit_image(payloads, steps, fit_image)
     if (scheduled_at is None) == (origin is None):
         raise ValueError("exactly one of scheduled_at or origin is required")
     if not steps:
@@ -217,6 +228,20 @@ def create_chain(
             (list(steps), job_ids, chain_id),
         )
     return ChainResult(chain_id=chain_id, job_ids=tuple(job_ids), created=created)
+
+
+def with_fit_image(
+    payloads: Mapping[str, Mapping[str, Any]], steps: Sequence[str], fit_image: str | None
+) -> Mapping[str, Mapping[str, Any]]:
+    """``payloads`` with ``fit_image`` added to every fit step (unchanged when it is None)."""
+    if fit_image is None:
+        return payloads
+    pinned = {
+        step: {**payloads.get(step, {}), "fit_image": fit_image}
+        for step in steps
+        if step in FIT_STEPS
+    }
+    return {**payloads, **pinned}
 
 
 def reset_dead_jobs(cur: psycopg.Cursor[Any], job_ids: Sequence[UUID]) -> list[UUID]:

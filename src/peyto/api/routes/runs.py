@@ -39,6 +39,7 @@ from peyto.api.deps import (
     require_role,
 )
 from peyto.jobqueue import STEP_TARGETS, job_key, reset_dead_jobs
+from peyto.placement import PlacementError, pin_fit_image
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import (
     ALIAS_CHAMPION,
@@ -58,6 +59,7 @@ router = APIRouter()
 
 OFFICIAL_ROLES = (SERVICE, ADMIN)
 NEEDS_MODEL = ("predict", "evaluate")
+FIT_KINDS = ("train", "backtest")
 RunKind = Literal["backtest", "train", "predict", "evaluate"]
 RunPurpose = Literal["official", "adhoc", "shadow", "dry_run"]
 
@@ -197,6 +199,28 @@ def _resolve_model(
     return version
 
 
+def _fit_payload(
+    body: RunCreate, spec: ForecastSpec, placement: PlacementContext
+) -> dict[str, Any]:
+    """The ``payload`` column of a train or backtest job: the image its fit runs in, pinned now.
+
+    Empty for in-process fits and for other kinds; a rerun copies the payload, so it keeps the
+    image. Raises ``HTTPException`` 422 when the spec needs a container and none can run it.
+    """
+    if body.kind not in FIT_KINDS:
+        return {}
+    try:
+        image = pin_fit_image(
+            spec,
+            placement.catalog,
+            placement.profiles,
+            container_backend=placement.container_backend,
+        )
+    except PlacementError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {} if image is None else {"payload": Jsonb({"fit_image": str(image)})}
+
+
 def _key(body: RunCreate, purpose: RunPurpose, origin: datetime) -> str:
     request_id = f"{body.spec}:{body.idempotency_key or uuid4()}"
     if purpose == "official":
@@ -233,6 +257,7 @@ def post_run(
         model_version = _resolve_model(body, spec, purpose, registry, placement)
     except Conflict as exc:
         return JSONResponse(status_code=409, content={"detail": exc.detail, "reasons": exc.reasons})
+    payload = _fit_payload(body, spec, placement)
     key = _key(body, purpose, origin)
     with conn.transaction():
         if purpose == "official" and body.kind == "predict":
@@ -248,6 +273,7 @@ def post_run(
             model_version=model_version,
             idempotency_key=key,
             submitted_by=principal.name,
+            **payload,
         )
         reset = purpose == "official" and _reset_if_dead(conn, job_id)
     conn.commit()

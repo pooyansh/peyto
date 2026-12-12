@@ -448,6 +448,24 @@ def test_gate_rejects_a_backtest_run_on_another_window_than_the_trained_one(env:
     assert mismatched.backtest is None
 
 
+def test_evidence_requires_same_fit_image(env: Env) -> None:
+    job_id = env.backtest()  # in-process: no fit image
+    image = f"registry.example.com/peyto/models@sha256:{'1' * 64}"
+    env.db["super"].execute(
+        "UPDATE core.runs SET manifest = manifest || jsonb_build_object('executor',"
+        " jsonb_build_object('fit_image', %s::text)) WHERE job_id = %s",
+        (image, job_id),
+    )  # the backtest ran in a model image, this train runs in-process
+    env.train()
+    assert not _tags(env, 1).get("backtest_run_id")
+
+
+def test_evidence_without_an_executor_block_is_an_inprocess_backtest(env: Env) -> None:
+    env.backtest()
+    env.train()
+    assert _tags(env, 1).get("backtest_run_id")
+
+
 def test_train_attaches_the_succeeded_attempt_not_the_latest_written_row(env: Env) -> None:
     job_id = env.backtest()
     env.db["super"].execute(

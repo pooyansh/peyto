@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -12,6 +12,7 @@ import psycopg
 from fastapi import Depends, HTTPException, Request
 
 from peyto.api.settings import ApiSettings
+from peyto.executor.port import ResourceProfile
 from peyto.executor.profiles import parse as parse_profiles
 from peyto.plugins.catalog import PluginCatalog
 from peyto.registry import ModelRegistry
@@ -106,7 +107,12 @@ class PlacementContext:
 
     catalog: PluginCatalog
     container_backend: bool
-    profile_names: frozenset[str]
+    profiles: Mapping[str, ResourceProfile]
+
+    @property
+    def profile_names(self) -> frozenset[str]:
+        """Names of the defined compute profiles."""
+        return frozenset(self.profiles)
 
 
 def get_placement_context(
@@ -116,7 +122,7 @@ def get_placement_context(
     return PlacementContext(
         catalog=get_catalog(request),
         container_backend=settings.container_backend,
-        profile_names=frozenset(parse_profiles(settings.executor_profiles)),
+        profiles=parse_profiles(settings.executor_profiles),
     )
 
 

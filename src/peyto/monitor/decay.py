@@ -65,9 +65,11 @@ from uuid import UUID
 import psycopg
 
 from peyto.executor import container_backend
+from peyto.executor.profiles import profiles_from_env
 from peyto.jobqueue.chains import create_chain
 from peyto.jobqueue.retrain import decay_chain_key, in_flight, retrain_payload
 from peyto.monitor.checks.base import LoadedSpec
+from peyto.placement import pin_fit_image
 from peyto.plugins.catalog import PluginCatalog
 from peyto.promotion import service
 from peyto.promotion.evidence import GateSetupError, assemble_evidence
@@ -298,6 +300,21 @@ class DecayRetrain:
             ),
         )
 
+    def _fit_image(self, spec: ForecastSpec) -> str | None:
+        """The image the retrain's fit runs in, pinned now (None: in-process).
+
+        Raises:
+            PlacementError: If the spec needs a container and none can run it; the retrain is
+                not submitted this tick.
+        """
+        image = pin_fit_image(
+            spec,
+            PluginCatalog(self._connect),
+            profiles_from_env(os.environ),
+            container_backend=container_backend(os.environ),
+        )
+        return None if image is None else str(image)
+
     def _submit(
         self, conn: psycopg.Connection[Any], loaded: LoadedSpec, fired: _Fired, now: datetime
     ) -> None:
@@ -305,6 +322,7 @@ class DecayRetrain:
         origin = last_complete(loaded.grid, now, spec.time.data_lag).start
         payload = retrain_payload(fired.rule, "decay", fired.last_origin)
         chain_key = _chain_key(name, fired)
+        fit_image = self._fit_image(spec)
         with contextlib.closing(self._connect()) as actions:
             result = create_chain(
                 actions,
@@ -321,6 +339,7 @@ class DecayRetrain:
                 chain_key=chain_key,
                 job_keys={"backtest": f"{chain_key}:backtest", "train": f"{chain_key}:train"},
                 spec_version=loaded.version,
+                fit_image=fit_image,
             )
         self._record_triggered(conn, name, fired, result.chain_id, now)
         log.info("decay retrain %s/%s submitted: chain %s", name, fired.rule.name, result.chain_id)

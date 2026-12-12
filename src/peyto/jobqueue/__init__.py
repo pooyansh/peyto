@@ -1,6 +1,7 @@
 """Postgres job queue: idempotency keys, client, leases and chains."""
 
 from peyto.jobqueue.chains import (
+    FIT_STEPS,
     STEP_TARGETS,
     ChainResult,
     InvalidOriginError,
@@ -13,6 +14,7 @@ from peyto.jobqueue.keys import job_key
 from peyto.jobqueue.lease import LeaseKeeper
 
 __all__ = [
+    "FIT_STEPS",
     "STEP_TARGETS",
     "ChainResult",
     "InvalidOriginError",

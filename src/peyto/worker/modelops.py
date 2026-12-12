@@ -59,6 +59,7 @@ log = logging.getLogger(__name__)
 RUN_KEY_CHARS = 32
 ENDED_STATES = frozenset({"CANCELLED", "FAILED", "SUCCEEDED", "UPSTREAM_FAILED"})
 DEFAULT_QUANTILES = (0.5,)
+FIT_ROLES = frozenset({"train", "candidate"})  # the roles whose image is the chain's fit image
 
 
 @dataclass(frozen=True)
@@ -318,6 +319,8 @@ def _run_files(
     try:
         handle = executor.start(prepared)
         attempt = _attempt_runs(lease)
+        if request.role in FIT_ROLES:
+            attempt.fit_image = None if ref.image is None else str(ref.image)
         attempt.runs[key] = _handle_entry(handle)
         _record(conn, lease, attempt)
         wait_for(

@@ -383,3 +383,57 @@ def test_resetting_a_failed_official_run_needs_the_official_role(
     db["super"].commit()
     assert api_client(roles=("modeler",)).post("/v1/runs", json=body).status_code == 403
     assert _state(db, job_id)[0] == "FAILED"
+
+
+def _modeler_client(api_settings: ApiSettings, db: Db, *, backend: bool) -> Any:
+    from api_fixtures import make_key
+    from fastapi.testclient import TestClient
+
+    from peyto.api.app import create_app
+    from peyto.registry import FilesystemRegistry
+
+    settings = api_settings.model_copy(update={"container_backend": backend})
+    app = create_app(settings, registry=FilesystemRegistry(_root(settings)))
+    key = make_key(db["api"], "mod", ["modeler"])
+    return TestClient(app, headers={"X-API-Key": key})
+
+
+def test_a_train_run_pins_the_fit_image_and_a_rerun_keeps_it(
+    api_settings: ApiSettings, db: Db, connect_as: Any
+) -> None:
+    from api_job_support import IMAGE_REF, image_only_spec, insert_model_image
+
+    db["super"].execute("DELETE FROM core.model_images")
+    insert_model_image(db["super"])
+    try:
+        name = image_only_spec(db, lambda: connect_as("api_role"))
+        with _modeler_client(api_settings, db, backend=True) as client:
+            r = client.post("/v1/runs", json={"spec": name, "kind": "train", "origin": ORIGIN})
+            assert r.status_code == 202, r.text
+            row = (
+                db["super"]
+                .execute("SELECT payload FROM core.jobs WHERE id = %s", (r.json()["job_id"],))
+                .fetchone()
+            )
+            assert row is not None and row[0] == {"fit_image": IMAGE_REF}
+            refused = _modeler_client(api_settings, db, backend=False)
+            with refused as c2:
+                no = c2.post("/v1/runs", json={"spec": name, "kind": "backtest", "origin": ORIGIN})
+            assert no.status_code == 422
+            assert "no container executor" in no.json()["detail"]
+    finally:
+        db["super"].execute("DELETE FROM core.model_images")
+
+
+def test_an_inprocess_train_run_has_no_fit_image(
+    api_client: ApiClientFactory, spec: str, db: Db
+) -> None:
+    r = api_client(roles=("modeler",)).post(
+        "/v1/runs", json={"spec": spec, "kind": "train", "origin": ORIGIN}
+    )
+    row = (
+        db["super"]
+        .execute("SELECT payload FROM core.jobs WHERE id = %s", (r.json()["job_id"],))
+        .fetchone()
+    )
+    assert row is not None and "fit_image" not in row[0]
