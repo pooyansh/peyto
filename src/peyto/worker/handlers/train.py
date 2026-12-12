@@ -128,6 +128,10 @@ def _training_inputs(
     )
 
 
+class _ParentElsewhere(Exception):
+    """The parent version ran in another place than this job's fit: it cannot be continued."""
+
+
 def _fit_incremental(
     ctx: WorkerContext,
     conn: psycopg.Connection[Any],
@@ -137,11 +141,26 @@ def _fit_incremental(
     inputs: ForecastInputs,
     parent_version: int,
     budget: dict[str, float],
+    fit_info: PluginInfo | None = None,
 ) -> modelops.FitResult:
-    """Continue the parent from the data since its training origin."""
+    """Continue the parent from the data since its training origin.
+
+    Raises:
+        _ParentElsewhere: If ``fit_info`` (where this job's fit is pinned to run) is not the
+            parent's own place (the same image, or in-process at the same plugin version): the
+            new version would carry the identity of an environment it was not trained in.
+    """
     name = spec.metadata.name
     version = ctx.registry.get_version(name, parent_version)
     placement = resolve_version(version, ctx.plugins.classes())
+    if fit_info is not None and (
+        placement.image != fit_info.image
+        or (placement.image is None and placement.plugin_version != fit_info.version)
+    ):
+        raise _ParentElsewhere(
+            f"parent v{parent_version} runs in {placement.image or 'process'}, "
+            f"this fit in {fit_info.image or 'process'}"
+        )
     profile = modelops.profile_of(ctx, spec)
     if placement.image is not None:
         parent = modelops.placed_ref(ctx, name, parent_version, placement, profile=profile)
@@ -186,11 +205,14 @@ def _fit(
         assert choice.parent_version is not None
         try:
             fitted = _fit_incremental(
-                ctx, conn, lease, keeper, spec, inputs, choice.parent_version, budget
+                ctx, conn, lease, keeper, spec, inputs, choice.parent_version, budget, info
             )
             return fitted, choice
         except PASS_THROUGH:
             raise
+        except _ParentElsewhere as exc:
+            log.warning("incremental fit skipped: %s", exc)
+            choice = StrategyChoice("full", None, "parent_placement_differs")
         except Exception as exc:
             # Never silent: the reason is tagged on the version (RET-3).
             log.exception("incremental fit failed, retrying as full")

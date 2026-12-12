@@ -70,11 +70,14 @@ class ImageEnv:
             features=self._features,
             registry=FilesystemRegistry(self.tmp_path / "reg"),
         )
-        missing = {n: c for n, c in discover_plugins().items() if n != PLUGIN}
+        missing = {
+            n: c for n, c in discover_plugins().items() if n != PLUGIN or not self.hide_plugin
+        }
         catalog = PluginCatalog(base.connect, discover=lambda: missing)  # plugin "not installed"
         return dataclasses.replace(base, executor=self.executor, catalog=catalog)
 
     _features: InMemoryFeatureSource = dataclasses.field(default_factory=InMemoryFeatureSource)
+    hide_plugin: bool = True
 
     def job(self, **values: Any) -> UUID:
         base = {"spec_name": self.spec, "spec_version": 1, "origin": ORIGIN}
@@ -212,7 +215,7 @@ def test_a_retired_image_still_runs_the_job_pinned_to_it(env: ImageEnv) -> None:
     assert env.row(job)["state"] == "SUCCEEDED", env.row(job)["error"]
 
 
-def _register_image_version(env: ImageEnv, *, champion: bool) -> int:
+def _register_image_version(env: ImageEnv, *, champion: bool, image: str | None = IMAGE_REF) -> int:
     """A version trained 'in the image' (an ar_recursive artifact tagged with the image)."""
     model = ARRecursive(ARRecursiveParams(lags=3))
     inputs = make_inputs(GRID, n_series=2, n_periods=200, at=AT, data_lag=DATA_LAG)
@@ -228,7 +231,8 @@ def _register_image_version(env: ImageEnv, *, champion: bool) -> int:
         params={"lags": 3},
     )
     number = registry.register(env.spec, str(directory), artifact, manifest, {})
-    registry.set_tag(env.spec, number, "model_image", IMAGE_REF)
+    if image is not None:
+        registry.set_tag(env.spec, number, "model_image", image)
     if champion:
         registry.set_alias(env.spec, "champion", number)
     return number
@@ -284,3 +288,31 @@ def test_train_incremental_flag_from_catalog(env: ImageEnv) -> None:
     tags = _tags(env, 2)
     assert tags["retrain_strategy"] == "full"
     assert tags["fallback_reason"].startswith("incremental_failed")
+
+
+OTHER_IMAGE = f"registry.example.com/peyto/models@sha256:{'7' * 64}"
+
+
+def test_incremental_is_not_continued_from_a_parent_in_another_image(env: ImageEnv) -> None:
+    _register_image_version(env, champion=True, image=OTHER_IMAGE)
+    job = _fit_job(env, "train", strategy="incremental")
+    assert env.run("experiment", "exp_role")
+    assert env.row(job)["state"] == "SUCCEEDED", env.row(job)["error"]
+    tags = _tags(env, 2)
+    assert tags["retrain_strategy"] == "full"
+    assert tags["fallback_reason"] == "parent_placement_differs"
+    assert tags["model_image"] == IMAGE_REF  # the environment that actually ran
+    assert "parent_version" not in tags
+
+
+def test_incremental_is_not_continued_from_an_inprocess_parent_when_the_fit_is_pinned(
+    env: ImageEnv,
+) -> None:
+    env.hide_plugin = False  # the plugin is installed here, so the parent runs in-process
+    _register_image_version(env, champion=True, image=None)
+    job = _fit_job(env, "train", strategy="incremental")
+    assert env.run("experiment", "exp_role")
+    assert env.row(job)["state"] == "SUCCEEDED", env.row(job)["error"]
+    tags = _tags(env, 2)
+    assert tags["fallback_reason"] == "parent_placement_differs"
+    assert tags["model_image"] == IMAGE_REF
