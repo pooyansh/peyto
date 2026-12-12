@@ -53,3 +53,53 @@ def test_fixture_spec_hashes_are_pinned(
 ) -> None:
     spec = ForecastSpec.model_validate(_variants(spec_dict, doc_dict)[name])
     assert (content_hash(spec).hex(), config_hash(spec)) == PINNED[name]
+
+
+IMAGE = f"registry.example.com/peyto/models@sha256:{'a' * 64}"
+
+
+def _hashes(model_update: dict[str, Any], spec_dict: dict[str, Any]) -> tuple[str, str]:
+    spec = ForecastSpec.model_validate(
+        {**spec_dict, "model": {**spec_dict["model"], **model_update}}
+    )
+    return content_hash(spec).hex(), config_hash(spec)
+
+
+def test_image_enters_config_hash_when_set(spec_dict: dict[str, Any]) -> None:
+    assert _hashes({"image": IMAGE}, spec_dict) != _hashes({}, spec_dict)
+    other = IMAGE.replace("a" * 64, "b" * 64)
+    assert _hashes({"image": IMAGE}, spec_dict) != _hashes({"image": other}, spec_dict)
+
+
+def test_compute_default_is_omitted(spec_dict: dict[str, Any]) -> None:
+    spec = ForecastSpec.model_validate(spec_dict)
+    assert "compute" not in spec.model.model_dump(mode="json")
+    assert "image" not in spec.model.model_dump(mode="json")
+    assert _hashes({"compute": "default"}, spec_dict) == _hashes({}, spec_dict)
+    assert spec.model.compute == "default"
+
+
+def test_non_default_compute_enters_hash(spec_dict: dict[str, Any]) -> None:
+    assert _hashes({"compute": "big-memory"}, spec_dict) != _hashes({}, spec_dict)
+    dumped = ForecastSpec.model_validate(
+        {**spec_dict, "model": {**spec_dict["model"], "compute": "big-memory", "image": IMAGE}}
+    ).model.model_dump(mode="json")
+    assert (dumped["compute"], dumped["image"]) == ("big-memory", IMAGE)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "peyto/models@sha256:" + "a" * 64,
+        "registry.example.com/peyto/models:latest",
+        "registry.example.com/peyto/models@sha256:short",
+    ],
+)
+def test_image_must_be_registry_qualified_digest(bad: str, spec_dict: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="image"):
+        _hashes({"image": bad}, spec_dict)
+
+
+def test_compute_name_must_be_a_slug(spec_dict: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="compute"):
+        _hashes({"compute": "Big Memory"}, spec_dict)

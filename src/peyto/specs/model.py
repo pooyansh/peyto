@@ -9,10 +9,12 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    field_validator,
     model_serializer,
     model_validator,
 )
 
+from peyto.executor.port import ImageRef
 from peyto.timegrid import Duration, TimeConfig
 
 __all__ = [
@@ -91,14 +93,40 @@ class Data(_SpecModel):
     features: Features
 
 
+DEFAULT_COMPUTE = "default"
+
+
 class ModelSpec(_SpecModel):
-    """Plugin choice and hyperparameters; ``params`` is validated by the plugin's schema."""
+    """Plugin choice and hyperparameters; ``params`` is validated by the plugin's schema.
+
+    ``image`` pins the model image the fit runs in (a registry-qualified digest reference) and
+    ``compute`` names a deployment-defined resource profile. Both are left out of a dump while
+    unset, so specs stored before the fields existed keep their hashes.
+    """
 
     plugin: _Name
     plugin_version: _Name
     params: dict[str, Any] = Field(default_factory=dict)
     quantiles: list[Quantile] = Field(default_factory=lambda: [0.5])
     seed: int | None = None
+    image: str | None = None
+    compute: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")] = DEFAULT_COMPUTE
+
+    @field_validator("image")
+    @classmethod
+    def _image_is_pinned(cls, value: str | None) -> str | None:
+        if value is not None:
+            ImageRef.parse(value)  # raises ValueError, reported as a validation error
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_placement(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out: dict[str, Any] = handler(self)
+        if self.image is None:
+            out.pop("image", None)
+        if self.compute == DEFAULT_COMPUTE:
+            out.pop("compute", None)
+        return out
 
 
 class Horizon(_SpecModel):
