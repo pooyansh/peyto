@@ -36,9 +36,10 @@ unless a spec asks for it.
 A registered version runs where it was trained. With a `model_image` tag it runs in that image;
 without one it runs in-process, and a missing plugin fails the run with `PluginNotInstalled`. A
 spec can never move an existing version between the two. Online serving runs models in-process
-only, so a champion with a `model_image` whose plugin is not installed in the serve image is
-refused with "needs model image X; online serving runs in-process (I-23)", shown in `/readyz`
-and in the 503 body.
+only, and a version follows its recorded image, so a champion with a `model_image` is refused
+with "needs model image X; online serving runs in-process (I-23)", shown in `/readyz` and in the
+503 body, even when its plugin is also installed in the serve image. Serving versions trained in
+an image comes later.
 
 The image is chosen once, when the job is created, and stored in the job payload as `fit_image`.
 It is the pinned `model.image`, else the newest active catalog image whose plugin version the

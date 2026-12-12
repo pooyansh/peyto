@@ -24,7 +24,6 @@ from peyto.registry import (
     DependencyCheckFailed,
     DependencyMismatch,
     DepsPolicy,
-    PluginNotInstalled,
     load_checked,
 )
 from peyto.registry.port import ALIAS_CHAMPION, MODEL_IMAGE_TAG, ModelRegistry
@@ -121,9 +120,10 @@ ModelLoader = Callable[[str, int], LoadedModel]
 
 
 class ImageOnlyModel(Exception):
-    """The version was trained in a model image and its plugin is not installed here.
+    """The version was trained in a model image.
 
-    Online serving runs models in-process in v1, so such a version cannot be served.
+    A version runs where it was trained and online serving runs models in-process in v1, so
+    such a version is not served, even when its plugin is also installed here.
     """
 
     def __init__(self, image: str) -> None:
@@ -147,17 +147,15 @@ def registry_loader(registry: ModelRegistry, deps_policy: DepsPolicy = "warn") -
 
     Under ``deps_policy="refuse"`` a version whose plugin dependencies drifted from the
     registered ones raises ``DependencyMismatch``, so it is not served. A version trained in a
-    model image whose plugin is not installed raises ``ImageOnlyModel``.
+    model image (``model_image`` tag) raises ``ImageOnlyModel``: it follows its image, which
+    online serving cannot run yet.
     """
 
     def load(spec: str, version: int) -> LoadedModel:
-        try:
-            loaded = load_checked(registry, spec, version, deps_policy)
-        except PluginNotInstalled as exc:
-            image = registry.get_version(spec, version).tags.get(MODEL_IMAGE_TAG)
-            if image:
-                raise ImageOnlyModel(image) from exc
-            raise
+        image = registry.get_version(spec, version).tags.get(MODEL_IMAGE_TAG)
+        if image:
+            raise ImageOnlyModel(image)
+        loaded = load_checked(registry, spec, version, deps_policy)
         return LoadedModel(
             version=version,
             model=loaded.forecaster,

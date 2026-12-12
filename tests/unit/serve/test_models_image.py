@@ -73,10 +73,18 @@ def test_a_missing_plugin_without_a_model_image_is_not_an_image_refusal(
     assert not isinstance(exc.value, ImageOnlyModel)
 
 
-def test_an_installed_plugin_with_a_model_image_tag_still_serves(
+def test_a_version_trained_in_an_image_is_refused_even_when_its_plugin_is_installed(
     registry: FilesystemRegistry, tmp_path: Path
 ) -> None:
     number = register(registry, tmp_path, plugin="seasonal_naive", image=True)
+    with pytest.raises(ImageOnlyModel, match="online serving runs in-process"):
+        registry_loader(registry)(SPEC, number)
+
+
+def test_an_installed_plugin_without_a_model_image_tag_serves(
+    registry: FilesystemRegistry, tmp_path: Path
+) -> None:
+    number = register(registry, tmp_path, plugin="seasonal_naive", image=False)
     assert registry_loader(registry)(SPEC, number).version == number
 
 
