@@ -459,3 +459,31 @@ def test_a_keychain_that_cannot_be_opened_exits_2_with_one_line(
     cli.main([*base, "render", "--out", str(out)])
     assert cli.main([*base, "check", "--out", str(out)]) == 2
     assert "no OS keychain" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["render", "check"])
+@pytest.mark.parametrize(
+    ("target", "store", "sso"), [("azure", "azure", "entra"), ("gcp", "gcp", "google")]
+)
+def test_a_planned_target_stops_with_the_planned_message(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    target: str,
+    store: str,
+    sso: str,
+) -> None:
+    section = {
+        "azure": "azure: {subscription_id: s, location: l, resource_group: r}",
+        "gcp": "gcp: {project_id: p, region: r}",
+    }[target]
+    cfg = tmp_path / "peyto.deploy.yaml"
+    cfg.write_text(
+        f"version: 1\nname: prod\ntarget: {target}\nsecrets: {{store: {store}}}\n"
+        f"sso: {{provider: {sso}}}\n{section}\n"
+    )
+    assert cli.main(["-c", str(cfg), "--root", str(tmp_path), command]) != 0
+    err = capsys.readouterr().err
+    assert f"target {target} is planned (I-41)" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / "build").exists()
