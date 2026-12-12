@@ -64,6 +64,20 @@ def test_load_is_cached(mlflow_registry: MlflowRegistry, tmp_path: Path) -> None
     assert mlflow_registry.load("m", 1) is mlflow_registry.load("m", 1)
 
 
+def test_fetch_artifact_is_cached_and_survives_until_close(
+    mlflow_registry: MlflowRegistry, tmp_path: Path
+) -> None:
+    directory = tmp_path / "m"
+    _, artifact = save_model(directory)
+    mlflow_registry.register("m", str(directory), artifact, make_manifest(), {})
+    first = mlflow_registry.fetch_artifact("m", 1)
+    assert mlflow_registry.fetch_artifact("m", 1) is first
+    assert first.path.is_relative_to(mlflow_registry._cache_dir)
+    assert mlflow_registry.load("m", 1).artifact == first.manifest
+    mlflow_registry.close()
+    assert not first.path.exists()
+
+
 @pytest.fixture
 def registered(mlflow_registry: MlflowRegistry, tmp_path: Path) -> MlflowRegistry:
     directory = tmp_path / "m"

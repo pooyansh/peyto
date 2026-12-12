@@ -33,6 +33,7 @@ from peyto.registry import (
 )
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import Period, TimeGrid, deadline_for, period_starting
+from peyto.worker import modelops
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import build_inputs
 from peyto.worker.output import sanity_check, to_rows
@@ -137,6 +138,9 @@ def _store_adhoc(
 
 def _forecast(
     ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
     spec: ForecastSpec,
     inputs: ForecastInputs,
     version: int,
@@ -156,7 +160,18 @@ def _forecast(
     )
     if problems:
         return "; ".join(problems)
-    output = loaded.forecaster.predict(inputs, quantiles=spec.model.quantiles)
+    artifact = loaded.artifact
+    ref = modelops.version_ref(
+        ctx,
+        name,
+        version,
+        plugin=artifact.plugin,
+        plugin_version=artifact.plugin_version,
+        params=artifact.params,
+        loaded=loaded.forecaster,
+        cls=plugins[artifact.plugin],
+    )
+    output = modelops.predict(ctx, conn, lease, keeper, ref, inputs, quantiles=spec.model.quantiles)
     sanity = sanity_check(output, n_series=_n_series(inputs), horizon=spec.horizon.steps)
     return output if not sanity else "sanity check failed: " + "; ".join(sanity)
 
@@ -217,7 +232,7 @@ def handle_predict(
     keeper.check()
     if from_champion:
         QueueClient(conn).pin_model_version(lease, version, strict=True)
-    result = _forecast(ctx, spec, inputs, version, discover_plugins())
+    result = _forecast(ctx, conn, lease, keeper, spec, inputs, version, discover_plugins())
     if isinstance(result, str):
         QueueClient(conn).finish(lease, "FAILED", result, strict=True)
         return

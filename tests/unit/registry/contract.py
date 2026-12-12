@@ -212,6 +212,41 @@ class RegistryContract:
         with pytest.raises(VersionNotFound):
             registry.load(NAME, 7)
 
+    def test_fetch_artifact_without_plugin_installed(
+        self,
+        registry: ModelRegistry,
+        reg: Callable[..., int],
+        saved: tuple[Path, ArtifactManifest],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reg()
+        monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: {})
+        fetched = registry.fetch_artifact(NAME, 1)
+        _, artifact = saved
+        assert fetched.manifest == artifact
+        assert fetched.path.is_dir()
+        assert (fetched.path / artifact.files["params"]).is_file()
+        # the files restore the model for whoever has the plugin
+        assert SeasonalNaive.load(str(fetched.path), fetched.manifest).params.season_length == 5
+
+    def test_artifact_id_stable(self, registry: ModelRegistry, reg: Callable[..., int]) -> None:
+        reg("r1")
+        reg("r2")
+        first = registry.fetch_artifact(NAME, 1)
+        assert registry.fetch_artifact(NAME, 1).artifact_id == first.artifact_id
+        assert first.artifact_id.startswith(f"{NAME}:1:")
+        assert registry.fetch_artifact(NAME, 2).artifact_id.startswith(f"{NAME}:2:")
+        assert ReadOnlyRegistry(registry).fetch_artifact(NAME, 1).artifact_id == first.artifact_id
+
+    def test_fetch_artifact_of_unknown_version_raises(
+        self, registry: ModelRegistry, reg: Callable[..., int]
+    ) -> None:
+        with pytest.raises(VersionNotFound):
+            registry.fetch_artifact("ghost", 1)
+        reg()
+        with pytest.raises(VersionNotFound):
+            registry.fetch_artifact(NAME, 9)
+
     def test_read_only_wrapper_reads_but_refuses_writes(
         self, registry: ModelRegistry, reg: Callable[..., int], saved: Any
     ) -> None:

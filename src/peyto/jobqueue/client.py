@@ -57,6 +57,8 @@ class Job:
     not_before: datetime | None
     spec_version: int | None
     submitted_by: str | None
+    created_at: datetime | None = None
+    deferrals: int = 0
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Job:
@@ -79,6 +81,8 @@ class Job:
             not_before=row["not_before"],
             spec_version=row["spec_version"],
             submitted_by=row["submitted_by"],
+            created_at=row.get("created_at"),
+            deferrals=row.get("deferrals") or 0,
         )
 
 

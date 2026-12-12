@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import Any
 
 import psycopg
 
+from peyto.executor.inprocess import InProcessExecutor
+from peyto.executor.port import Executor
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper
@@ -38,6 +41,10 @@ class WorkerContext:
         lineage: Where run events go (START on claim, a terminal event at the end).
         spec_cache: Pinned spec versions already read (a job's handler and its lineage events
             share one read); filled and read by ``peyto.worker.specs``.
+        executor: Where model runs (fit, predict, backtest folds) happen; in-process by default.
+        runs_dir: Where file-based executors keep run directories (``PEYTO_RUNS_DIR``);
+            ``<workdir>/runs`` when unset.
+        detaching: Set when the worker is stopping and leaves detachable runs running.
     """
 
     connect: Callable[[], psycopg.Connection[Any]]
@@ -52,6 +59,19 @@ class WorkerContext:
     spec_cache: dict[tuple[str, int], tuple[SpecVersion, ForecastSpec]] = field(
         default_factory=dict
     )
+    executor: Executor = field(default_factory=InProcessExecutor)
+    runs_dir: Path | None = None
+    detaching: threading.Event = field(default_factory=threading.Event)
+
+    def __post_init__(self) -> None:
+        if self.runs_dir is None:
+            object.__setattr__(self, "runs_dir", self.workdir / "runs")
+
+    @property
+    def runs_root(self) -> Path:
+        """The directory holding run directories."""
+        assert self.runs_dir is not None  # set in __post_init__
+        return self.runs_dir
 
 
 Handler = Callable[[WorkerContext, psycopg.Connection[Any], Lease, LeaseKeeper], None]

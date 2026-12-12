@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+from datetime import timedelta
 from typing import Any
 
 import psycopg
 
-from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
+from peyto.executor.port import Detached, ExecutorUnavailable, ImageUnavailable, RunFailed
+from peyto.jobqueue.client import Job, Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.worker import handlers
 from peyto.worker.context import WorkerContext
@@ -21,6 +23,10 @@ __all__ = ["run", "run_once"]
 log = logging.getLogger(__name__)
 
 MAX_ERROR_CHARS = 2000
+EXECUTOR_BACKOFF_SECONDS = 60
+EXECUTOR_BACKOFF_CAP_SECONDS = 900
+EXECUTOR_DEFER_WINDOW = timedelta(hours=24)
+_MAX_BACKOFF_DOUBLINGS = 10
 
 
 def _fail(conn: psycopg.Connection[Any], lease: Lease, message: str) -> None:
@@ -37,6 +43,36 @@ def _fail_job(
         return
     with contextlib.closing(ctx.connect()) as fresh:
         _fail(fresh, lease, message)
+
+
+def _executor_backoff(job: Job) -> int:
+    """Seconds to wait before retrying after a transient executor problem: 60 s doubling per
+    earlier deferral of this job, capped at 15 minutes."""
+    doublings = min(job.deferrals, _MAX_BACKOFF_DOUBLINGS)
+    return min(EXECUTOR_BACKOFF_SECONDS << doublings, EXECUTOR_BACKOFF_CAP_SECONDS)
+
+
+def _defer_for_executor(
+    ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease, exc: ExecutorUnavailable
+) -> None:
+    """Hand the job back with a backoff; past its 24 h window (or if refused) it is FAILED."""
+    deadline = (lease.job.created_at or lease.as_of) + EXECUTOR_DEFER_WINDOW
+
+    def defer(client_conn: psycopg.Connection[Any]) -> bool:
+        return QueueClient(client_conn).defer(
+            lease,
+            delay_seconds=_executor_backoff(lease.job),
+            reason=f"executor: {exc}"[:MAX_ERROR_CHARS],
+            deadline=deadline,
+        )
+
+    if conn.closed:
+        with contextlib.closing(ctx.connect()) as fresh:
+            deferred = defer(fresh)
+    else:
+        deferred = defer(conn)
+    if not deferred:
+        _fail_job(ctx, conn, lease, f"executor unavailable: {exc}")
 
 
 def _dispatch(
@@ -77,6 +113,14 @@ def _process(
         _dispatch(ctx, conn, lease, keeper, ctx.lineage.failures - failed_before)
     except LeaseLost:
         log.warning("lease lost: job=%s attempt=%s", lease.job.id, lease.attempt)
+    except Detached:
+        log.warning("detached, run left running: job=%s attempt=%s", lease.job.id, lease.attempt)
+    except ExecutorUnavailable as exc:
+        log.warning("executor unavailable, deferring: job=%s: %s", lease.job.id, exc)
+        _defer_for_executor(ctx, conn, lease, exc)
+    except (ImageUnavailable, RunFailed) as exc:
+        log.warning("model run failed: job=%s: %s", lease.job.id, exc)
+        _fail_job(ctx, conn, lease, str(exc))
     except Exception as exc:
         # Broad on purpose: any handler failure becomes a FAILED job, never a dead worker.
         log.exception("job failed: job=%s kind=%s", lease.job.id, lease.job.kind)

@@ -23,9 +23,11 @@ from peyto.retrain import Strategy, StrategyChoice, choose_strategy
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
+from peyto.worker import modelops
+from peyto.worker.backtest_core import PASS_THROUGH
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import build_inputs, payload_window, window_label
-from peyto.worker.specs import fit_model, load_job_spec, plugin_class
+from peyto.worker.specs import load_job_spec, plugin_class
 
 __all__ = ["handle_train"]
 
@@ -122,41 +124,63 @@ def _training_inputs(
 
 def _fit_incremental(
     ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
     spec: ForecastSpec,
     inputs: ForecastInputs,
     parent_version: int,
     budget: dict[str, float],
-) -> Forecaster:
+) -> modelops.FitResult:
     """Continue the parent from the data since its training origin."""
     name = spec.metadata.name
     loaded = load_checked(ctx.registry, name, parent_version, ctx.deps_policy)
-    parent: Any = loaded.forecaster
+    parent = modelops.version_ref(
+        ctx,
+        name,
+        parent_version,
+        plugin=loaded.artifact.plugin,
+        plugin_version=loaded.artifact.plugin_version,
+        params=loaded.artifact.params,
+        loaded=loaded.forecaster,
+        cls=type(loaded.forecaster),
+    )
     cutoff = ctx.registry.get_version(name, parent_version).tags.get("train_origin")
     if cutoff is not None:
         keep = pc.greater(inputs.history["ds"], pa.scalar(datetime.fromisoformat(cutoff), TS_UTC))
         inputs = dataclasses.replace(inputs, history=inputs.history.filter(keep))
-    fitted: Forecaster = parent.fit_incremental(inputs, budget=budget, seed=spec.model.seed)
-    return fitted
+    return modelops.fit_incremental(
+        ctx, conn, lease, keeper, parent, inputs, seed=spec.model.seed, budget=budget
+    )
 
 
 def _fit(
     ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
     spec: ForecastSpec,
     cls: type[Forecaster],
     inputs: ForecastInputs,
     choice: StrategyChoice,
     budget: dict[str, float],
-) -> tuple[Forecaster, StrategyChoice]:
+) -> tuple[modelops.FitResult, StrategyChoice]:
     """Fit per the chosen strategy; a failed incremental run is retried once as full."""
     if choice.strategy == "incremental":
         assert choice.parent_version is not None
         try:
-            return _fit_incremental(ctx, spec, inputs, choice.parent_version, budget), choice
+            fitted = _fit_incremental(
+                ctx, conn, lease, keeper, spec, inputs, choice.parent_version, budget
+            )
+            return fitted, choice
+        except PASS_THROUGH:
+            raise
         except Exception as exc:
             # Never silent: the reason is tagged on the version (RET-3).
             log.exception("incremental fit failed, retrying as full")
             choice = StrategyChoice("full", None, f"incremental_failed: {type(exc).__name__}")
-    return fit_model(cls, spec, inputs), choice
+    ref = modelops.ModelRef(cls.name, cls.version, spec.model.params, cls=cls)
+    return modelops.fit(ctx, conn, lease, keeper, ref, inputs, seed=spec.model.seed), choice
 
 
 def _run_id(conn: psycopg.Connection[Any], lease: Lease) -> str:
@@ -223,10 +247,31 @@ def handle_train(
     window = payload_window(payload, spec, grid, origin)
     inputs = _training_inputs(ctx, spec, grid, lease, origin, window)
     keeper.check()
-    model, choice = _fit(ctx, spec, cls, inputs, choice, dict(payload.get("budget") or {}))
+    fitted, choice = _fit(
+        ctx, conn, lease, keeper, spec, cls, inputs, choice, dict(payload.get("budget") or {})
+    )
+    try:
+        _register_and_finish(
+            ctx, conn, lease, keeper, spec, spec_version, cls, fitted, choice, window
+        )
+    finally:
+        fitted.discard()
 
-    out_dir = ctx.workdir / str(lease.job.id) / str(lease.attempt)
-    artifact = model.save(str(out_dir))
+
+def _register_and_finish(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    spec: ForecastSpec,
+    spec_version: int,
+    cls: type[Forecaster],
+    fitted: modelops.FitResult,
+    choice: StrategyChoice,
+    window: int | None,
+) -> None:
+    """Link the backtest evidence, register the fitted artifact, tag it and finish the job."""
+    name = spec.metadata.name
     evidence = _find_evidence(conn, lease, spec, spec_version, cls, window)
     cfg_hash = config_hash(spec)
     registration = RegistrationManifest(
@@ -240,10 +285,13 @@ def handle_train(
         image_tag=ctx.image_tag or DEV_IMAGE_TAG,
         params=spec.model.params,
         backtest_run_id=str(evidence.job_id) if evidence else "",
+        requirements=fitted.requirements or (),
     )
     keeper.check()
     metrics = evidence.metrics if evidence else {}
-    version = ctx.registry.register(name, str(out_dir), artifact, registration, metrics)
+    version = ctx.registry.register(
+        name, str(fitted.artifact_dir), fitted.manifest, registration, metrics
+    )
     tags = _tags(cls, lease, cfg_hash, choice, window)
     for key, value in tags.items():
         keeper.check()  # a released job must not keep tagging a version it no longer owns

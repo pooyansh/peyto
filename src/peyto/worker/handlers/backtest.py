@@ -15,8 +15,10 @@ from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
+from peyto.runner.contract import Fold, Role
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash
+from peyto.worker import modelops
 from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, Champion, run_backtest
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import payload_window, window_label
@@ -102,7 +104,9 @@ def _load_champion(
     except (PluginNotInstalled, VersionNotFound) as exc:
         log.warning("champion v%s skipped: %s", version, exc)
         return None, str(exc)
-    return Champion(version, plugins[artifact.plugin], artifact.params), None
+    cls = plugins[artifact.plugin]
+    ref = modelops.ModelRef(artifact.plugin, artifact.plugin_version, artifact.params, cls=cls)
+    return Champion(version, cls, artifact.params, ref), None
 
 
 def handle_backtest(
@@ -126,6 +130,24 @@ def handle_backtest(
     cls = plugin_class(spec, plugins)
     champion, skipped = _load_champion(ctx, spec.metadata.name, plugins)
     window = payload_window(lease.job.payload, spec, grid, lease.job.origin or lease.as_of)
+
+    def fold_runner(
+        ref: modelops.ModelRef, history: pa.Table, folds: tuple[Fold, ...], role: Role
+    ) -> list[pa.Table]:
+        return modelops.folds(
+            ctx,
+            conn,
+            lease,
+            keeper,
+            ref,
+            history,
+            folds,
+            seed=spec.model.seed,
+            quantiles=spec.model.quantiles,
+            role=role,
+            tz=spec.time.timezone,
+        )
+
     result = run_backtest(
         spec,
         grid,
@@ -137,6 +159,7 @@ def handle_backtest(
         history_end=lease.job.origin or lease.as_of,
         benchmark_cls=plugins[BENCHMARK_PLUGIN],
         window=window,
+        fold_runner=fold_runner,
     )
     skipped = result.champion_skipped or skipped
     keeper.check()

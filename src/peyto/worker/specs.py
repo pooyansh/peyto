@@ -11,6 +11,8 @@ from packaging.specifiers import SpecifierSet
 from peyto.contracts import Forecaster, ForecastInputs
 from peyto.jobqueue.client import Job
 from peyto.plugins.discovery import discover_plugins
+from peyto.runner import ops
+from peyto.runner.ops import build_plugin
 from peyto.specs.loading import load_spec, spec_grid
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecVersion
@@ -115,12 +117,6 @@ def fit_model(
     ``params`` default to the spec's model params; pass another model's saved params to refit
     it (the seed is always the spec's).
     """
-    model = build_plugin(cls, dict(spec.model.params if params is None else params))
-    return model.fit(inputs, seed=spec.model.seed) if cls.capabilities.requires_fit else model
-
-
-def build_plugin(cls: type[Forecaster], params: dict[str, Any]) -> Forecaster:
-    """Instantiate ``cls`` with ``params`` validated by its ``params_schema``."""
-    constructor: Any = cls
-    instance: Forecaster = constructor(cls.params_schema.model_validate(params))
-    return instance
+    return ops.fit_model(
+        cls, spec.model.params if params is None else params, inputs, seed=spec.model.seed
+    )

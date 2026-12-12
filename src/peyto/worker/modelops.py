@@ -1,0 +1,511 @@
+"""The façade the handlers call to fit, predict and score folds: model runs go to the executor.
+
+A handler never touches the plugin directly. It describes a model with a ``ModelRef`` and the
+data it already read, and ``modelops`` builds the run request, hands it to the worker's executor
+and gives back validated results. With the in-process executor (the default) this is a direct
+call, and a plugin's own exception reaches the caller as if it had called the plugin itself.
+With a file-based executor the run goes through the run directory contract, the handle is
+recorded in the attempt's run manifest, and the wait keeps the lease alive.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import hashlib
+import logging
+import shutil
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import psycopg
+import pyarrow as pa
+
+from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, ForecastOutput
+from peyto.executor.port import (
+    DEFAULT_PROFILE,
+    Detached,
+    ImageRef,
+    PreparedRun,
+    ResourceProfile,
+    RunHandle,
+    wait_for,
+)
+from peyto.executor.rundir import materialize, new_launch_id, stage_inputs
+from peyto.jobqueue.client import Lease, QueueClient
+from peyto.jobqueue.lease import LeaseKeeper
+from peyto.registry.port import FetchedArtifact
+from peyto.runner.contract import Fold, Op, Role, RunRequest, canonical_json
+from peyto.runner.ops import RunOutcome, Workspace
+from peyto.worker.context import WorkerContext
+
+__all__ = [
+    "AttemptRuns",
+    "FitResult",
+    "ModelRef",
+    "compute_run_key",
+    "fit",
+    "fit_incremental",
+    "folds",
+    "predict",
+    "version_ref",
+]
+
+log = logging.getLogger(__name__)
+
+RUN_KEY_CHARS = 32
+ENDED_STATES = frozenset({"CANCELLED", "FAILED", "SUCCEEDED", "UPSTREAM_FAILED"})
+DEFAULT_QUANTILES = (0.5,)
+
+
+@dataclass(frozen=True)
+class ModelRef:
+    """Which model a run uses.
+
+    Attributes:
+        plugin: Plugin name.
+        plugin_version: Exact plugin version.
+        params: Model params (a fit builds the plugin with them).
+        image: The model image to run in; ``None`` runs in this deployment's environment.
+        artifact: The version's artifact files, for file-based executors (predict, incremental).
+        loaded: An already restored forecaster, for the in-process executor.
+        cls: The installed plugin class the caller already resolved, for the in-process executor;
+            without it the installed plugins are discovered.
+    """
+
+    plugin: str
+    plugin_version: str
+    params: Mapping[str, Any]
+    image: ImageRef | None = None
+    artifact: FetchedArtifact | None = None
+    loaded: Forecaster | None = None
+    cls: type[Forecaster] | None = None
+
+
+def _nothing() -> None:
+    return None
+
+
+@dataclass(frozen=True)
+class FitResult:
+    """A fitted model saved as files, ready to register.
+
+    Attributes:
+        artifact_dir: Where the artifact files are.
+        manifest: Its manifest.
+        requirements: The environment the model was fitted in, when the run captured it;
+            ``None`` means the registering process's own environment.
+        image: The image the fit ran in, if any.
+        discard: Releases the run's files once the artifact has been registered.
+    """
+
+    artifact_dir: Path
+    manifest: ArtifactManifest
+    requirements: tuple[str, ...] | None
+    image: ImageRef | None
+    discard: Callable[[], None] = field(default=_nothing)
+
+
+@dataclass
+class AttemptRuns:
+    """The executor block of one attempt's run manifest: the handles of its runs.
+
+    The SQL manifest merge is top-level, so every change writes the whole block.
+    """
+
+    job_id: UUID
+    attempt: int
+    fit_image: str | None = None
+    inputs_as_of: str | None = None
+    runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def block(self) -> dict[str, Any]:
+        """The block as recorded under ``manifest.executor``."""
+        return {
+            "fit_image": self.fit_image,
+            "inputs_as_of": self.inputs_as_of,
+            "runs": {key: dict(run) for key, run in self.runs.items()},
+        }
+
+
+_ATTEMPT: contextvars.ContextVar[AttemptRuns | None] = contextvars.ContextVar(
+    "peyto_attempt_runs", default=None
+)
+
+
+def _attempt_runs(lease: Lease) -> AttemptRuns:
+    current = _ATTEMPT.get()
+    if current is None or (current.job_id, current.attempt) != (lease.job.id, lease.attempt):
+        current = AttemptRuns(lease.job.id, lease.attempt)
+        _ATTEMPT.set(current)
+    return current
+
+
+def compute_run_key(job_id: UUID | str, role: Role, fingerprint: str) -> str:
+    """``sha256(job, role, fingerprint)[:32]``: stable across attempts and launches.
+
+    The role keeps the candidate and the champion of one backtest apart even when their plugin,
+    params and image are equal.
+    """
+    digest = hashlib.sha256(canonical_json([str(job_id), role, fingerprint]))
+    return digest.hexdigest()[:RUN_KEY_CHARS]
+
+
+def _fingerprint(
+    request: RunRequest, input_fp: str, image: ImageRef | None, profile: ResourceProfile
+) -> str:
+    """Identity of a run: the request, the inputs, the artifact id, the image and the profile."""
+    digest = hashlib.sha256(request.fingerprint_payload())
+    digest.update(
+        canonical_json(
+            {
+                "inputs": input_fp,
+                "artifact_id": request.artifact_id,
+                "image": None if image is None else str(image),
+                "profile": [profile.name, profile.cpu, profile.memory_mib, profile.gpu],
+            }
+        )
+    )
+    return digest.hexdigest()
+
+
+def _identity(ref: ModelRef) -> str:
+    if ref.image is not None:
+        return f"img:sha256:{ref.image.digest}"
+    return f"inproc:{ref.plugin}=={ref.plugin_version}"
+
+
+def _request(
+    ref: ModelRef,
+    op: Op,
+    role: Role,
+    *,
+    seed: int | None,
+    quantiles: Sequence[float] = DEFAULT_QUANTILES,
+    budget: Mapping[str, float] | None = None,
+    inputs: ForecastInputs | None = None,
+    tz: str = "UTC",
+    folds: tuple[Fold, ...] = (),
+) -> RunRequest:
+    return RunRequest(
+        op=op,
+        role=role,
+        run_key="",
+        model_identity=_identity(ref),
+        plugin=ref.plugin,
+        plugin_version=ref.plugin_version,
+        params=dict(ref.params),
+        seed=seed,
+        quantiles=tuple(quantiles),
+        budget=dict(budget or {}),
+        origin=None if inputs is None else inputs.origin,
+        targets=() if inputs is None else inputs.targets,
+        steps_ahead=() if inputs is None else inputs.steps_ahead,
+        tz=tz if inputs is None else inputs.tz,
+        folds=folds,
+        artifact_id=None if ref.artifact is None else ref.artifact.artifact_id,
+    )
+
+
+def _confirm_ended(ctx: WorkerContext, lease: Lease) -> bool | None:
+    """Whether the job ended, read on a fresh connection; ``None`` if the DB is unreachable."""
+    try:
+        with contextlib.closing(ctx.connect()) as conn:
+            row = conn.execute(
+                "SELECT state FROM core.jobs WHERE id = %s", (lease.job.id,)
+            ).fetchone()
+    except psycopg.Error:
+        return None
+    if row is None:
+        return None
+    return str(row[0]) in ENDED_STATES
+
+
+def _record(conn: psycopg.Connection[Any], lease: Lease, runs: AttemptRuns) -> None:
+    QueueClient(conn).record_manifest(lease, {"executor": runs.block()}, strict=True)
+
+
+def _handle_entry(handle: RunHandle) -> dict[str, Any]:
+    data = handle.to_json()
+    return {
+        "kind": data["kind"],
+        "role": data["role"],
+        "ref": data["ref"],
+        "run_dir": data["run_dir"],
+        "launch_id": data["launch_id"],
+        "image": data["image"],
+        "started_at": data["started_at"],
+        "adopted_from": None,
+    }
+
+
+def _plugins_of(ref: ModelRef) -> Mapping[str, type[Forecaster]] | None:
+    return None if ref.cls is None else {ref.plugin: ref.cls}
+
+
+def _run_in_memory(
+    ctx: WorkerContext,
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    request: RunRequest,
+    workspace: Workspace,
+) -> RunOutcome:
+    """Run in this process: no files, no run manifest entry, nothing to wait for."""
+    fingerprint = _fingerprint(request, "", None, DEFAULT_PROFILE)
+    key = compute_run_key(lease.job.id, request.role, fingerprint)
+    request = replace(request, run_key=key)
+    prepared = PreparedRun(
+        request=request,
+        launch_id=new_launch_id(),
+        run_dir=ctx.runs_root / key,
+        job_id=str(lease.job.id),
+        queue=lease.job.queue,
+        workspace=replace(workspace, request=request),
+        check=keeper.check,
+        plugins=_plugins_of(ref),
+    )
+    handle = ctx.executor.start(prepared)
+    try:
+        return ctx.executor.result(handle)
+    finally:
+        ctx.executor.cleanup(handle)
+
+
+def _run_files(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    request: RunRequest,
+    *,
+    history: pa.Table,
+    future: pa.Table | None = None,
+    static: pa.Table | None = None,
+) -> tuple[RunOutcome, RunHandle]:
+    """Run through the run-directory contract: stage, start, record, wait, read."""
+    executor = ctx.executor
+    profile = DEFAULT_PROFILE
+    if ref.image is not None:
+        executor.check_image(ref.image)
+    staged = stage_inputs(
+        ctx.runs_root, history=history, future=future, static=static, artifact=ref.artifact
+    )
+    key = compute_run_key(
+        lease.job.id, request.role, _fingerprint(request, staged.fingerprint, ref.image, profile)
+    )
+    request = replace(request, run_key=key, wall_seconds=profile.wall_seconds)
+    launch_id = new_launch_id()
+    try:
+        run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+    except BaseException:
+        shutil.rmtree(staged.root, ignore_errors=True)
+        raise
+    prepared = PreparedRun(
+        request=request,
+        launch_id=launch_id,
+        run_dir=run_dir,
+        image=ref.image,
+        profile=profile,
+        job_id=str(lease.job.id),
+        queue=lease.job.queue,
+    )
+    handle: RunHandle | None = None
+    try:
+        handle = executor.start(prepared)
+        attempt = _attempt_runs(lease)
+        attempt.runs[key] = _handle_entry(handle)
+        _record(conn, lease, attempt)
+        wait_for(
+            executor,
+            handle,
+            check=keeper.check,
+            detaching=ctx.detaching,
+            confirm_ended=lambda: _confirm_ended(ctx, lease),
+            wall_seconds=profile.wall_seconds,
+        )
+        return executor.result(handle), handle
+    except Detached:
+        raise  # the run is left alone on purpose
+    except BaseException:
+        _release(executor, handle, run_dir)
+        raise
+
+
+def _release(executor: Any, handle: RunHandle | None, run_dir: Path) -> None:
+    """Remove a run's launch directory and its inputs: nothing of it is needed any more."""
+    if handle is not None:
+        executor.cleanup(handle)
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _execute(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    request: RunRequest,
+    workspace: Workspace,
+    *,
+    keep_files: bool = False,
+) -> tuple[RunOutcome, Callable[[], None]]:
+    """Run ``request`` on the worker's executor; the callable releases the run's files."""
+    if not ctx.executor.file_based:
+        return _run_in_memory(ctx, lease, keeper, ref, request, workspace), _nothing
+    if request.op in ("predict", "fit_incremental") and ref.artifact is None:
+        raise ValueError(f"{request.op} on a file-based executor needs the version's artifact")
+    outcome, handle = _run_files(
+        ctx,
+        conn,
+        lease,
+        keeper,
+        ref,
+        request,
+        history=workspace.history,
+        future=workspace.future,
+        static=workspace.static,
+    )
+
+    def discard() -> None:
+        _release(ctx.executor, handle, Path(handle.run_dir))
+
+    if not keep_files:
+        discard()
+        return outcome, _nothing
+    return outcome, discard
+
+
+def _fit_dir(ctx: WorkerContext, lease: Lease) -> Path:
+    return ctx.workdir / str(lease.job.id) / str(lease.attempt)
+
+
+def _fit_result(outcome: RunOutcome, ref: ModelRef, discard: Callable[[], None]) -> FitResult:
+    assert outcome.artifact_dir is not None and outcome.artifact is not None
+    return FitResult(
+        outcome.artifact_dir, outcome.artifact, outcome.requirements, ref.image, discard
+    )
+
+
+def fit(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    inputs: ForecastInputs,
+    *,
+    seed: int | None,
+    role: Role = "train",
+) -> FitResult:
+    """Fit ``ref`` on ``inputs`` and save the artifact.
+
+    Raises:
+        RunFailed: If a file-based run failed or its output is invalid.
+        Exception: With the in-process executor, whatever the plugin raised.
+    """
+    request = _request(ref, "fit", role, seed=seed, inputs=inputs)
+    workspace = Workspace(
+        request, inputs.history, inputs.future, inputs.static, out_dir=_fit_dir(ctx, lease)
+    )
+    outcome, discard = _execute(ctx, conn, lease, keeper, ref, request, workspace, keep_files=True)
+    return _fit_result(outcome, ref, discard)
+
+
+def fit_incremental(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    parent: ModelRef,
+    inputs: ForecastInputs,
+    *,
+    seed: int | None,
+    budget: Mapping[str, float],
+) -> FitResult:
+    """Continue ``parent`` on ``inputs`` (a history the caller already cut) and save the result."""
+    request = _request(parent, "fit_incremental", "train", seed=seed, budget=budget, inputs=inputs)
+    workspace = Workspace(
+        request,
+        inputs.history,
+        inputs.future,
+        inputs.static,
+        artifact=parent.artifact,
+        loaded=parent.loaded,
+        out_dir=_fit_dir(ctx, lease),
+    )
+    outcome, discard = _execute(
+        ctx, conn, lease, keeper, parent, request, workspace, keep_files=True
+    )
+    return _fit_result(outcome, parent, discard)
+
+
+def predict(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    inputs: ForecastInputs,
+    *,
+    quantiles: Sequence[float],
+) -> ForecastOutput:
+    """Forecast ``inputs`` with the model ``ref`` names."""
+    request = _request(ref, "predict", "predict", seed=None, quantiles=quantiles, inputs=inputs)
+    workspace = Workspace(
+        request,
+        inputs.history,
+        inputs.future,
+        inputs.static,
+        artifact=ref.artifact,
+        loaded=ref.loaded,
+    )
+    outcome, _ = _execute(ctx, conn, lease, keeper, ref, request, workspace)
+    assert outcome.forecast is not None
+    return outcome.forecast
+
+
+def folds(
+    ctx: WorkerContext,
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    keeper: LeaseKeeper,
+    ref: ModelRef,
+    history: pa.Table,
+    folds: Sequence[Fold],
+    *,
+    seed: int | None,
+    quantiles: Sequence[float],
+    role: Role,
+    tz: str = "UTC",
+) -> list[pa.Table]:
+    """Fit and forecast every fold; one forecast table per fold, in order.
+
+    The full ``history`` is written once; each fold sees ``history_start <= ds <= origin``.
+    """
+    request = _request(
+        ref, "folds", role, seed=seed, quantiles=quantiles, tz=tz, folds=tuple(folds)
+    )
+    outcome, _ = _execute(ctx, conn, lease, keeper, ref, request, Workspace(request, history))
+    return [outcome.folds[key] for key in outcome.fold_order]
+
+
+def version_ref(
+    ctx: WorkerContext,
+    name: str,
+    version: int,
+    *,
+    plugin: str,
+    plugin_version: str,
+    params: Mapping[str, Any],
+    loaded: Forecaster | None = None,
+    cls: type[Forecaster] | None = None,
+) -> ModelRef:
+    """A reference to a registered version; its artifact files are fetched only when the
+    executor reads files."""
+    artifact = ctx.registry.fetch_artifact(name, version) if ctx.executor.file_based else None
+    return ModelRef(plugin, plugin_version, params, artifact=artifact, loaded=loaded, cls=cls)

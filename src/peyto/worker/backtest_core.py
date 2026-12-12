@@ -12,19 +12,25 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from peyto.contracts import TS_UTC, Forecaster, ForecastInputs
+from peyto.executor.port import Detached, ExecutorUnavailable, ImageUnavailable, RunFailed
 from peyto.features import FeatureSource
+from peyto.jobqueue.client import LeaseLost
 from peyto.metrics import score_forecasts, summarize
 from peyto.plugins.discovery import discover_plugins
+from peyto.runner.contract import Fold, Role
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, to_utc
-from peyto.worker.inputs import backtest_origins, build_inputs, training_window
+from peyto.worker.inputs import backtest_origins, build_inputs, history_start, training_window
+from peyto.worker.modelops import ModelRef
 from peyto.worker.numeric import finite_metrics
 from peyto.worker.specs import build_plugin, fit_model
 
 __all__ = [
     "BENCHMARK_PLUGIN",
+    "PASS_THROUGH",
     "BacktestResult",
     "Champion",
+    "FoldRunner",
     "benchmark_season",
     "predict_benchmark",
     "run_backtest",
@@ -37,13 +43,24 @@ BENCHMARK_PLUGIN = "seasonal_naive"
 WEEK = timedelta(days=7)
 
 
+FoldRunner = Callable[[ModelRef, pa.Table, tuple[Fold, ...], Role], list[pa.Table]]
+"""Runs one model over every fold of a backtest and returns one forecast table per fold."""
+
+# Not a champion's own failure: the job has to know (lease lost, detached, executor trouble).
+PASS_THROUGH = (LeaseLost, Detached, ExecutorUnavailable, ImageUnavailable)
+
+
 @dataclass(frozen=True)
 class Champion:
-    """The champion's registered version, plugin class and the params it was saved with."""
+    """The champion's registered version, plugin class and the params it was saved with.
+
+    ``ref`` names the same model for a fold runner; without it one is built from the class.
+    """
 
     version: int
     cls: type[Forecaster]
     params: Mapping[str, Any]
+    ref: ModelRef | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +207,74 @@ def _walk_origins(
     return _Walk(forecasts, first, last, skipped)
 
 
+def _failure_text(exc: Exception) -> str:
+    """Why a champion was dropped: a failed run already says ``Type: message``."""
+    return str(exc) if isinstance(exc, RunFailed) else f"{type(exc).__name__}: {exc}"
+
+
+def _walk_with_runner(
+    spec: ForecastSpec,
+    grid: TimeGrid,
+    source: FeatureSource,
+    as_of: datetime,
+    check: Callable[[], None] | None,
+    fold_runner: FoldRunner,
+    *,
+    history: pa.Table,
+    origins: tuple[datetime, ...],
+    cls: type[Forecaster],
+    benchmark: type[Forecaster],
+    season: Any,
+    champion: Champion | None,
+    window: int | None,
+) -> _Walk:
+    """Score through ``fold_runner``: one call for the candidate and one for the champion.
+
+    The benchmark needs no fit and stays inline. Each fold's history is the same slice
+    ``build_inputs`` would cut (``history_start <= ds <= origin``).
+    """
+    folds: list[Fold] = []
+    benchmarks: list[pa.Table] = []
+    for origin in origins:
+        if check is not None:
+            check()
+        inputs = build_inputs(
+            spec,
+            grid,
+            source,
+            origin=origin,
+            as_of=as_of,
+            window=window,
+            require_fresh=False,
+            history=history,
+        )
+        start = None if window is None else history_start(grid, origin, window)
+        folds.append(Fold(origin, inputs.targets, inputs.steps_ahead, start))
+        benchmarks.append(predict_benchmark(benchmark, spec, inputs, season))
+    candidate = ModelRef(cls.name, cls.version, spec.model.params, cls=cls)
+    forecasts: dict[str, list[pa.Table]] = {
+        "candidate": fold_runner(candidate, history, tuple(folds), "candidate"),
+        "benchmark": benchmarks,
+        "champion": [],
+    }
+    skipped: str | None = None
+    if champion is not None:
+        ref = champion.ref or ModelRef(
+            champion.cls.name, champion.cls.version, champion.params, cls=champion.cls
+        )
+        try:
+            forecasts["champion"] = fold_runner(ref, history, tuple(folds), "champion")
+        except PASS_THROUGH:
+            raise
+        except Exception as exc:
+            # An incompatible champion must not block the candidate's backtest.
+            skipped = _failure_text(exc)
+            log.warning("champion v%s skipped: %s", champion.version, skipped, exc_info=True)
+    first = min(f.targets[0] for f in folds)
+    last = max(f.targets[-1] for f in folds)
+    return _Walk(forecasts, first, last, skipped)
+
+
 def run_backtest(
     spec: ForecastSpec,
     grid: TimeGrid,
@@ -202,6 +287,7 @@ def run_backtest(
     history_end: datetime | None = None,
     benchmark_cls: type[Forecaster] | None = None,
     window: int | Literal["spec"] | None = "spec",
+    fold_runner: FoldRunner | None = None,
 ) -> BacktestResult:
     """Walk-forward score ``plugin_cls`` (and the champion) against a seasonal-naive benchmark.
 
@@ -222,6 +308,8 @@ def run_backtest(
         benchmark_cls: Benchmark plugin; defaults to the installed seasonal naive.
         window: Periods of history each fit sees; ``None`` is all history and ``"spec"`` (the
             default) the spec's own rule (``training_window``).
+        fold_runner: Runs a model over all folds at once (the worker's executor); without it
+            every fold is fitted and scored here, in this process, one origin at a time.
 
     Raises:
         ValueError: If there is no history or nothing matured to score against.
@@ -235,20 +323,37 @@ def run_backtest(
     season = benchmark_season(spec.model.params, grid, origins[0])
     if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
         season = min(season, shortest_series(history, origins[0]))
-    walk = _walk_origins(
-        spec,
-        grid,
-        source,
-        as_of,
-        check,
-        history=history,
-        origins=origins,
-        cls=plugin_cls,
-        benchmark=benchmark,
-        season=season,
-        champion=champion,
-        window=fit_window,
-    )
+    if fold_runner is None:
+        walk = _walk_origins(
+            spec,
+            grid,
+            source,
+            as_of,
+            check,
+            history=history,
+            origins=origins,
+            cls=plugin_cls,
+            benchmark=benchmark,
+            season=season,
+            champion=champion,
+            window=fit_window,
+        )
+    else:
+        walk = _walk_with_runner(
+            spec,
+            grid,
+            source,
+            as_of,
+            check,
+            fold_runner,
+            history=history,
+            origins=origins,
+            cls=plugin_cls,
+            benchmark=benchmark,
+            season=season,
+            champion=champion,
+            window=fit_window,
+        )
     actuals = _between(history, walk.first, walk.last)
     scored = {
         label: score_forecasts(pa.concat_tables(tables), actuals)
