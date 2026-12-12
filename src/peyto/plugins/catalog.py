@@ -31,6 +31,7 @@ _COLUMNS = (
     " conformance"
 )
 _ACTIVE = "FROM core.model_images WHERE retired_at IS NULL"
+_ANY = "FROM core.model_images WHERE true"
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,10 @@ def _from_row(row: Sequence[Any]) -> PluginInfo | None:
     )
 
 
+def _discover_installed() -> Mapping[str, type[Forecaster]]:
+    return discover_plugins()  # looked up at call time, so tests can replace it
+
+
 class PluginCatalog:
     """Installed plugins plus the active rows of ``core.model_images``.
 
@@ -106,16 +111,20 @@ class PluginCatalog:
         self,
         connect: Callable[[], psycopg.Connection[Any]],
         *,
-        discover: Callable[[], Mapping[str, type[Forecaster]]] = discover_plugins,
+        discover: Callable[[], Mapping[str, type[Forecaster]]] | None = None,
         ttl: float = CACHE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._connect = connect
-        self._discover = discover
+        self._discover = discover or _discover_installed
         self._ttl = ttl
         self._clock = clock
         self._cached: list[PluginInfo] | None = None
         self._read_at = 0.0
+
+    def classes(self) -> dict[str, type[Forecaster]]:
+        """Every installed plugin class by name."""
+        return dict(self._discover())
 
     def installed(self) -> dict[str, PluginInfo]:
         """Every installed plugin by name."""
@@ -159,8 +168,13 @@ class PluginCatalog:
                 continue
         return None
 
-    def image(self, ref: ImageRef | str) -> PluginInfo | None:
-        """The plugin in image ``ref``; None unless the row is active (read fresh, not cached)."""
+    def image(self, ref: ImageRef | str, *, include_retired: bool = False) -> PluginInfo | None:
+        """The plugin in image ``ref`` (read fresh, not cached).
+
+        None unless the row is active; with ``include_retired`` a retired image is found too,
+        for a job that was pinned to it before it was retired.
+        """
+        scope = _ANY if include_retired else _ACTIVE
         with self._connect() as conn:
-            row = conn.execute(f"SELECT {_COLUMNS} {_ACTIVE} AND ref = %s", (str(ref),)).fetchone()
+            row = conn.execute(f"SELECT {_COLUMNS} {scope} AND ref = %s", (str(ref),)).fetchone()
         return None if row is None else _from_row(row)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -14,7 +15,7 @@ from peyto.contracts import Forecaster, ForecastInputs, ForecastOutput
 from peyto.features.errors import StaleHistory
 from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
-from peyto.plugins.discovery import discover_plugins
+from peyto.placement import Placement, resolve_version
 from peyto.publish import (
     create_staging,
     discard_staging,
@@ -26,6 +27,7 @@ from peyto.registry import (
     ALIAS_CHAMPION,
     DependencyCheckFailed,
     DependencyMismatch,
+    ModelVersion,
     PluginNotInstalled,
     VersionNotFound,
     load_checked,
@@ -144,22 +146,46 @@ def _forecast(
     spec: ForecastSpec,
     inputs: ForecastInputs,
     version: int,
-    plugins: Mapping[str, type[Forecaster]],
+    plugins: Mapping[str, type[Forecaster]] | None = None,
 ) -> ForecastOutput | str:
-    """The forecast, or the reason this version cannot serve the request."""
+    """The forecast, or the reason this version cannot serve the request.
+
+    The version runs where it was trained: in its recorded model image, else in-process.
+    """
     name = spec.metadata.name
     try:
-        loaded = load_checked(ctx.registry, name, version, ctx.deps_policy, plugins=plugins)
+        number = ctx.registry.get_version(name, version)
+        installed = ctx.plugins.classes() if plugins is None else plugins
+        placement = resolve_version(number, installed)
+        if placement.image is not None:
+            ref, problems = _image_ref(ctx, spec, number, placement)
+        else:
+            ref, problems = _local_ref(ctx, spec, number, version, installed)
     except (VersionNotFound, PluginNotInstalled, DependencyMismatch, DependencyCheckFailed) as exc:
         return str(exc)
+    if problems:
+        return "; ".join(problems)
+    output = modelops.predict(ctx, conn, lease, keeper, ref, inputs, quantiles=spec.model.quantiles)
+    sanity = sanity_check(output, n_series=_n_series(inputs), horizon=spec.horizon.steps)
+    return output if not sanity else "sanity check failed: " + "; ".join(sanity)
+
+
+def _local_ref(
+    ctx: WorkerContext,
+    spec: ForecastSpec,
+    number: ModelVersion,
+    version: int,
+    plugins: Mapping[str, type[Forecaster]],
+) -> tuple[modelops.ModelRef, list[str]]:
+    """The reference of a version that runs in this environment, with why it cannot, if so."""
+    name = spec.metadata.name
+    loaded = load_checked(ctx.registry, name, version, ctx.deps_policy, plugins=plugins)
     problems = runnable(
-        ctx.registry.get_version(name, version),
+        number,
         loaded.artifact,
         installed=plugins,
         horizon_requested=spec.horizon.gap + spec.horizon.steps,
     )
-    if problems:
-        return "; ".join(problems)
     artifact = loaded.artifact
     ref = modelops.version_ref(
         ctx,
@@ -171,9 +197,30 @@ def _forecast(
         loaded=loaded.forecaster,
         cls=plugins[artifact.plugin],
     )
-    output = modelops.predict(ctx, conn, lease, keeper, ref, inputs, quantiles=spec.model.quantiles)
-    sanity = sanity_check(output, n_series=_n_series(inputs), horizon=spec.horizon.steps)
-    return output if not sanity else "sanity check failed: " + "; ".join(sanity)
+    return replace(ref, profile=modelops.profile_of(ctx, spec)), problems
+
+
+def _image_ref(
+    ctx: WorkerContext, spec: ForecastSpec, number: ModelVersion, placement: Placement
+) -> tuple[modelops.ModelRef, list[str]]:
+    """The reference of a version that runs in its model image, with why it cannot, if so.
+
+    Nothing is loaded here: the plugin lives in the image. A retired image still runs the
+    versions trained in it.
+    """
+    ref = modelops.placed_ref(
+        ctx, spec.metadata.name, number.number, placement, profile=modelops.profile_of(ctx, spec)
+    )
+    assert placement.image is not None
+    info = ctx.plugins.image(placement.image, include_retired=True)
+    horizon = spec.horizon.gap + spec.horizon.steps
+    limit = None if info is None else info.capabilities.max_horizon
+    problems = (
+        [f"horizon {horizon} exceeds model max_horizon {limit}"]
+        if limit is not None and horizon > limit
+        else []
+    )
+    return ref, problems
 
 
 def _resolve_version(
@@ -232,7 +279,7 @@ def handle_predict(
     keeper.check()
     if from_champion:
         QueueClient(conn).pin_model_version(lease, version, strict=True)
-    result = _forecast(ctx, conn, lease, keeper, spec, inputs, version, discover_plugins())
+    result = _forecast(ctx, conn, lease, keeper, spec, inputs, version)
     if isinstance(result, str):
         QueueClient(conn).finish(lease, "FAILED", result, strict=True)
         return

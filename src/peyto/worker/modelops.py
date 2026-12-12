@@ -37,10 +37,14 @@ from peyto.executor.port import (
 from peyto.executor.rundir import materialize, new_launch_id, stage_inputs
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
+from peyto.placement import Placement
+from peyto.registry.loader import PluginNotInstalled
 from peyto.registry.port import FetchedArtifact
 from peyto.runner.contract import Fold, Op, Role, RunRequest, canonical_json
 from peyto.runner.ops import RunOutcome, Workspace
+from peyto.specs.model import ForecastSpec
 from peyto.worker.context import WorkerContext
+from peyto.worker.specs import profile_for
 
 __all__ = [
     "AttemptRuns",
@@ -50,7 +54,9 @@ __all__ = [
     "fit",
     "fit_incremental",
     "folds",
+    "placed_ref",
     "predict",
+    "profile_of",
     "version_ref",
 ]
 
@@ -75,6 +81,7 @@ class ModelRef:
         loaded: An already restored forecaster, for the in-process executor.
         cls: The installed plugin class the caller already resolved, for the in-process executor;
             without it the installed plugins are discovered.
+        profile: The resource limits of a file-based run (the spec's ``model.compute``).
     """
 
     plugin: str
@@ -84,6 +91,7 @@ class ModelRef:
     artifact: FetchedArtifact | None = None
     loaded: Forecaster | None = None
     cls: type[Forecaster] | None = None
+    profile: ResourceProfile = DEFAULT_PROFILE
 
 
 def _nothing() -> None:
@@ -290,7 +298,7 @@ def _run_files(
 ) -> tuple[RunOutcome, RunHandle]:
     """Run through the run-directory contract: stage, start, record, wait, read."""
     executor = ctx.executor
-    profile = DEFAULT_PROFILE
+    profile = ref.profile
     if ref.image is not None:
         executor.check_image(ref.image)
     staged = stage_inputs(
@@ -358,6 +366,8 @@ def _execute(
     keep_files: bool = False,
 ) -> tuple[RunOutcome, Callable[[], None]]:
     """Run ``request`` on the worker's executor; the callable releases the run's files."""
+    if ref.image is not None and not ctx.executor.file_based:
+        ctx.executor.check_image(ref.image)  # an in-process executor refuses, it never ignores
     if not ctx.executor.file_based:
         return _run_in_memory(ctx, lease, keeper, ref, request, workspace), _nothing
     if request.op in ("predict", "fit_incremental") and ref.artifact is None:
@@ -512,3 +522,56 @@ def version_ref(
     executor reads files."""
     artifact = ctx.registry.fetch_artifact(name, version) if ctx.executor.file_based else None
     return ModelRef(plugin, plugin_version, params, artifact=artifact, loaded=loaded, cls=cls)
+
+
+def profile_of(ctx: WorkerContext, spec: ForecastSpec) -> ResourceProfile:
+    """The resource profile of the spec's ``model.compute``.
+
+    Only a file-based executor applies limits, so with the in-process executor the default
+    profile stands and the name is not looked up.
+
+    Raises:
+        LookupError: If this deployment defines no profile of that name.
+    """
+    if not ctx.executor.file_based:
+        return DEFAULT_PROFILE
+    return profile_for(spec, ctx.profiles)
+
+
+def placed_ref(
+    ctx: WorkerContext,
+    name: str,
+    version: int,
+    placement: Placement,
+    *,
+    profile: ResourceProfile = DEFAULT_PROFILE,
+    loaded: Forecaster | None = None,
+    cls: type[Forecaster] | None = None,
+    with_artifact: bool = True,
+) -> ModelRef:
+    """A reference to a registered version at the place it runs (``resolve_version``).
+
+    The params come from the version's artifact manifest, which is fetched without loading its
+    plugin, so a version trained in a model image needs no plugin installed here. The artifact
+    files travel with the reference only when the executor reads files and the run uses them
+    (``with_artifact``: a predict or an incremental fit does, a refit of its params does not).
+    """
+    fetched = ctx.registry.fetch_artifact(name, version)
+    plugin, plugin_version = placement.plugin, placement.plugin_version
+    if placement.image is None:
+        # Here the artifact is the truth about what must be installed, as when loading it.
+        plugin, plugin_version = fetched.manifest.plugin, fetched.manifest.plugin_version
+        installed = ctx.plugins.classes().get(plugin)
+        if installed is None or installed.version != plugin_version:
+            image_tag = ctx.registry.get_version(name, version).tags.get("image_tag")
+            raise PluginNotInstalled(plugin, plugin_version, image_tag)
+    return ModelRef(
+        plugin,
+        plugin_version,
+        fetched.manifest.params,
+        image=placement.image,
+        artifact=fetched if with_artifact and ctx.executor.file_based else None,
+        loaded=loaded,
+        cls=cls,
+        profile=profile,
+    )

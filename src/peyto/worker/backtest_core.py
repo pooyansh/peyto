@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -55,11 +55,13 @@ class Champion:
     """The champion's registered version, plugin class and the params it was saved with.
 
     ``ref`` names the same model for a fold runner; without it one is built from the class.
+    A champion that lives in a model image has a ``ref`` and no class: only a fold runner can
+    score it.
     """
 
     version: int
-    cls: type[Forecaster]
-    params: Mapping[str, Any]
+    cls: type[Forecaster] | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
     ref: ModelRef | None = None
 
 
@@ -132,6 +134,8 @@ def predict_benchmark(
 
 def _predict_champion(champion: Champion, spec: ForecastSpec, inputs: ForecastInputs) -> pa.Table:
     """Refit the champion's plugin with its saved params on this origin's inputs, then predict."""
+    if champion.cls is None:
+        raise ValueError(f"champion v{champion.version} can only be scored through a fold runner")
     model = fit_model(champion.cls, spec, inputs, params=champion.params)
     return model.predict(inputs, quantiles=spec.model.quantiles).table
 
@@ -207,6 +211,17 @@ def _walk_origins(
     return _Walk(forecasts, first, last, skipped)
 
 
+def _champion_ref(champion: Champion) -> ModelRef:
+    if champion.cls is None:
+        raise ValueError(f"champion v{champion.version} has neither a class nor a reference")
+    return ModelRef(champion.cls.name, champion.cls.version, champion.params, cls=champion.cls)
+
+
+def _candidate_ref(cls: type[Forecaster] | None, spec: ForecastSpec) -> ModelRef:
+    assert cls is not None  # run_backtest checked it
+    return ModelRef(cls.name, cls.version, spec.model.params, cls=cls)
+
+
 def _failure_text(exc: Exception) -> str:
     """Why a champion was dropped: a failed run already says ``Type: message``."""
     return str(exc) if isinstance(exc, RunFailed) else f"{type(exc).__name__}: {exc}"
@@ -222,7 +237,7 @@ def _walk_with_runner(
     *,
     history: pa.Table,
     origins: tuple[datetime, ...],
-    cls: type[Forecaster],
+    candidate: ModelRef,
     benchmark: type[Forecaster],
     season: Any,
     champion: Champion | None,
@@ -251,7 +266,6 @@ def _walk_with_runner(
         start = None if window is None else history_start(grid, origin, window)
         folds.append(Fold(origin, inputs.targets, inputs.steps_ahead, start))
         benchmarks.append(predict_benchmark(benchmark, spec, inputs, season))
-    candidate = ModelRef(cls.name, cls.version, spec.model.params, cls=cls)
     forecasts: dict[str, list[pa.Table]] = {
         "candidate": fold_runner(candidate, history, tuple(folds), "candidate"),
         "benchmark": benchmarks,
@@ -259,9 +273,7 @@ def _walk_with_runner(
     }
     skipped: str | None = None
     if champion is not None:
-        ref = champion.ref or ModelRef(
-            champion.cls.name, champion.cls.version, champion.params, cls=champion.cls
-        )
+        ref = champion.ref or _champion_ref(champion)
         try:
             forecasts["champion"] = fold_runner(ref, history, tuple(folds), "champion")
         except PASS_THROUGH:
@@ -279,10 +291,11 @@ def run_backtest(
     spec: ForecastSpec,
     grid: TimeGrid,
     source: FeatureSource,
-    plugin_cls: type[Forecaster],
+    plugin_cls: type[Forecaster] | None,
     as_of: datetime,
     champion: Champion | None = None,
     *,
+    candidate: ModelRef | None = None,
     check: Callable[[], None] | None = None,
     history_end: datetime | None = None,
     benchmark_cls: type[Forecaster] | None = None,
@@ -300,7 +313,8 @@ def run_backtest(
         spec: The forecast spec.
         grid: Its time grid.
         source: Feature source to read history from.
-        plugin_cls: The candidate plugin.
+        plugin_cls: The candidate plugin; ``None`` when the candidate is only a ``candidate``
+            reference (a plugin that lives in a model image), which needs a ``fold_runner``.
         as_of: Knowledge time of the read.
         champion: Current champion to score alongside, if any.
         check: Called before each origin; an exception it raises aborts the backtest.
@@ -308,12 +322,17 @@ def run_backtest(
         benchmark_cls: Benchmark plugin; defaults to the installed seasonal naive.
         window: Periods of history each fit sees; ``None`` is all history and ``"spec"`` (the
             default) the spec's own rule (``training_window``).
+        candidate: The candidate's reference for the fold runner (its image and resource
+            profile); built from ``plugin_cls`` when omitted.
         fold_runner: Runs a model over all folds at once (the worker's executor); without it
             every fold is fitted and scored here, in this process, one origin at a time.
 
     Raises:
-        ValueError: If there is no history or nothing matured to score against.
+        ValueError: If there is no history or nothing matured to score against, or the
+            candidate is not a class and there is no fold runner.
     """
+    if plugin_cls is None and (candidate is None or fold_runner is None):
+        raise ValueError("a candidate without a plugin class needs a fold runner")
     benchmark = benchmark_cls or discover_plugins()[BENCHMARK_PLUGIN]
     fit_window = training_window(spec) if window == "spec" else window
     history = _read_history(spec, source, as_of, history_end or as_of)
@@ -324,6 +343,7 @@ def run_backtest(
     if isinstance(season, int):  # a season longer than the shortest series cannot be fitted
         season = min(season, shortest_series(history, origins[0]))
     if fold_runner is None:
+        assert plugin_cls is not None  # checked above
         walk = _walk_origins(
             spec,
             grid,
@@ -339,6 +359,7 @@ def run_backtest(
             window=fit_window,
         )
     else:
+        ref = candidate or _candidate_ref(plugin_cls, spec)
         walk = _walk_with_runner(
             spec,
             grid,
@@ -348,7 +369,7 @@ def run_backtest(
             fold_runner,
             history=history,
             origins=origins,
-            cls=plugin_cls,
+            candidate=ref,
             benchmark=benchmark,
             season=season,
             champion=champion,

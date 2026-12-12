@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,12 +11,14 @@ from typing import Any
 import psycopg
 
 from peyto.executor.inprocess import InProcessExecutor
-from peyto.executor.port import Executor
+from peyto.executor.port import Executor, ResourceProfile
+from peyto.executor.profiles import parse as parse_profiles
 from peyto.features import FeatureSource
 from peyto.jobqueue.client import Lease
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.lineage import LineageEmitter, NoopEmitter
 from peyto.monitor import MetricsSink
+from peyto.plugins.catalog import PluginCatalog
 from peyto.registry import DepsPolicy, ModelRegistry
 from peyto.specs.model import ForecastSpec
 from peyto.specs.store import SpecVersion
@@ -44,6 +46,10 @@ class WorkerContext:
         executor: Where model runs (fit, predict, backtest folds) happen; in-process by default.
         runs_dir: Where file-based executors keep run directories (``PEYTO_RUNS_DIR``);
             ``<workdir>/runs`` when unset.
+        catalog: Installed plugins and the model images in ``core.model_images``; built from
+            ``connect`` when not given.
+        profiles: The compute profiles by name (``PEYTO_EXECUTOR_PROFILES``); ``default`` only
+            when not given.
         detaching: Set when the worker is stopping and leaves detachable runs running.
     """
 
@@ -61,11 +67,21 @@ class WorkerContext:
     )
     executor: Executor = field(default_factory=InProcessExecutor)
     runs_dir: Path | None = None
+    catalog: PluginCatalog | None = None
+    profiles: Mapping[str, ResourceProfile] = field(default_factory=lambda: parse_profiles(None))
     detaching: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self) -> None:
         if self.runs_dir is None:
             object.__setattr__(self, "runs_dir", self.workdir / "runs")
+        if self.catalog is None:
+            object.__setattr__(self, "catalog", PluginCatalog(self.connect))
+
+    @property
+    def plugins(self) -> PluginCatalog:
+        """The plugin catalog."""
+        assert self.catalog is not None  # set in __post_init__
+        return self.catalog
 
     @property
     def runs_root(self) -> Path:

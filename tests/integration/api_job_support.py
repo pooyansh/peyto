@@ -15,6 +15,8 @@ from contract import make_manifest, save_model
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
+from peyto.executor.port import ImageRef
+from peyto.executor.subprocess import SubprocessExecutor
 from peyto.features import FeatureSource
 from peyto.lineage.emitters import EVENTS_FILE
 from peyto.plugins.discovery import discover_plugins
@@ -31,6 +33,7 @@ __all__ = [
     "APP_DB",
     "AT",
     "IMAGE_REF",
+    "FakeImageExecutor",
     "image_only_spec",
     "insert_model_image",
     "job_row",
@@ -260,3 +263,15 @@ def simulate_ticks(
         total.superseded += report.superseded
         total.unavailable |= report.unavailable
     return total
+
+
+class FakeImageExecutor(SubprocessExecutor):
+    """A subprocess executor that accepts model images: the child runs in this environment,
+    where the plugin is installed, standing in for the container that would hold it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checked: list[str] = []
+
+    def check_image(self, image: ImageRef) -> None:
+        self.checked.append(str(image))

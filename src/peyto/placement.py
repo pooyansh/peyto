@@ -12,8 +12,9 @@ one, in-process otherwise. The spec can never move an existing version between t
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
@@ -142,12 +143,12 @@ def pin_fit_image(
     return image
 
 
-def resolve_version(version: ModelVersion, installed: Collection[PluginInfo]) -> Placement:
+def resolve_version(version: ModelVersion, installed: Mapping[str, type[Any]]) -> Placement:
     """Where a registered version runs: its recorded image, else here.
 
     Args:
         version: The registered version.
-        installed: The plugins installed here.
+        installed: The plugin classes installed here, by name.
 
     Raises:
         PluginNotInstalled: If the version has no image and its plugin (at its exact version)
@@ -158,6 +159,7 @@ def resolve_version(version: ModelVersion, installed: Collection[PluginInfo]) ->
     recorded = version.tags.get(MODEL_IMAGE_TAG)
     if recorded:
         return Placement(plugin, plugin_version, ImageRef.parse(recorded))
-    if any(i.name == plugin and i.version == plugin_version for i in installed):
+    cls = installed.get(plugin)
+    if cls is not None and cls.version == plugin_version:
         return Placement(plugin, plugin_version)
     raise PluginNotInstalled(plugin, plugin_version, version.tags.get("image_tag"))

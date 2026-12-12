@@ -224,8 +224,8 @@ def spy_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Spy]:
     _Spy.fail_season = None
     plugins = {"seasonal_naive": _Spy}
     monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.plugins.catalog.discover_plugins", lambda: plugins)
     monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
-    monkeypatch.setattr("peyto.worker.handlers.backtest.discover_plugins", lambda: plugins)
     return _Spy
 
 
@@ -573,6 +573,7 @@ def incremental_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Incremental]:
     _Incremental.fail = False
     plugins = {"seasonal_naive": _Incremental}
     monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.plugins.catalog.discover_plugins", lambda: plugins)
     monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
     return _Incremental
 

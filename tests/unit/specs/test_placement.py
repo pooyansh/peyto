@@ -19,6 +19,7 @@ from peyto.placement import (
     resolve_version,
 )
 from peyto.plugins.catalog import PluginInfo
+from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.registry import ModelVersion, PluginNotInstalled
 from peyto.specs.model import ForecastSpec
 
@@ -79,6 +80,7 @@ def make_spec(spec_dict: dict[str, Any]) -> Any:
     return make
 
 
+CLASSES = {"seasonal_naive": SeasonalNaive}
 INSTALLED = [info("seasonal_naive", "0.1.0")]
 
 
@@ -171,17 +173,17 @@ def version(**tags: str) -> ModelVersion:
 
 
 def test_version_with_model_image_runs_in_image() -> None:
-    got = resolve_version(version(model_image=IMAGE_A), INSTALLED)
+    got = resolve_version(version(model_image=IMAGE_A), CLASSES)
     assert got == Placement("seasonal_naive", "0.1.0", ImageRef.parse(IMAGE_A))
 
 
 def test_version_without_image_runs_inprocess() -> None:
-    assert resolve_version(version(), INSTALLED) == Placement("seasonal_naive", "0.1.0", None)
+    assert resolve_version(version(), CLASSES) == Placement("seasonal_naive", "0.1.0", None)
 
 
 def test_old_version_missing_plugin_raises() -> None:
     with pytest.raises(PluginNotInstalled, match="needs image img:3"):
-        resolve_version(version(plugin_version="9.9.9", image_tag="img:3"), INSTALLED)
+        resolve_version(version(plugin_version="9.9.9", image_tag="img:3"), CLASSES)
 
 
 def test_gpu_profile_is_isolated(make_spec: Any) -> None:

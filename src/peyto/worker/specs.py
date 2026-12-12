@@ -9,7 +9,9 @@ import psycopg
 from packaging.specifiers import SpecifierSet
 
 from peyto.contracts import Forecaster, ForecastInputs
+from peyto.executor.port import DEFAULT_PROFILE, ResourceProfile
 from peyto.jobqueue.client import Job
+from peyto.plugins.catalog import PluginCatalog, PluginInfo
 from peyto.plugins.discovery import discover_plugins
 from peyto.runner import ops
 from peyto.runner.ops import build_plugin
@@ -25,6 +27,8 @@ __all__ = [
     "load_cached_spec",
     "load_job_spec",
     "plugin_class",
+    "plugin_info",
+    "profile_for",
 ]
 
 
@@ -103,6 +107,46 @@ def plugin_class(
         )
 
     return cls
+
+
+def plugin_info(
+    spec: ForecastSpec, catalog: PluginCatalog, fit_image: str | None = None
+) -> PluginInfo:
+    """The plugin the spec's fit runs: the one in ``fit_image``, else the installed one.
+
+    ``fit_image`` is the digest reference pinned in the job payload at creation. A retired
+    image is still found: the job was placed before it was retired.
+
+    Raises:
+        LookupError: If the image is not in the catalog or provides another plugin, or without
+            an image the plugin is not installed here at an accepted version.
+    """
+    if not fit_image:
+        return PluginInfo.from_class(plugin_class(spec, catalog.classes()))
+    info = catalog.image(fit_image, include_retired=True)
+    if info is None:
+        raise LookupError(f"model image {fit_image} is not in the catalog")
+    if info.name != spec.model.plugin:
+        raise LookupError(
+            f"model image {fit_image} provides plugin {info.name!r}, "
+            f"the spec asks for {spec.model.plugin!r}"
+        )
+    return info
+
+
+def profile_for(spec: ForecastSpec, profiles: Mapping[str, ResourceProfile]) -> ResourceProfile:
+    """The resource profile ``model.compute`` names.
+
+    Raises:
+        LookupError: If this deployment defines no such profile.
+    """
+    name = spec.model.compute
+    profile = profiles.get(name)
+    if profile is None:
+        if name == DEFAULT_PROFILE.name:
+            return DEFAULT_PROFILE
+        raise LookupError(f"compute profile {name!r} is not defined (PEYTO_EXECUTOR_PROFILES)")
+    return profile
 
 
 def fit_model(

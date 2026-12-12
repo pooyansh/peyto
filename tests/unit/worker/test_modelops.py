@@ -13,7 +13,14 @@ from uuid import UUID, uuid4
 import pyarrow as pa
 import pytest
 
-from peyto.executor.port import PreparedRun, RunHandle
+from peyto.executor.port import (
+    DEFAULT_PROFILE,
+    ImageRef,
+    ImageUnavailable,
+    PreparedRun,
+    ResourceProfile,
+    RunHandle,
+)
 from peyto.executor.subprocess import SubprocessExecutor
 from peyto.jobqueue.client import Job, Lease, LeaseLost
 from peyto.plugins.ar_recursive import ARRecursive
@@ -424,3 +431,86 @@ def test_a_detached_run_is_left_alone(tmp_path: Path) -> None:
     (handle,) = executor.list_runs()
     assert executor.status(handle).state == "running"
     executor.kill(handle, "test cleanup")
+
+
+IMAGE = ImageRef.parse(f"registry.example.com/peyto/models@sha256:{'a' * 64}")
+
+
+def test_an_image_placement_on_an_inprocess_worker_is_refused_not_ignored(tmp_path: Path) -> None:
+    ref = ModelRef("seasonal_naive", SeasonalNaive.version, {}, image=IMAGE, cls=SeasonalNaive)
+    history = _history()
+    with pytest.raises(ImageUnavailable, match="no container executor"):
+        modelops.folds(
+            _ctx(tmp_path), MagicMock(), _lease(), MagicMock(), ref, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+
+
+def test_the_fit_image_and_profile_reach_the_run(
+    tmp_path: Path, fake_queue: type[FakeQueue]
+) -> None:
+    started: list[PreparedRun] = []
+
+    class Recording(SubprocessExecutor):
+        def check_image(self, image: ImageRef) -> None:
+            return None
+
+        def start(self, run: PreparedRun) -> RunHandle:
+            started.append(run)
+            return super().start(run)
+
+    big = ResourceProfile("big", cpu=4, memory_mib=8192, wall_seconds=900)
+    ref = ModelRef(
+        "seasonal_naive", SeasonalNaive.version, {"season_length": 5},
+        image=IMAGE, cls=SeasonalNaive, profile=big,
+    )  # fmt: skip
+    history = _history()
+    ctx = _ctx(tmp_path, Recording())
+    modelops.folds(
+        ctx, MagicMock(), _lease(), MagicMock(), ref, history, _folds(history),
+        seed=1, quantiles=QUANTILES, role="candidate",
+    )  # fmt: skip
+    assert [(r.image, r.profile) for r in started] == [(IMAGE, big)]
+    block = fake_queue.manifests[-1]["executor"]
+    assert block["fit_image"] == str(IMAGE)
+
+
+def test_a_champion_run_does_not_change_the_recorded_fit_image(
+    tmp_path: Path, fake_queue: type[FakeQueue]
+) -> None:
+    class Plain(SubprocessExecutor):
+        def check_image(self, image: ImageRef) -> None:
+            return None
+
+    history = _history()
+    ctx = _ctx(tmp_path, Plain())
+    kwargs: dict[str, Any] = {"seed": 1, "quantiles": QUANTILES}
+    candidate = ModelRef(SN.plugin, SN.plugin_version, SN.params, image=IMAGE, cls=SeasonalNaive)
+    args = (ctx, MagicMock(), _lease(), MagicMock())
+    modelops.folds(*args, candidate, history, _folds(history), role="candidate", **kwargs)
+    modelops.folds(*args, SN, history, _folds(history), role="champion", **kwargs)
+    assert fake_queue.manifests[-1]["executor"]["fit_image"] == str(IMAGE)
+
+
+def test_profile_of_looks_the_name_up_only_for_file_based_executors(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    spec: Any = SimpleNamespace(model=SimpleNamespace(compute="nope"))
+    assert modelops.profile_of(_ctx(tmp_path), spec) is DEFAULT_PROFILE
+    with pytest.raises(LookupError, match="nope"):
+        modelops.profile_of(_ctx(tmp_path, SubprocessExecutor()), spec)
+
+
+def test_invalid_profiles_stop_the_worker_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PEYTO_WORKDIR", str(tmp_path))
+    monkeypatch.setenv("PEYTO_EXECUTOR_PROFILES", '{"x": {"cpu": 0}}')
+    with pytest.raises(ConfigError, match="non-positive"):
+        build_context(
+            MagicMock(),
+            features=MagicMock(),
+            registry=MagicMock(),
+            image_tag=None,
+            lineage=MagicMock(),
+        )

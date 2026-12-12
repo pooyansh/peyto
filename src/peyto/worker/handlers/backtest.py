@@ -10,10 +10,10 @@ import psycopg
 import pyarrow as pa
 from psycopg.types.json import Jsonb
 
-from peyto.contracts import Forecaster
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
-from peyto.plugins.discovery import discover_plugins
+from peyto.placement import resolve_version
+from peyto.plugins.catalog import PluginInfo
 from peyto.registry import ALIAS_CHAMPION, PluginNotInstalled, VersionNotFound
 from peyto.runner.contract import Fold, Role
 from peyto.specs.model import ForecastSpec
@@ -22,7 +22,7 @@ from peyto.worker import modelops
 from peyto.worker.backtest_core import BENCHMARK_PLUGIN, BacktestResult, Champion, run_backtest
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import payload_window, window_label
-from peyto.worker.specs import load_job_spec, plugin_class
+from peyto.worker.specs import load_job_spec, plugin_info
 
 __all__ = ["handle_backtest"]
 
@@ -59,7 +59,7 @@ def _store(
     *,
     spec: ForecastSpec,
     spec_version: int,
-    cls: type[Forecaster],
+    info: PluginInfo,
     result: BacktestResult,
     manifest: Mapping[str, Any],
 ) -> None:
@@ -82,8 +82,8 @@ def _store(
                 spec.metadata.name,
                 spec_version,
                 config_hash(spec),
-                cls.name,
-                cls.version,
+                info.name,
+                info.version,
                 list(result.origins),
                 Jsonb(result.metrics),
                 result.champion_version,
@@ -92,21 +92,33 @@ def _store(
         )
 
 
-def _load_champion(
-    ctx: WorkerContext, name: str, plugins: Mapping[str, type[Forecaster]]
-) -> tuple[Champion | None, str | None]:
-    """The champion to score, or ``None`` with the reason when it cannot be loaded here."""
+def _load_champion(ctx: WorkerContext, spec: ForecastSpec) -> tuple[Champion | None, str | None]:
+    """The champion to score, or ``None`` with the reason when it cannot be run here.
+
+    It runs where it was trained (its ``model_image`` tag, else in-process), so a champion
+    trained in a model image needs no plugin installed here. Its artifact is only read for the
+    params it was saved with: every fold refits it.
+    """
+    name = spec.metadata.name
     version = ctx.registry.resolve(name, ALIAS_CHAMPION)
     if version is None:
         return None, None
+    plugins = ctx.plugins.classes()
     try:
-        artifact = ctx.registry.load(name, version, plugins=plugins).artifact
+        placement = resolve_version(ctx.registry.get_version(name, version), plugins)
+        ref = modelops.placed_ref(
+            ctx,
+            name,
+            version,
+            placement,
+            profile=modelops.profile_of(ctx, spec),
+            cls=plugins.get(placement.plugin) if placement.image is None else None,
+            with_artifact=False,
+        )
     except (PluginNotInstalled, VersionNotFound) as exc:
         log.warning("champion v%s skipped: %s", version, exc)
         return None, str(exc)
-    cls = plugins[artifact.plugin]
-    ref = modelops.ModelRef(artifact.plugin, artifact.plugin_version, artifact.params, cls=cls)
-    return Champion(version, cls, artifact.params, ref), None
+    return Champion(version, ref.cls, ref.params, ref), None
 
 
 def handle_backtest(
@@ -126,9 +138,16 @@ def handle_backtest(
     are slices of that one table.
     """
     spec, grid, spec_version = load_job_spec(conn, lease.job, ctx.spec_cache)
-    plugins = discover_plugins()
-    cls = plugin_class(spec, plugins)
-    champion, skipped = _load_champion(ctx, spec.metadata.name, plugins)
+    info = plugin_info(spec, ctx.plugins, lease.job.payload.get("fit_image"))
+    candidate = modelops.ModelRef(
+        info.name,
+        info.version,
+        spec.model.params,
+        image=info.image,
+        cls=info.cls,
+        profile=modelops.profile_of(ctx, spec),
+    )
+    champion, skipped = _load_champion(ctx, spec)
     window = payload_window(lease.job.payload, spec, grid, lease.job.origin or lease.as_of)
 
     def fold_runner(
@@ -152,12 +171,13 @@ def handle_backtest(
         spec,
         grid,
         ctx.features,
-        cls,
+        info.cls,
         lease.as_of,
         champion,
+        candidate=candidate,
         check=keeper.check,
         history_end=lease.job.origin or lease.as_of,
-        benchmark_cls=plugins[BENCHMARK_PLUGIN],
+        benchmark_cls=ctx.plugins.classes()[BENCHMARK_PLUGIN],
         window=window,
         fold_runner=fold_runner,
     )
@@ -168,7 +188,7 @@ def handle_backtest(
         lease,
         spec=spec,
         spec_version=spec_version,
-        cls=cls,
+        info=info,
         result=result,
         manifest={
             "backtest": {
