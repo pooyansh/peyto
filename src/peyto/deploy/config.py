@@ -20,12 +20,15 @@ __all__ = [
     "DEFAULT_DRAIN_SECONDS",
     "FARGATE_MAX_STOP_TIMEOUT",
     "LOCAL_HOST",
+    "PLANNED_TARGETS",
     "STOP_MARGIN_SECONDS",
     "Aws",
+    "Azure",
     "ConfigError",
     "Database",
     "DeployConfig",
     "FrontDoor",
+    "Gcp",
     "Image",
     "Secrets",
     "Serve",
@@ -38,11 +41,25 @@ __all__ = [
     "resolve_dir",
 ]
 
-Target = Literal["compose", "compose-cloud", "aws"]
+Target = Literal["compose", "compose-cloud", "aws", "azure", "gcp"]
 COMPOSE_TARGETS = ("compose", "compose-cloud")
+# Accepted and validated in the deploy file, but with no renderer yet (I-41, after v0).
+PLANNED_TARGETS = ("azure", "gcp")
 LOCAL_HOST = "peyto.localhost"
-STORES = {"compose": ("none",), "compose-cloud": ("file", "keychain"), "aws": ("aws",)}
-SSO = {"compose": ("none",), "compose-cloud": ("dex",), "aws": ("cognito",)}
+STORES = {
+    "compose": ("none",),
+    "compose-cloud": ("file", "keychain"),
+    "aws": ("aws",),
+    "azure": ("azure",),
+    "gcp": ("gcp",),
+}
+SSO = {
+    "compose": ("none",),
+    "compose-cloud": ("dex",),
+    "aws": ("cognito",),
+    "azure": ("entra",),
+    "gcp": ("google",),
+}
 # Fargate: CPU units -> allowed memory range in MiB.
 FARGATE_MEMORY = {
     256: (512, 2048),
@@ -78,7 +95,7 @@ class Image(_Model):
 
 
 class Secrets(_Model):
-    store: Literal["none", "file", "keychain", "aws"]
+    store: Literal["none", "file", "keychain", "aws", "azure", "gcp"]
     dir: EnvValue = "secrets"  # file store: one file per secret
     namespace: str | None = None  # keychain service name; default peyto/<name>
     prefix: str | None = None  # aws: Secrets Manager name prefix; default peyto/<name>/
@@ -138,7 +155,7 @@ class FrontDoor(_Model):
 
 
 class Sso(_Model):
-    provider: Literal["none", "dex", "cognito"]
+    provider: Literal["none", "dex", "cognito", "entra", "google"]
 
 
 class Database(_Model):
@@ -179,6 +196,17 @@ class Aws(_Model):
         return value
 
 
+class Azure(_Model):
+    subscription_id: str
+    location: str
+    resource_group: str
+
+
+class Gcp(_Model):
+    project_id: str
+    region: str
+
+
 class DeployConfig(_Model):
     version: Literal[1]
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,22}[a-z0-9]$")]
@@ -190,6 +218,8 @@ class DeployConfig(_Model):
     sso: Sso
     lineage: bool = True
     aws: Aws | None = None
+    azure: Azure | None = None
+    gcp: Gcp | None = None
 
     @model_validator(mode="after")
     def _fits_target(self) -> DeployConfig:
@@ -200,7 +230,10 @@ class DeployConfig(_Model):
 
     @property
     def max_drain_seconds(self) -> int | None:
-        """The longest drain window the target allows (aws: 105), or None when unlimited."""
+        """The longest drain window the target allows (aws: 105), or None when unlimited.
+
+        Planned targets are None until they are designed.
+        """
         if self.target == "aws":
             return FARGATE_MAX_STOP_TIMEOUT - STOP_MARGIN_SECONDS
         return None
@@ -242,11 +275,9 @@ def _target_problems(c: DeployConfig) -> list[str]:
         )
     if c.services.monitor.replicas > 1:
         problems.append("services.monitor.replicas: the monitor is a singleton (0 or 1)")
-    if c.target in COMPOSE_TARGETS:
-        if c.aws is not None:
-            problems.append("the aws section only applies to target aws")
-        if not c.lineage:
-            problems.append("compose targets always run Marquez; lineage: false is for aws")
+    problems.extend(_section_problems(c))
+    if c.target in COMPOSE_TARGETS and not c.lineage:
+        problems.append("compose targets always run Marquez; lineage: false is for aws")
     if c.target == "compose":
         for name in SINGLE_PORT_UNITS:
             if c.services.units()[name].replicas > 1:
@@ -264,6 +295,20 @@ def _target_problems(c: DeployConfig) -> list[str]:
             problems.append("services.serve.enabled: the cloud overlay always runs serve")
     if c.target == "aws":
         problems.extend(_aws_problems(c))
+    return problems
+
+
+def _section_problems(c: DeployConfig) -> list[str]:
+    """Cloud sections belong to their own target only; azure and gcp must carry theirs."""
+    sections = {"aws": c.aws, "azure": c.azure, "gcp": c.gcp}
+    problems = [
+        f"the {name} section only applies to target {name}"
+        for name, section in sections.items()
+        if section is not None and c.target != name
+    ]
+    if c.target in PLANNED_TARGETS and sections[c.target] is None:
+        article = "an" if c.target == "azure" else "a"
+        problems.append(f"target {c.target} needs {article} {c.target} section")
     return problems
 
 

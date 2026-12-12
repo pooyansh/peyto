@@ -266,3 +266,77 @@ def test_aws_accepts_a_drain_of_105_and_refuses_106() -> None:
     message = str(exc.value)
     assert "services.worker_inf.drain_seconds" in message
     assert "105" in message and "120" in message
+
+
+AZURE: dict[str, Any] = {
+    "version": 1,
+    "name": "prod",
+    "target": "azure",
+    "secrets": {"store": "azure"},
+    "sso": {"provider": "entra"},
+    "azure": {
+        "subscription_id": "00000000-0000-0000-0000-000000000000",
+        "location": "canadacentral",
+        "resource_group": "peyto-prod",
+    },
+}
+GCP: dict[str, Any] = {
+    "version": 1,
+    "name": "prod",
+    "target": "gcp",
+    "secrets": {"store": "gcp"},
+    "sso": {"provider": "google"},
+    "gcp": {"project_id": "peyto-prod", "region": "northamerica-northeast1"},
+}
+
+
+@pytest.mark.parametrize(("base", "section"), [(AZURE, "azure"), (GCP, "gcp")])
+def test_planned_targets_load_with_their_store_provider_and_section(
+    base: dict[str, Any], section: str
+) -> None:
+    config = DeployConfig.model_validate(base)
+    assert config.target == base["target"]
+    assert getattr(config, section) is not None
+    assert config.max_drain_seconds is None
+    assert "PEYTO_DRAIN_MAX_SECONDS" not in config.drain_env()
+
+
+@pytest.mark.parametrize(
+    ("base", "changes", "message"),
+    [
+        (
+            AZURE,
+            {"secrets": {"store": "aws"}},
+            "secrets.store 'aws' does not work with target 'azure' (use azure)",
+        ),
+        (
+            GCP,
+            {"sso": {"provider": "cognito"}},
+            "sso.provider 'cognito' does not work with target 'gcp' (use google)",
+        ),
+        (AZURE, {"azure": None}, "target azure needs an azure section"),
+        (GCP, {"gcp": None}, "target gcp needs a gcp section"),
+        (AZURE, {"gcp": GCP["gcp"]}, "the gcp section only applies to target gcp"),
+        (AWS, {"azure": AZURE["azure"]}, "the azure section only applies to target azure"),
+        (GCP, {"aws": AWS["aws"]}, "the aws section only applies to target aws"),
+        (AZURE, {"aws": AWS["aws"]}, "the aws section only applies to target aws"),
+        (DEV, {"gcp": GCP["gcp"]}, "the gcp section only applies to target gcp"),
+    ],
+)
+def test_planned_target_settings_that_do_not_fit_are_rejected(
+    base: dict[str, Any], changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        DeployConfig.model_validate(_with(base, **changes))
+
+
+@pytest.mark.parametrize(
+    ("base", "section", "missing"),
+    [(AZURE, "azure", "resource_group"), (GCP, "gcp", "region")],
+)
+def test_every_field_of_a_planned_section_is_required(
+    base: dict[str, Any], section: str, missing: str
+) -> None:
+    fields = {k: v for k, v in base[section].items() if k != missing}
+    with pytest.raises(ValueError, match=f"{section}.{missing}"):
+        DeployConfig.model_validate(_with(base, **{section: fields}))
