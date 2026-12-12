@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import psycopg
@@ -73,3 +73,23 @@ def test_table_is_owned_by_queue_owner(db: dict[str, psycopg.Connection[Any]]) -
         .fetchone()
     )
     assert row == ("queue_owner",)
+
+
+def test_catalog_reads_active_rows_and_skips_retired(
+    db: dict[str, psycopg.Connection[Any]], connect_as: Callable[..., psycopg.Connection[Any]]
+) -> None:
+    from peyto.plugins.catalog import PluginCatalog
+
+    other = f"registry.example.com/peyto/models@sha256:{'b' * 64}"
+    capabilities = (
+        '{"requires_fit": true, "global_model": false, "past_covariates": false,'
+        ' "future_covariates": false, "static_covariates": false, "output": "point"}'
+    )
+    for ref in (REF, other):
+        db["api"].execute(INSERT.replace("'{}', '{}'", f"'{capabilities}', '{{}}'"), (ref,))
+    db["api"].execute("UPDATE core.model_images SET retired_at = now() WHERE ref = %s", (other,))
+    catalog = PluginCatalog(lambda: connect_as("inf_role"))
+    assert [str(i.image) for i in catalog.images()] == [REF]
+    assert catalog.image(other) is None
+    found = catalog.image(REF)
+    assert found is not None and found.capabilities.output == "point"
