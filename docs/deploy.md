@@ -431,6 +431,11 @@ Four examples sit in `deploy/examples/`.
 | `cloud-keychain.peyto.deploy.yaml` | `compose-cloud` | The same rehearsal with every secret in the OS keychain (Secrets on your machine). |
 | `aws.peyto.deploy.yaml` | `aws` | AWS on ECS Fargate, rendered to OpenTofu variables (see [deploy-aws.md](deploy-aws.md)). |
 
+Azure and GCP are planned targets. The file accepts `target: azure` and `target: gcp` and
+validates them, but `peyto-deploy render` and `check` stop with a message that the target has no
+renderer yet. See [deploy/azure/README.md](../deploy/azure/README.md) and
+[deploy/gcp/README.md](../deploy/gcp/README.md).
+
 A developer's own file, `peyto.deploy.yaml` at the repository root, is git-ignored.
 
 ```bash
@@ -470,7 +475,7 @@ off, so the command names `.env` first and `peyto.env` second, and the rendered 
 |---|---|
 | `version` | Always `1`. |
 | `name` | Lowercase letters, digits and hyphens. It becomes the compose project name and the secret namespace. |
-| `target` | `compose`, `compose-cloud` or `aws`. |
+| `target` | `compose`, `compose-cloud` or `aws`; `azure` and `gcp` are planned. |
 | `image` | `tag` of the peyto image (default `local`), `mlflow_tag`, and for aws a `repository`. |
 | `secrets` | `store` (`none` for compose, `file` or `keychain` for compose-cloud, `aws` for aws), `dir` for the file store, and optional `namespace` and `prefix`. |
 | `services` | Per unit `replicas` (and on aws `cpu` and `memory`); `worker_exp` and `worker_inf` also have `drain_seconds` (default 90); `serve` also has `enabled` and `specs`; `scheduler` is `builtin`, `prefect` or `off`. |
