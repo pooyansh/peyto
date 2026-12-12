@@ -47,6 +47,8 @@ from peyto.serve.models import (
 )
 from peyto.serve.requests_log import RequestLog, RequestRecord, postgres_request_log
 from peyto.serve.settings import ServeSettings
+from peyto.serve.target import TargetError
+from peyto.timegrid import to_utc
 
 __all__ = ["create_app", "main"]
 
@@ -73,6 +75,17 @@ class ForecastBody(BaseModel):
     )
     model_version: Annotated[int, Field(ge=1)] | None = None
     allow_stale: bool = False
+    target: AwareDatetime | None = Field(
+        default=None,
+        description="Answer only the grid period that contains this time (timezone required).",
+    )
+
+
+class TargetPeriodOut(BaseModel):
+    """The grid period a ``target`` fell in."""
+
+    start: AwareDatetime
+    end: AwareDatetime
 
 
 class ForecastRowOut(BaseModel):
@@ -97,6 +110,13 @@ class ForecastOut(BaseModel):
     rows: list[ForecastRowOut]
 
 
+class TargetForecastOut(ForecastOut):
+    """The response to a request with ``target``: the rows of one period, plus which period."""
+
+    target_period: TargetPeriodOut
+    h: int
+
+
 class FeaturesOut(BaseModel):
     """``GET /v1/online/features`` response: the stored window of one series."""
 
@@ -117,16 +137,20 @@ def get_clock(request: Request) -> Clock:
     return clock
 
 
-def _out(result: OnlineForecast) -> ForecastOut:
-    return ForecastOut(
-        spec=result.spec,
-        spec_version=result.spec_version,
-        model_version=result.model_version,
-        origin=result.origin,
-        as_of=result.as_of,
-        stale=result.stale,
-        rows=[ForecastRowOut(**vars(r)) for r in result.rows],
-    )
+def _out(result: OnlineForecast) -> ForecastOut | TargetForecastOut:
+    common: dict[str, Any] = {
+        "spec": result.spec,
+        "spec_version": result.spec_version,
+        "model_version": result.model_version,
+        "origin": result.origin,
+        "as_of": result.as_of,
+        "stale": result.stale,
+        "rows": [ForecastRowOut(**vars(r)) for r in result.rows],
+    }
+    if result.target_period is None or result.h is None:
+        return ForecastOut(**common)
+    period = TargetPeriodOut(start=result.target_period.start, end=result.target_period.end)
+    return TargetForecastOut(**common, target_period=period, h=result.h)
 
 
 def _check_served(settings: ServeSettings, cache: ModelCache, name: str) -> None:
@@ -175,14 +199,14 @@ def _log(request_log: RequestLog, record: RequestRecord) -> None:
 router = APIRouter(prefix=PREFIX)
 
 
-@router.post("/forecast", response_model=ForecastOut)
+@router.post("/forecast", response_model=TargetForecastOut | ForecastOut)
 def post_forecast(
     body: ForecastBody,
     request: Request,
     background: BackgroundTasks,
     principal: Principal = Depends(require_role(VIEWER, resolver=get_principal)),
     clock: Clock = Depends(get_clock),
-) -> ForecastOut:
+) -> ForecastOut | TargetForecastOut:
     """Forecast the series at the newest complete origin with the champion (or a loaded version)."""
     if body.model_version is not None:
         require_any(principal, (MODELER,))
@@ -205,10 +229,18 @@ def post_forecast(
                 series=series,
                 now=clock(),
                 allow_stale=body.allow_stale,
+                target=body.target,
             )
     except OnlineStale as exc:
         detail = {"message": str(exc), "origin": exc.origin.isoformat(), "stale": list(exc.stale)}
         raise HTTPException(status_code=409, detail=detail) from exc
+    except TargetError as exc:
+        problem = {
+            "message": str(exc),
+            "reason": exc.reason,
+            "boundary": None if exc.boundary is None else to_utc(exc.boundary).isoformat(),
+        }
+        raise HTTPException(status_code=422, detail=problem) from exc
     except SanityFailed as exc:
         _LOG.error("online forecast refused: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -219,6 +251,7 @@ def post_forecast(
         model_version=result.model_version,
         series=series,
         response=out.model_dump(mode="json"),
+        target=body.target,
     )
     background.add_task(_log, _state(request, "request_log"), record)
     return out

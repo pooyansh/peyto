@@ -165,7 +165,8 @@ def test_rotation_gives_the_new_key_the_lifetime_of_the_newest_active_key(
     new = capsys.readouterr().out.strip()
     when = _expires_at(db, new)
     assert when is not None
-    assert timedelta(days=29) < when - datetime.now(UTC) <= timedelta(days=30)
+    # one minute of slack: the database clock can run slightly ahead of the host clock
+    assert timedelta(days=29) < when - datetime.now(UTC) <= timedelta(days=30, minutes=1)
 
 
 def test_rotation_expires_in_overrides_the_inherited_lifetime(

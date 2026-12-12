@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -143,6 +143,26 @@ def test_serve_reads_forecasts_and_logs_online_requests(
             " VALUES ('s1', %s, %s, 1, 1, 'a', %s, 1, 0.0, 0.0, 0.0, 0.0)",
             (ORIGIN, uuid4(), ORIGIN + timedelta(hours=1)),
         )
+
+
+def test_serve_logs_the_target_in_its_own_column_and_keeps_the_response_as_sent(
+    db: Db, serve: psycopg.Connection[Any]
+) -> None:
+    target = datetime(2026, 12, 1, 7, 14, tzinfo=timezone(timedelta(hours=-5)))
+    serve.execute(
+        "INSERT INTO forecast.online_requests"
+        " (spec, origin, model_version, series_ids, response, target)"
+        " VALUES ('s_t', %s, 1, %s, %s::jsonb, %s)",
+        (ORIGIN, ["a"], '{"h": 2}', target.astimezone(UTC)),
+    )
+    row = (
+        db["super"]
+        .execute("SELECT response, target FROM forecast.online_requests WHERE spec = 's_t'")
+        .fetchone()
+    )
+    assert row == ({"h": 2}, datetime(2026, 12, 1, 12, 14, tzinfo=UTC))
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        serve.execute("SELECT target FROM forecast.online_requests")
 
 
 def test_inf_staging_grant_path(db: Db, insert_job: Callable[..., UUID], spec_s1: None) -> None:

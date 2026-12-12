@@ -21,7 +21,8 @@ from peyto.features.online import (
     newest_at,
 )
 from peyto.serve.models import LoadedModel, ServedSpec
-from peyto.timegrid import last_complete, to_utc
+from peyto.serve.target import resolve_target
+from peyto.timegrid import Period, last_complete, target_periods, to_utc
 from peyto.worker.inputs import forecast_inputs
 from peyto.worker.output import sanity_check
 
@@ -86,6 +87,8 @@ class OnlineForecast:
         as_of: The request's clock reading.
         stale: True when the answering origin is earlier than the clock's origin.
         rows: Forecast rows ordered by series then ds.
+        target_period: The period that contains the requested target time, if one was asked for.
+        h: The lag of ``target_period``; ``rows`` then hold only that lag.
     """
 
     spec: str
@@ -95,6 +98,8 @@ class OnlineForecast:
     as_of: datetime
     stale: bool
     rows: tuple[ForecastRow, ...]
+    target_period: Period | None = None
+    h: int | None = None
 
 
 def _rows(table: pa.Table, quantiles: Sequence[float]) -> tuple[ForecastRow, ...]:
@@ -110,6 +115,26 @@ def _rows(table: pa.Table, quantiles: Sequence[float]) -> tuple[ForecastRow, ...
         )
         for i in range(table.num_rows)
     )
+
+
+def _target_rows(
+    rows: tuple[ForecastRow, ...], series: Sequence[str], period: Period
+) -> tuple[ForecastRow, ...]:
+    """The rows at the period's start, chosen by time, not by the model's numbering of ``h``.
+
+    Raises:
+        SanityFailed: If the model gave anything but exactly one row per requested series there.
+    """
+    picked = tuple(r for r in rows if r.ds == period.start)
+    got = sorted(r.series_id for r in picked)
+    if got != sorted(set(series)):
+        raise SanityFailed(
+            [
+                f"target period {period.start.isoformat()}: expected one row per requested "
+                f"series ({len(set(series))}), the model gave {len(picked)}"
+            ]
+        )
+    return picked
 
 
 def _answer_origin(
@@ -155,6 +180,7 @@ def online_forecast(
     series: Sequence[str],
     now: datetime,
     allow_stale: bool = False,
+    target: datetime | None = None,
 ) -> OnlineForecast:
     """Forecast ``series`` at the newest complete origin with one loaded model version.
 
@@ -165,8 +191,12 @@ def online_forecast(
         series: Distinct, non-empty series ids.
         now: The request time (the clock); the origin is the last complete period at ``now``.
         allow_stale: Answer from the window's own origin when history ends before the origin.
+        target: Answer only the period that contains this aware time. It is resolved as soon as
+            the answering origin is known (after the online window read, which ``allow_stale``
+            needs to pick the origin) and before the history is built or the model runs.
 
     Raises:
+        TargetError: If ``target`` is not in a forecastable period.
         OnlineStale: If history is stale and ``allow_stale`` is off (or cannot be honoured).
         SanityFailed: If the model output fails the sanity check.
     """
@@ -174,6 +204,10 @@ def online_forecast(
     origin = last_complete(grid, now, spec.time.data_lag).start
     windows = online.raw_windows(series)
     used = _answer_origin(windows, series, origin, allow_stale)
+    chosen: tuple[Period, int] | None = None
+    if target is not None:
+        targets = target_periods(grid, used, spec.horizon.steps, spec.horizon.gap)
+        chosen = resolve_target(grid, used, targets, target, gap=spec.horizon.gap)
     try:
         history = history_from_windows(windows, spec, served.grid, used)
     except StaleHistory as exc:
@@ -184,6 +218,9 @@ def online_forecast(
     problems = sanity_check(output, n_series=len(set(series)), horizon=steps)
     if problems:
         raise SanityFailed(problems)
+    rows = _rows(output.table, output.quantiles)
+    if chosen is not None:
+        rows = _target_rows(rows, series, chosen[0])
     return OnlineForecast(
         spec=spec.metadata.name,
         spec_version=served.version,
@@ -191,5 +228,7 @@ def online_forecast(
         origin=used,
         as_of=to_utc(now),
         stale=used < origin,
-        rows=_rows(output.table, output.quantiles),
+        rows=rows,
+        target_period=None if chosen is None else chosen[0],
+        h=None if chosen is None else chosen[1],
     )
