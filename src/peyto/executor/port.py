@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from peyto.runner.ops import Workspace
 
 __all__ = [
+    "DEFAULT_PROFILE",
     "WALL_GRACE_SECONDS",
     "Detached",
     "Executor",
