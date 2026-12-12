@@ -24,6 +24,7 @@ from peyto.specs.model import ForecastSpec
 from peyto.specs.store import config_hash, content_hash
 from peyto.timegrid import TimeGrid
 from peyto.worker import modelops
+from peyto.worker.backtest_core import PASS_THROUGH
 from peyto.worker.context import WorkerContext
 from peyto.worker.inputs import build_inputs, payload_window, window_label
 from peyto.worker.specs import load_job_spec, plugin_class
@@ -172,6 +173,8 @@ def _fit(
                 ctx, conn, lease, keeper, spec, inputs, choice.parent_version, budget
             )
             return fitted, choice
+        except PASS_THROUGH:
+            raise
         except Exception as exc:
             # Never silent: the reason is tagged on the version (RET-3).
             log.exception("incremental fit failed, retrying as full")

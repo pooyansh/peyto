@@ -10,9 +10,12 @@ from uuid import UUID
 
 import pytest
 
+from peyto.executor.port import Detached, ExecutorUnavailable, ImageUnavailable
 from peyto.executor.subprocess import SubprocessExecutor
-from peyto.jobqueue.client import Job, Lease
+from peyto.jobqueue.client import Job, Lease, LeaseLost
+from peyto.plugins.seasonal_naive import SeasonalNaive
 from peyto.registry.port import RegistrationManifest
+from peyto.retrain import StrategyChoice
 from peyto.specs.model import ForecastSpec
 from peyto.testing import default_grid, make_inputs
 from peyto.worker import modelops
@@ -164,3 +167,42 @@ def test_train_registers_the_environment_a_file_based_fit_recorded(
     assert any(r.startswith("pyarrow==") for r in manifest.requirements)
     assert not Path(model_dir).exists()  # the run's files are released after registering
     assert FakeQueue.finished == [("SUCCEEDED", None)]
+
+
+@pytest.mark.parametrize(
+    "error", [LeaseLost("x"), Detached("x"), ExecutorUnavailable("x"), ImageUnavailable("x")]
+)
+def test_incremental_job_level_errors_do_not_fall_back_to_full(
+    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(train, "_fit_incremental", boom)
+    ctx = _ctx(harness["tmp"], harness["registry"])
+    choice = StrategyChoice("incremental", 1, None)
+    inputs = make_inputs(n_series=1, n_periods=20)
+    with pytest.raises(type(error)):
+        train._fit(
+            ctx, MagicMock(), _lease(), MagicMock(), _spec(), SeasonalNaive, inputs, choice, {}
+        )
+    assert harness["fits"] == []
+
+
+def test_incremental_plugin_failure_still_falls_back_to_full(
+    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("diverged")
+
+    monkeypatch.setattr(train, "_fit_incremental", boom)
+    ctx = _ctx(harness["tmp"], harness["registry"])
+    inputs = make_inputs(n_series=1, n_periods=20)
+    _fitted, choice = train._fit(
+        ctx, MagicMock(), _lease(), MagicMock(), _spec(), SeasonalNaive,
+        inputs, StrategyChoice("incremental", 1, None), {},
+    )  # fmt: skip
+    assert (
+        choice.strategy == "full" and choice.fallback_reason == "incremental_failed: RuntimeError"
+    )
+    assert len(harness["fits"]) == 1

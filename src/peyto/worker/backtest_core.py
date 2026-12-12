@@ -27,6 +27,7 @@ from peyto.worker.specs import build_plugin, fit_model
 
 __all__ = [
     "BENCHMARK_PLUGIN",
+    "PASS_THROUGH",
     "BacktestResult",
     "Champion",
     "FoldRunner",
@@ -46,7 +47,7 @@ FoldRunner = Callable[[ModelRef, pa.Table, tuple[Fold, ...], Role], list[pa.Tabl
 """Runs one model over every fold of a backtest and returns one forecast table per fold."""
 
 # Not a champion's own failure: the job has to know (lease lost, detached, executor trouble).
-_PASS_THROUGH = (LeaseLost, Detached, ExecutorUnavailable, ImageUnavailable)
+PASS_THROUGH = (LeaseLost, Detached, ExecutorUnavailable, ImageUnavailable)
 
 
 @dataclass(frozen=True)
@@ -263,7 +264,7 @@ def _walk_with_runner(
         )
         try:
             forecasts["champion"] = fold_runner(ref, history, tuple(folds), "champion")
-        except _PASS_THROUGH:
+        except PASS_THROUGH:
             raise
         except Exception as exc:
             # An incompatible champion must not block the candidate's backtest.
