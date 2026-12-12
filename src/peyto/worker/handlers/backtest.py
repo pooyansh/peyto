@@ -10,6 +10,7 @@ import psycopg
 import pyarrow as pa
 from psycopg.types.json import Jsonb
 
+from peyto.executor.port import ImageUnavailable
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.placement import resolve_version
@@ -115,7 +116,9 @@ def _load_champion(ctx: WorkerContext, spec: ForecastSpec) -> tuple[Champion | N
             cls=plugins.get(placement.plugin) if placement.image is None else None,
             with_artifact=False,
         )
-    except (PluginNotInstalled, VersionNotFound) as exc:
+        if ref.image is not None:
+            ctx.executor.check_image(ref.image)  # a worker that cannot run it skips the champion
+    except (PluginNotInstalled, VersionNotFound, ImageUnavailable) as exc:
         log.warning("champion v%s skipped: %s", version, exc)
         return None, str(exc)
     return Champion(version, ref.cls, ref.params, ref), None

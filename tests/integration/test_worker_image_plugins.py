@@ -316,3 +316,28 @@ def test_incremental_is_not_continued_from_an_inprocess_parent_when_the_fit_is_p
     tags = _tags(env, 2)
     assert tags["fallback_reason"] == "parent_placement_differs"
     assert tags["model_image"] == IMAGE_REF
+
+
+def test_a_champion_in_an_image_this_worker_cannot_run_is_skipped_not_fatal(
+    env: ImageEnv,
+) -> None:
+    from peyto.executor.subprocess import SubprocessExecutor
+
+    env.hide_plugin = False  # the candidate runs in-process
+    env.executor = SubprocessExecutor()  # refuses images
+    _register_image_version(env, champion=True)
+    backtest = env.job(kind="backtest", queue="experiment")
+    assert env.run("experiment", "exp_role")
+    assert env.row(backtest)["state"] == "SUCCEEDED", env.row(backtest)["error"]
+    row = (
+        env.db["super"]
+        .execute("SELECT champion_version FROM forecast.backtests WHERE job_id = %s", (backtest,))
+        .fetchone()
+    )
+    assert row == (None,)
+    manifest = (
+        env.db["super"]
+        .execute("SELECT manifest FROM core.runs WHERE job_id = %s", (backtest,))
+        .fetchone()
+    )
+    assert manifest is not None and "no container executor" in manifest[0]["champion_skipped"]
