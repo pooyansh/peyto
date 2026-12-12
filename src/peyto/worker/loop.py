@@ -10,7 +10,7 @@ from typing import Any
 
 import psycopg
 
-from peyto.executor.port import ExecutorUnavailable, ImageUnavailable, RunFailed
+from peyto.executor.port import Detached, ExecutorUnavailable, ImageUnavailable, RunFailed
 from peyto.jobqueue.client import Job, Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.worker import handlers
@@ -113,6 +113,8 @@ def _process(
         _dispatch(ctx, conn, lease, keeper, ctx.lineage.failures - failed_before)
     except LeaseLost:
         log.warning("lease lost: job=%s attempt=%s", lease.job.id, lease.attempt)
+    except Detached:
+        log.warning("detached, run left running: job=%s attempt=%s", lease.job.id, lease.attempt)
     except ExecutorUnavailable as exc:
         log.warning("executor unavailable, deferring: job=%s: %s", lease.job.id, exc)
         _defer_for_executor(ctx, conn, lease, exc)

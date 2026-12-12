@@ -137,3 +137,14 @@ def test_defer_deadline_falls_back_to_the_claim_time_without_created_at(
     queue.lease = Lease(Job(**{**lease.job.__dict__, "created_at": None}), "w1", 1, lease.as_of)
     _process(monkeypatch, ExecutorUnavailable("down"))
     assert queue.deferred[0]["deadline"] == lease.as_of + timedelta(hours=24)
+
+
+def test_detached_is_a_plain_warning_not_a_failure(
+    queue: type[Queue], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from peyto.executor.port import Detached
+
+    _process(monkeypatch, Detached("left run running"))
+    assert queue.finished == [] and queue.deferred == []
+    assert not any(r.exc_info for r in caplog.records)
+    assert any("detached" in r.getMessage() for r in caplog.records)
