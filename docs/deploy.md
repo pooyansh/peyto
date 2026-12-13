@@ -36,7 +36,7 @@ Cloud rehearsal) or change a mapping yourself and accept that the service is the
 
 `mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
 and `boto3`), so nothing is installed when the container starts, in either stack. Keep its
-`MLFLOW_VERSION` equal to the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
+`MLFLOW_VERSION` equal to the version in `uv.lock`. The image runs as uid 10001 and its base is pinned by digest. A dev `mlartifacts` volume created by an older, root-run image stays root-owned: remove it or `chown 10001` it once. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
 MLflow's `/health`) that use the image's own Python, and the services that need MLflow or the API
 wait for them to be healthy. `serve` restarts at most five times on failure, so a missing
 `PEYTO_SERVE_SPECS` does not loop forever. Nothing in the peyto apps checks the `Host` header; only
