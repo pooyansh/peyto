@@ -166,6 +166,7 @@ markers = [
     "integration: needs Docker (Postgres)",
     "compose: needs a running peyto-smoke compose stack (docs/deploy.md)",
     "docker_build: builds and pushes images; runs only with PEYTO_TEST_DOCKER_BUILD=1",
+    "docker_executor: runs model containers; runs only with PEYTO_TEST_DOCKER_EXECUTOR=1",
 ]
 addopts = "-ra -m 'not compose'"
 # Starlette's TestClient prefers the brand-new httpx2 fork; the established httpx works and is used.

@@ -55,14 +55,21 @@ def _mountable_docker_socket() -> None:
         os.environ["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
 
 
+OPT_IN = {
+    "docker_build": ("PEYTO_TEST_DOCKER_BUILD", "build and push images"),
+    "docker_executor": ("PEYTO_TEST_DOCKER_EXECUTOR", "run model containers"),
+}
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Image builds are slow and push to a registry: opt in with PEYTO_TEST_DOCKER_BUILD=1."""
-    if os.environ.get("PEYTO_TEST_DOCKER_BUILD") == "1":
-        return
-    skip = pytest.mark.skip(reason="set PEYTO_TEST_DOCKER_BUILD=1 to build and push images")
-    for item in items:
-        if "docker_build" in item.keywords:
-            item.add_marker(skip)
+    """Image builds and model containers are slow: opt in with the variable of their marker."""
+    for marker, (variable, what) in OPT_IN.items():
+        if os.environ.get(variable) == "1":
+            continue
+        skip = pytest.mark.skip(reason=f"set {variable}=1 to {what}")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 @pytest.fixture(scope="session", autouse=True)
