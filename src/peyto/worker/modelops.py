@@ -40,7 +40,13 @@ from peyto.executor.port import (
     RunHandle,
     wait_for,
 )
-from peyto.executor.rundir import materialize, new_launch_id, run_dir_for, stage_inputs
+from peyto.executor.rundir import (
+    materialize,
+    new_launch_id,
+    run_dir_for,
+    runs_root_for,
+    stage_inputs,
+)
 from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.placement import Placement
@@ -473,8 +479,9 @@ def _run_files(
     profile = ref.profile
     if ref.image is not None:
         executor.check_image(ref.image)
+    root = runs_root_for(executor, ctx.runs_root, ref.image)  # per image on ECS
     staged = stage_inputs(
-        ctx.runs_root, history=history, future=future, static=static, artifact=ref.artifact
+        root, history=history, future=future, static=static, artifact=ref.artifact
     )
     key = compute_run_key(
         lease.job.id, request.role, _fingerprint(request, staged.fingerprint, ref.image, profile)
@@ -485,12 +492,12 @@ def _run_files(
         queue = lease.job.queue
         _takeover(executor, previous, key, request.role, queue)
         adopted = _try_adopt(executor, previous, key, queue)
-        run_dir = run_dir_for(ctx.runs_root, key)
+        run_dir = run_dir_for(root, key)
         reuse = () if adopted else _reusable(previous, key, run_dir)
         request = replace(request, run_key=key, wall_seconds=profile.wall_seconds, reuse=reuse)
         launch_id = new_launch_id()
         if adopted is None:
-            run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+            run_dir = materialize(staged, root, request, launch_id)
         else:
             shutil.rmtree(staged.root, ignore_errors=True)  # the earlier run's inputs stand
     except BaseException:

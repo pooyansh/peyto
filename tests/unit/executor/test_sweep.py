@@ -153,3 +153,16 @@ def test_one_bad_round_does_not_end_the_sweeper_thread() -> None:
     thread = sweep.run_sweeper(ctx, stop, interval=0.01)
     thread.join(5)
     assert len(calls) == 2 and not thread.is_alive()  # it ended only because ``stop`` was set
+
+
+def test_retention_reaches_run_dirs_inside_a_per_image_directory(tmp_path: Path) -> None:
+    old = (NOW - timedelta(hours=48)).timestamp()
+    image_dir = tmp_path / ("c" * 12)
+    image_dir.mkdir()
+    for key in (A, B):
+        directory = image_dir / key
+        directory.mkdir()
+        os.utime(directory, (old, old))
+    _, report = _sweep([], [A], tmp_path)
+    assert report.removed_dirs == [B]
+    assert (image_dir / A).exists() and not (image_dir / B).exists()
