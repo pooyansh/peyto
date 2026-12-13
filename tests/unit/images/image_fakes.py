@@ -115,8 +115,15 @@ class FakeCatalog:
         assert request.headers["X-API-Key"] == "k"
         if request.method == "GET":
             plugin = request.url.params.get("plugin")
+            everything = request.url.params.get("include_retired") == "true"
             return httpx.Response(
-                200, json=[r for r in self.rows if plugin is None or r["plugin"] == plugin]
+                200,
+                json=[
+                    r
+                    for r in self.rows
+                    if (plugin is None or r["plugin"] == plugin)
+                    and (everything or not r.get("retired_at"))
+                ],
             )
         body = json.loads(request.content)
         self.posted.append(body)

@@ -22,12 +22,13 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from peyto.registry.depcheck import PLATFORM_DIST, plugin_distributions
+from peyto.registry.depcheck import PLATFORM_DIST
 
 __all__ = [
     "LocalDist",
     "Lock",
     "LockError",
+    "TargetEnv",
     "check_peyto_compat",
     "image_tag",
     "lock_hash",
@@ -37,6 +38,7 @@ __all__ = [
 
 _TAG_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _HASH_CHARS = 12
+DEFAULT_PYTHON = "3.12.0"
 
 
 class LockError(ValueError):
@@ -71,6 +73,79 @@ class Lock:
 
     lines: tuple[str, ...]
     local_dists: tuple[LocalDist, ...]
+
+
+@dataclass(frozen=True)
+class TargetEnv:
+    """The environment of the image a lock is for, used to judge requirement markers.
+
+    Attributes:
+        python_full_version: The base image's Python, for example ``3.12.8``.
+        platform_machine: The image's CPU architecture as Python reports it on Linux.
+    """
+
+    python_full_version: str = DEFAULT_PYTHON
+    platform_machine: str = "x86_64"
+
+    def markers(self) -> dict[str, str]:
+        """The marker environment of a Linux image."""
+        major_minor = ".".join(self.python_full_version.split(".")[:2])
+        return {
+            "sys_platform": "linux",
+            "platform_system": "Linux",
+            "os_name": "posix",
+            "platform_machine": self.platform_machine,
+            "python_version": major_minor,
+            "python_full_version": self.python_full_version,
+            "implementation_name": "cpython",
+            "platform_python_implementation": "CPython",
+        }
+
+
+def _applicable(dist_name: str, extras: frozenset[str], env: dict[str, str]) -> list[Requirement]:
+    """Requirements of an installed distribution that apply in ``env`` with ``extras`` requested."""
+    try:
+        lines = importlib.metadata.requires(dist_name) or []
+    except importlib.metadata.PackageNotFoundError:
+        return []
+    active = ("", *sorted(extras))
+    found: list[Requirement] = []
+    for line in lines:
+        try:
+            req = Requirement(line)
+        except InvalidRequirement:
+            continue
+        if req.marker is None or any(req.marker.evaluate({**env, "extra": e}) for e in active):
+            found.append(req)
+    return found
+
+
+def _closure(roots: list[Requirement], env: dict[str, str]) -> set[str]:
+    """Canonical names of ``roots`` and what they require for the target.
+
+    Raises:
+        LockError: If something the target needs is not installed here, so it cannot be pinned.
+    """
+    found: set[str] = set()
+    seen: set[tuple[str, frozenset[str]]] = set()
+    pending = [(r.name, frozenset(canonicalize_name(e) for e in r.extras)) for r in roots]
+    while pending:
+        raw, extras = pending.pop()
+        name = canonicalize_name(raw)
+        if (name, extras) in seen:
+            continue
+        seen.add((name, extras))
+        try:
+            importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            raise LockError(
+                f"{name} is needed in the image but is not installed here, so it cannot be "
+                "pinned; install it in this environment"
+            ) from None
+        found.add(name)
+        for req in _applicable(name, extras, env):
+            pending.append((req.name, frozenset(canonicalize_name(e) for e in req.extras)))
+    return found
 
 
 def plugin_owner(plugin_cls: type[Any]) -> str | None:
@@ -108,16 +183,23 @@ def _local_source(name: str, dist: importlib.metadata.Distribution) -> LocalDist
     return LocalDist(name, dist.version, Path(unquote(parsed.path)), editable)
 
 
-def plugin_lock(plugin_cls: type[Any]) -> Lock:
-    """The lock of ``plugin_cls`` as installed in this environment.
+def plugin_lock(plugin_cls: type[Any], target: TargetEnv | None = None) -> Lock:
+    """The lock of ``plugin_cls`` as installed in this environment, for the image ``target``.
+
+    Requirement markers are judged for the Linux image (not this machine), so a dependency that
+    only this operating system needs is left out.
 
     Raises:
         LockError: If a distribution was installed from a source the build cannot reproduce.
     """
     if _is_platform_module(plugin_cls):
         return Lock((), ())  # the base image already has it
-    names = set(plugin_distributions(plugin_cls))
+    env = (target or TargetEnv()).markers()
     owner = plugin_owner(plugin_cls)
+    seeds: list[Requirement] = []
+    if owner is not None:
+        seeds = _applicable(owner, frozenset(), env)
+    names = _closure(seeds, env)
     if owner is not None:
         names.add(owner)
     lines: list[str] = []

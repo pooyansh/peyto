@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import platform as host_platform
 import re
 import tempfile
 from collections.abc import Callable, Mapping
@@ -24,7 +25,14 @@ from peyto.contracts import Forecaster
 from peyto.executor.port import ImageRef
 from peyto.images.api import CatalogClient, CatalogError
 from peyto.images.context import ContextError, write_context
-from peyto.images.lock import LockError, check_peyto_compat, image_tag, lock_hash, plugin_lock
+from peyto.images.lock import (
+    LockError,
+    TargetEnv,
+    check_peyto_compat,
+    image_tag,
+    lock_hash,
+    plugin_lock,
+)
 from peyto.images.lock import plugin_owner as owner_of
 from peyto.images.process import Runner
 from peyto.images.sandbox import sandbox_command
@@ -36,6 +44,17 @@ __all__ = ["BuildError", "BuildOptions", "BuiltImage", "build_base", "build_imag
 BUILTIN_PROBE = "seasonal_naive"  # a plugin every base image has, to read the base's own facts
 DIGEST_KEY = "containerimage.digest"
 LOG_TAIL_CHARS = 1500
+_REQUIRED_DESCRIPTION = (
+    "name",
+    "version",
+    "contract",
+    "capabilities",
+    "params_schema",
+    "retrain_strategies",
+    "python",
+    "peyto_version",
+)
+_MACHINES = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
 _MINOR = re.compile(r"^(\d+\.\d+)")
 Log = Callable[[str], None]
 
@@ -132,6 +151,9 @@ def _conformance(run: Runner, image: ImageRef, plugin: str) -> dict[str, Any]:
 
 
 def _check_description(description: Mapping[str, Any], plugin: str, version: str) -> None:
+    missing = [k for k in _REQUIRED_DESCRIPTION if k not in description]
+    if missing:
+        raise BuildError(f"the image's describe lacks {', '.join(missing)}")
     if description.get("name") != plugin or description.get("version") != version:
         raise BuildError(
             f"the image describes {description.get('name')} {description.get('version')}, "
@@ -168,10 +190,41 @@ def _row(
     }
 
 
-def _existing(catalog: CatalogClient, plugin: str, hash_hex: str) -> Mapping[str, Any] | None:
-    for row in catalog.list_images(plugin):
-        if row.get("lock_hash") == hash_hex:
-            return row
+def _target(base_facts: Mapping[str, Any], platform: str | None) -> TargetEnv:
+    """The environment of the image, for judging requirement markers."""
+    wanted = platform.rsplit("/", 1)[-1] if platform else host_platform.machine().lower()
+    return TargetEnv(
+        python_full_version=str(base_facts.get("python", TargetEnv().python_full_version)),
+        platform_machine=_MACHINES.get(wanted, wanted),
+    )
+
+
+def _existing(
+    catalog: CatalogClient, options: BuildOptions, version: str, hash_hex: str
+) -> Mapping[str, Any] | None:
+    """The recorded image to reuse, or None to build.
+
+    Raises:
+        BuildError: If this lock was already built into this repository but the row cannot be
+            reused (it was retired, or it was recorded with failed conformance and this build
+            does not accept that). A rebuild would produce the same digest and be refused.
+    """
+    for row in catalog.list_images(options.plugin, include_retired=True):
+        if row.get("lock_hash") != hash_hex or row.get("repository") != options.repository:
+            continue
+        if row.get("plugin_version") != version:
+            continue
+        if row.get("retired_at"):
+            raise BuildError(
+                f"image {row['ref']} with this lock was retired; recording it again is not "
+                "supported, so change the base image or the plugin version"
+            )
+        if row.get("conformance") != "passed" and not options.allow_failing_conformance:
+            raise BuildError(
+                f"image {row['ref']} with this lock was recorded with failed conformance; "
+                "fix the plugin and bump its version, or pass --allow-failing-conformance"
+            )
+        return row
     return None
 
 
@@ -203,8 +256,8 @@ def build_image(
     if cls is None:
         raise BuildError(f"plugin {options.plugin!r} is not installed in this environment")
     try:
-        lock = plugin_lock(cls)
         base_facts = _describe(run, options.base, BUILTIN_PROBE, "describe of the base image")
+        lock = plugin_lock(cls, _target(base_facts, options.platform))
         owner = owner_of(cls)
         if owner is not None:
             check_peyto_compat(owner, str(base_facts["peyto_version"]))
@@ -214,7 +267,7 @@ def build_image(
     hash_hex = lock_hash(lock, python[1] if python else "unknown", options.base.digest)
     tag = image_tag(cls.name, cls.version, hash_hex)
     try:
-        known = _existing(catalog, options.plugin, hash_hex)
+        known = _existing(catalog, options, cls.version, hash_hex)
     except CatalogError as exc:
         raise BuildError(str(exc)) from exc
     if known is not None:

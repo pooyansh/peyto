@@ -236,3 +236,65 @@ def test_base_build_builds_the_wheel_then_pushes_the_base(
     assert f"{REPOSITORY}:base-0.1.0-c1" in seen[1]
     assert str(project / "deploy" / "model-base" / "Dockerfile") in seen[1]
     assert capsys.readouterr().out.strip() == f"{REPOSITORY}@{BUILT_DIGEST}"
+
+
+def test_a_row_recorded_with_failed_conformance_is_not_a_good_build(
+    key_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    catalog = FakeCatalog()
+    assert (
+        _build(FakeDocker(conformance_ok=False), catalog, key_file, "--allow-failing-conformance")
+        == 0
+    )
+    docker = FakeDocker()
+
+    code = _build(docker, catalog, key_file)
+
+    assert code == 1
+    assert "failed conformance" in capsys.readouterr().err
+    assert "buildx" not in docker.calls
+    assert _build(FakeDocker(), catalog, key_file, "--allow-failing-conformance") == 0
+
+
+def test_a_build_for_another_repository_is_not_skipped(key_file: Path) -> None:
+    catalog = FakeCatalog()
+    _build(FakeDocker(), catalog, key_file)
+    docker = FakeDocker()
+
+    code = _build(docker, catalog, key_file, repository="other.example.com/peyto/models")
+
+    assert code == 0 and "buildx" in docker.calls
+    assert catalog.posted[-1]["repository"] == "other.example.com/peyto/models"
+
+
+def test_a_retired_image_with_the_same_lock_fails_early(
+    key_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    catalog = FakeCatalog()
+    _build(FakeDocker(), catalog, key_file)
+    catalog.rows[0]["retired_at"] = "2026-12-12T00:00:00Z"
+    docker = FakeDocker()
+
+    code = _build(docker, catalog, key_file)
+
+    assert code == 1
+    assert "retired" in capsys.readouterr().err
+    assert "buildx" not in docker.calls
+
+
+def test_a_describe_missing_a_key_fails_before_anything_is_recorded(
+    key_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.runner import ops
+
+    real = ops.describe
+    monkeypatch.setattr(
+        ops, "describe", lambda n, p: {k: v for k, v in real(n, p).items() if k != "params_schema"}
+    )
+    catalog = FakeCatalog()
+
+    code = _build(FakeDocker(), catalog, key_file)
+
+    assert code == 1
+    assert catalog.posted == []
+    assert "params_schema" in capsys.readouterr().err

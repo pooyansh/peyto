@@ -93,3 +93,10 @@ def test_describe_always_names_plugin() -> None:
 def test_unsafe_plugin_names_are_refused(plugin: str) -> None:
     with pytest.raises(ContextError, match="plugin name"):
         render_dockerfile(BASE, plugin)
+
+
+def test_wheel_version_must_equal_the_lock_pin(tmp_path: Path) -> None:
+    lock = Lock(("plug==9.9.9",), (LocalDist("plug", "9.9.9", tmp_path, True),))
+
+    with pytest.raises(ContextError, match=r"plug.*1\.0\.0.*9\.9\.9"):
+        write_context(tmp_path / "ctx", base=BASE, plugin="p", lock=lock, run=_FakeBuilder())

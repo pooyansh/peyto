@@ -11,6 +11,7 @@ import pytest
 from peyto.images.lock import (
     Lock,
     LockError,
+    TargetEnv,
     check_peyto_compat,
     image_tag,
     lock_hash,
@@ -146,3 +147,33 @@ def test_image_tag_is_plugin_version_and_short_hash() -> None:
     tag = image_tag("needs_extra_dep", "1.0.0+local", "abcdef0123456789" * 4)
 
     assert tag == "needs_extra_dep-1.0.0-local-abcdef012345"
+
+
+def test_markers_are_judged_for_the_linux_target_not_the_host(site: Path) -> None:
+    _install(
+        site,
+        "plug",
+        "1.0.0",
+        requires=(
+            "darwindep; sys_platform == 'darwin'",
+            "linuxdep; sys_platform == 'linux'",
+            "olddep; python_version < '3.9'",
+            "newdep; python_full_version >= '3.12.1'",
+        ),
+        top_level="plugmod",
+    )
+    for name in ("darwindep", "linuxdep", "olddep", "newdep"):
+        _install(site, name, "1.0.0")
+
+    lock = plugin_lock(_plugin("plugmod"), TargetEnv(python_full_version="3.12.8"))
+
+    assert lock.lines == ("linuxdep==1.0.0", "newdep==1.0.0", "plug==1.0.0")
+
+
+def test_a_dependency_the_target_needs_but_this_environment_lacks_fails(site: Path) -> None:
+    _install(
+        site, "plug", "1.0.0", requires=("linuxonly; sys_platform == 'linux'",), top_level="plugmod"
+    )
+
+    with pytest.raises(LockError, match="linuxonly"):
+        plugin_lock(_plugin("plugmod"), TargetEnv(python_full_version="3.12.8"))

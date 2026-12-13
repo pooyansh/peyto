@@ -104,7 +104,8 @@ def smoke_run(
 
     staged = stage(runs_root, history=inputs.history, future=inputs.future, static=inputs.static)
     fitted = _launch(run, image, runs_root, staged, request("fit", "train", "smoke-fit", None))
-    assert fitted.artifact_dir is not None and fitted.artifact is not None
+    if fitted.artifact_dir is None or fitted.artifact is None:
+        raise SmokeFailed("smoke fit wrote no artifact")
     artifact = FetchedArtifact(fitted.artifact_dir, fitted.artifact, ARTIFACT_ID)
     staged = stage(
         runs_root,

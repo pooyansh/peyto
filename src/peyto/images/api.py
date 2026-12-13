@@ -61,9 +61,13 @@ class CatalogClient:
             raise CatalogError(f"{method} {url}: HTTP {reply.status_code}: {reply.text[:500]}")
         return reply.json()
 
-    def list_images(self, plugin: str | None = None) -> list[dict[str, Any]]:
-        """Active images, newest first, optionally of one plugin."""
-        params = {} if plugin is None else {"plugin": plugin}
+    def list_images(
+        self, plugin: str | None = None, *, include_retired: bool = False
+    ) -> list[dict[str, Any]]:
+        """Images newest first (active ones unless ``include_retired``), optionally of a plugin."""
+        params: dict[str, str] = {} if plugin is None else {"plugin": plugin}
+        if include_retired:
+            params["include_retired"] = "true"
         rows: list[dict[str, Any]] = self._send("GET", "/v1/model-images", params=params)
         return rows
 

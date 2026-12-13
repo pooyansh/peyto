@@ -127,3 +127,43 @@ def test_retire_hides_from_newest(api_client: ApiClientFactory) -> None:
 def test_retire_unknown_ref_is_not_found(api_client: ApiClientFactory) -> None:
     reply = api_client(roles=("admin",)).post(f"/v1/model-images/{REF}/retire")
     assert reply.status_code == 404
+
+
+def test_post_rejects_hosts_the_database_would_refuse(
+    api_client: ApiClientFactory,
+) -> None:
+    admin = api_client(roles=("admin",))
+    for host in ("Registry.Example.com", "my_reg.example.com"):
+        repository = f"{host}/peyto/models"
+        ref = f"{repository}@sha256:{DIGEST}"
+        reply = admin.post("/v1/model-images", json=_body(ref=ref, repository=repository))
+        assert reply.status_code == 422, host
+
+
+def test_get_survives_a_row_of_an_unsupported_contract(
+    api_client: ApiClientFactory,
+    db: Db,
+) -> None:
+    db["super"].execute(
+        "INSERT INTO core.model_images (ref, repository, lock_hash, plugin, plugin_version,"
+        " capabilities, params_schema, contract, python, peyto_version, conformance, requirements,"
+        " created_by) VALUES (%s, %s, 'l', 'old', '1', '{}', '{}', '9.0', '3.12', '0.1.0',"
+        " 'passed', '{}', 'ci')",
+        (REF, REPOSITORY),
+    )
+
+    reply = api_client(roles=("viewer",)).get("/v1/model-images")
+
+    assert reply.status_code == 200
+    assert [r["contract"] for r in reply.json()] == ["9.0"]
+
+
+def test_get_can_include_retired_images(api_client: ApiClientFactory) -> None:
+    admin = api_client(roles=("admin",))
+    admin.post("/v1/model-images", json=_body())
+    admin.post(f"/v1/model-images/{REF}/retire")
+
+    listed = admin.get("/v1/model-images", params={"include_retired": "true"})
+
+    assert [r["ref"] for r in listed.json()] == [REF]
+    assert listed.json()[0]["retired_at"] is not None

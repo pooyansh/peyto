@@ -5,6 +5,7 @@ Rows are never edited or deleted: an image is retired (hidden from new work) or 
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -21,6 +22,11 @@ __all__ = ["router"]
 
 router = APIRouter()
 Conn = psycopg.Connection[Any]
+# The same grammar as the CHECK of core.model_images.ref (migration 150).
+_DB_REF = re.compile(
+    r"^((localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)(:[0-9]+)?|[a-z0-9.-]+:[0-9]+)"
+    r"/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$"
+)
 _COLUMNS = (
     "ref, repository, lock_hash, plugin, plugin_version, capabilities, params_schema,"
     " retrain_strategies, contract, python, peyto_version, conformance, requirements,"
@@ -28,8 +34,8 @@ _COLUMNS = (
 )
 
 
-class ModelImageIn(BaseModel):
-    """Body of ``POST /v1/model-images``: a catalog row without who and when."""
+class _Fields(BaseModel):
+    """The columns every catalog row has (no validation beyond types)."""
 
     ref: str
     repository: str
@@ -45,10 +51,16 @@ class ModelImageIn(BaseModel):
     conformance: Literal["passed", "failed"]
     requirements: list[str] = Field(default_factory=list)
 
+
+class ModelImageIn(_Fields):
+    """Body of ``POST /v1/model-images``: a catalog row without who and when."""
+
     @field_validator("ref")
     @classmethod
     def _qualified_digest(cls, value: str) -> str:
         ImageRef.parse(value)  # ValueError becomes a 422
+        if _DB_REF.match(value) is None:
+            raise ValueError("ref must use a lowercase registry host, as the catalog requires")
         return value
 
     @field_validator("contract")
@@ -76,8 +88,8 @@ class ModelImageIn(BaseModel):
         return self
 
 
-class ModelImageOut(ModelImageIn):
-    """A catalog row."""
+class ModelImageOut(_Fields):
+    """A catalog row as stored. Rows are not re-validated: an old one is still listed."""
 
     created_at: datetime
     created_by: str
@@ -115,6 +127,9 @@ def record_image(
     except psycopg.errors.UniqueViolation:
         conn.rollback()
         raise HTTPException(status_code=409, detail="image already recorded") from None
+    except psycopg.errors.CheckViolation as exc:
+        conn.rollback()
+        raise HTTPException(status_code=422, detail="the catalog refused this row") from exc
     conn.commit()
     assert row is not None
     return _out(row)
@@ -123,15 +138,17 @@ def record_image(
 @router.get("/model-images", response_model=list[ModelImageOut])
 def list_images(
     plugin: Annotated[str | None, Query()] = None,
+    include_retired: Annotated[bool, Query()] = False,
     _: Principal = Depends(require_role(VIEWER)),
     conn: Conn = Depends(get_conn),
 ) -> list[ModelImageOut]:
-    """Active images, newest first, optionally of one plugin."""
+    """Active images (retired ones too with ``include_retired``), newest first."""
     rows = conn.execute(
         f"SELECT {_COLUMNS} FROM core.model_images"
-        " WHERE retired_at IS NULL AND (%(plugin)s::text IS NULL OR plugin = %(plugin)s)"
+        " WHERE (%(all)s OR retired_at IS NULL)"
+        " AND (%(plugin)s::text IS NULL OR plugin = %(plugin)s)"
         " ORDER BY created_at DESC, ref",
-        {"plugin": plugin},
+        {"plugin": plugin, "all": include_retired},
     ).fetchall()
     conn.rollback()
     return [_out(r) for r in rows]
