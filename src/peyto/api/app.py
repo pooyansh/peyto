@@ -91,7 +91,8 @@ def create_app(
             if registry is None and callable(close):
                 close()
 
-    app = FastAPI(title="peyto API", lifespan=lifespan)
+    docs = {} if cfg.docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="peyto API", lifespan=lifespan, **docs)  # type: ignore[arg-type]
     add_instance_header(app)
     app.add_middleware(BodyLimitMiddleware, max_bytes=cfg.max_body_bytes)
     app.state.settings = cfg

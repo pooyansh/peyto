@@ -96,3 +96,25 @@ def test_readyz_does_not_leak_connection_details(client: TestClient) -> None:
     assert response.status_code == 503
     assert "postgres unreachable" in response.json()["reasons"]
     assert "127.0.0.1" not in response.text and "nobody" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("docs", "status"), [(True, 200), (False, 404)], ids=["docs-on", "docs-off"]
+)
+def test_the_schema_and_docs_pages_follow_the_docs_setting(
+    tmp_path: Path, docs: bool, status: int
+) -> None:
+    settings = ApiSettings(dsn=UNREACHABLE_DSN, docs=docs)
+    app = create_app(settings, registry=FilesystemRegistry(str(tmp_path)))
+    with TestClient(app) as c:
+        for path in ("/openapi.json", "/docs", "/redoc"):
+            assert c.get(path).status_code == status
+
+
+def test_docs_setting_reads_the_environment_and_defaults_to_on() -> None:
+    base = {"PEYTO_API_DSN": "postgresql://x/db"}
+    assert ApiSettings.from_env(base).docs is True
+    assert ApiSettings.from_env({**base, "PEYTO_API_DOCS": "off"}).docs is False
+    assert ApiSettings.from_env({**base, "PEYTO_API_DOCS": " ON "}).docs is True
+    with pytest.raises(ValueError, match="PEYTO_API_DOCS"):
+        ApiSettings.from_env({**base, "PEYTO_API_DOCS": "maybe"})
