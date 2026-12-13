@@ -353,3 +353,20 @@ def test_a_bad_bootstrap_grace_in_the_environment_is_named(
     with pytest.raises(SystemExit):
         _bootstrap(super_dsn, _new_key(), monkeypatch, principal="rot-g")
     assert "PEYTO_BOOTSTRAP_GRACE" in capsys.readouterr().err
+
+
+def test_a_rotated_out_admin_key_is_not_cover_for_revoking_the_new_one(
+    api_client: ApiClientFactory, db: Db
+) -> None:
+    client = api_client(roles=("admin",), principal="rot-admin")
+    own = client.headers["X-API-Key"]
+    db["super"].execute(
+        "UPDATE core.api_keys SET revoked_at = now()"
+        " WHERE 'admin' = ANY (roles) AND revoked_at IS NULL AND key_sha256 <> %s",
+        (hash_key(own),),
+    )
+    row = db["api"].execute("SELECT core.rotate_api_key('rot-admin', interval '1 hour')").fetchone()
+    assert row is not None
+    new_key: str = row[0]
+    # the old key now ends within the hour, so it is no cover for the new one
+    assert client.delete(f"/v1/keys/{hash_key(new_key).hex()}").status_code == 409

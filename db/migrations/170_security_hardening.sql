@@ -7,6 +7,8 @@
 --   needs it (the three-argument form checks and takes an optional lifetime).
 --   The HTTP revoke now goes through core.revoke_api_key_at (last-admin guard), so api_role no
 --   longer needs the unguarded core.revoke_api_key(bytea, text).
+--   rotate_api_key marks the keys it shortens end_scheduled, so the last-admin guard of
+--   revoke_api_key_at no longer counts them as cover.
 --   Two definer functions that had `core` in their search_path get `pg_catalog, pg_temp`; every
 --   table they touch is schema-qualified.
 --   monitoring.record_cron_* move from the LOGIN role monitor_role to a NOLOGIN owner.
@@ -197,7 +199,8 @@ BEGIN
   k := 'pk_' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
   new_hash := sha256(convert_to(k, 'UTF8'));
   UPDATE core.api_keys
-     SET expires_at = least(coalesce(expires_at, 'infinity'::timestamptz), now() + p_grace)
+     SET expires_at = least(coalesce(expires_at, 'infinity'::timestamptz), now() + p_grace),
+         end_scheduled = true
    WHERE principal = p_principal AND revoked_at IS NULL
      AND (expires_at IS NULL OR expires_at > now());
   INSERT INTO core.api_keys (key_sha256, principal, roles, expires_at)
