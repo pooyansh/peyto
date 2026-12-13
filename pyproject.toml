@@ -28,6 +28,7 @@ peyto-scheduler-prefect = "peyto.scheduler.prefect_flows:main"
 peyto-deploy = "peyto.deploy.cli:main"
 peyto-secrets = "peyto.secrets_cli.cli:main"
 peyto-model-runner = "peyto.runner.main:main"
+peyto-model = "peyto.images.cli:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"
@@ -56,6 +57,11 @@ api = [
 ]
 
 worker = [
+    "psycopg[binary]>=3.2",
+]
+# psycopg: peyto.executor.port imports peyto.jobqueue, which imports it at module level.
+images = [
+    "httpx>=0.27",
     "psycopg[binary]>=3.2",
 ]
 monitor = [
@@ -141,6 +147,7 @@ pythonpath = ["tests/unit/registry"]
 markers = [
     "integration: needs Docker (Postgres)",
     "compose: needs a running peyto-smoke compose stack (docs/deploy.md)",
+    "docker_build: builds and pushes images; runs only with PEYTO_TEST_DOCKER_BUILD=1",
 ]
 addopts = "-ra -m 'not compose'"
 # Starlette's TestClient prefers the brand-new httpx2 fork; the established httpx works and is used.

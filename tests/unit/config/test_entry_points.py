@@ -6,8 +6,9 @@ from typing import Any
 import pytest
 
 # Deployment tooling runs on a developer machine and never reads service secrets (services never
-# import it), so it does not resolve ``X_FILE`` / ``X_SECRET`` references.
-TOOLING = {"peyto-deploy", "peyto-secrets"}
+# import it), so it does not resolve ``X_FILE`` / ``X_SECRET`` references. ``peyto-model`` builds
+# model images on a developer machine or in CI and reads its API key from a file it is given.
+TOOLING = {"peyto-deploy", "peyto-secrets", "peyto-model"}
 # The model runner is the model's side of the executor contract: it runs with a bare environment
 # (no connection strings, no secrets) and has nothing to resolve.
 MODEL_SIDE = {"peyto-model-runner"}

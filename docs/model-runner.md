@@ -63,6 +63,68 @@ plugin's own pydantic model. Custom validators run only inside the runner, at fi
 `GET /v1/plugins` lists installed plugins and active images (with their `image` and
 `conformance`).
 
+## Building a model image
+
+A model image is the runner base image plus one plugin and its pinned dependencies. `peyto-model`
+builds it before any training, so the fit can run in it. It is a developer or CI tool, installed
+with `uv pip install 'peyto[images]'` in the environment where the plugin is installed, and
+workers never build. Images are for Python 3.12 only, like the platform image.
+
+### Registries
+
+Every repository is fully qualified. Its first component is a registry host, which has a dot, a
+`host:port` or is `localhost`, so a bare `peyto/models` (which Docker would send to Docker Hub) is
+refused by the CLI, the API and the database. Everything stored or launched is
+`registry/repo@sha256:digest`.
+
+For development and tests, `docker compose --profile registry up registry` starts a `registry:2`
+on `127.0.0.1:5050` (`PEYTO_REGISTRY_PORT` changes the port; MLflow has 5000). Use
+`127.0.0.1:5050/peyto/models` as the repository. The integration tests start their own registry
+(`tests/integration/registry_fixture.py`) and run only with `PEYTO_TEST_DOCKER_BUILD=1`.
+
+### The base image
+
+`peyto-model base build --repository REG/REPO` is run from a source checkout. It builds the peyto
+wheel with `uv build`, builds `deploy/model-base/Dockerfile` from it (Python, uv, peyto without
+extras, user 10001, entrypoint `peyto-model-runner`), pushes it as `base-<peyto version>-c<contract
+major>` and prints the digest reference, which is what `--base` takes below. The Python and uv
+images it starts from are pinned by digest.
+
+### A plugin image
+
+    peyto-model image build --plugin NAME --repository REG/REPO --base REG/BASE@sha256:... \
+        --api http://127.0.0.1:8000 --key-file admin.key
+
+The plugin must be installed in the environment that runs the command. The CLI locks the plugin's
+dependency closure as installed (the plugin's own distribution and what it requires, pinned,
+without peyto), refuses a plugin whose `peyto` requirement excludes the base's version, and
+builds a wheel of every distribution that was installed from a local directory. The lock hash
+covers the lock lines, the Python version and the base digest, and the tag is
+`<plugin>-<version>-<lock hash prefix>`. When the catalog already holds an image of the plugin
+with that lock hash, nothing is built. A local plugin whose code changed without a new version
+has the same lock hash, so bump its version.
+
+The build then checks the image before it records anything:
+
+1. `uv pip check` runs in the image build, so a lock that breaks a dependency of peyto itself
+   fails the build.
+2. `describe --plugin NAME` runs in the pushed image and must name the plugin and version.
+3. `conformance --plugin NAME` runs there too. A failure stops the build unless
+   `--allow-failing-conformance` is given, which records the image with conformance `failed`.
+4. A smoke run does a fit and then a predict on `peyto.testing.make_inputs` data through
+   `run --dir`, and the outputs are validated like a worker validates them. A plugin that needs
+   params or covariates the synthetic data lacks can pass `--smoke-params` (JSON).
+
+Every check runs with `--network none`, a read-only root filesystem, a small `/tmp` tmpfs, no
+capabilities and no privilege gain, which is how executors run models. Only then does the CLI
+send `POST /v1/model-images` (admin key) with what the image's own `describe` reported and the
+packages the fit saw. `peyto-model image list` shows the active images.
+
+The fixture plugin `tests/fixtures/plugins/needs_extra_dep` imports a package the platform image
+lacks, and `tests/integration/test_image_build.py` builds an image for it, checks that its
+`describe` works without a network and that the platform environment still cannot import the
+package.
+
 ## Run directory
 
 ```

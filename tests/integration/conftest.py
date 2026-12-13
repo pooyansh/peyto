@@ -55,6 +55,16 @@ def _mountable_docker_socket() -> None:
         os.environ["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Image builds are slow and push to a registry: opt in with PEYTO_TEST_DOCKER_BUILD=1."""
+    if os.environ.get("PEYTO_TEST_DOCKER_BUILD") == "1":
+        return
+    skip = pytest.mark.skip(reason="set PEYTO_TEST_DOCKER_BUILD=1 to build and push images")
+    for item in items:
+        if "docker_build" in item.keywords:
+            item.add_marker(skip)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _docker_socket() -> None:
     """Every integration test, including ones that start their own container."""

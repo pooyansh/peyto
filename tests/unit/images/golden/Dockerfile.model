@@ -1,0 +1,10 @@
+FROM registry.example.com/peyto/models@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+COPY requirements.lock /tmp/requirements.lock
+COPY wheels/ /tmp/wheels/
+USER root
+RUN uv pip install --system --no-deps --no-cache --find-links /tmp/wheels -r /tmp/requirements.lock \
+    && uv pip check --system \
+    && rm -rf /tmp/wheels /tmp/requirements.lock \
+    && peyto-model-runner describe --plugin needs_extra_dep > /etc/peyto/plugin.json
+USER 10001:10001
+ENTRYPOINT ["peyto-model-runner"]

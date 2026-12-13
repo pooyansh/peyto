@@ -31,6 +31,7 @@ OPT_IN_PROFILES = {
     "marquez-web": ["lineage-ui"],
     "prefect-server": ["prefect"],
     "prefect-scheduler": ["prefect"],
+    "registry": ["registry"],
 }
 
 
@@ -334,3 +335,8 @@ def test_base_file_has_no_start_interval_so_it_runs_on_older_engines(
     # start_interval needs Docker Engine >= 25: only compose.cloud.yaml sets it
     for name, service in services.items():
         assert "start_interval" not in service.get("healthcheck", {}), name
+
+
+def test_local_registry_listens_on_loopback_only(services: dict[str, dict[str, Any]]) -> None:
+    ports = services["registry"]["ports"]
+    assert ports and all(str(p).startswith("127.0.0.1:") for p in ports)
