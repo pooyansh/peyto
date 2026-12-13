@@ -16,16 +16,21 @@ from peyto.images.process import Runner
 __all__ = ["ContextError", "render_dockerfile", "write_context"]
 
 _PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_INSTALL = "uv pip install --system --no-deps --no-cache --find-links /tmp/wheels"
+# Local wheels install from /tmp/wheels with the index switched off, and only the names that are
+# not local are looked up on the index, so a same-named distribution on PyPI can never replace a
+# local one (dependency confusion).
+_INSTALL_LOCAL = "uv pip install --system --no-deps --no-cache --no-index --find-links /tmp/wheels"
+_INSTALL_PUBLIC = "uv pip install --system --no-deps --no-cache"
 _TEMPLATE = "\n".join(
     (
         "FROM {base_ref}",
-        "COPY requirements.lock /tmp/requirements.lock",
+        "COPY requirements.lock requirements.local /tmp/",
         "COPY wheels/ /tmp/wheels/",
         "USER root",
-        f"RUN {_INSTALL} -r /tmp/requirements.lock \\",
+        f"RUN {_INSTALL_LOCAL} -r /tmp/requirements.local \\",
+        f"    && {_INSTALL_PUBLIC} -r /tmp/requirements.lock \\",
         "    && uv pip check --system \\",
-        "    && rm -rf /tmp/wheels /tmp/requirements.lock \\",
+        "    && rm -rf /tmp/wheels /tmp/requirements.lock /tmp/requirements.local \\",
         "    && peyto-model-runner describe --plugin {plugin} > /etc/peyto/plugin.json",
         "USER 10001:10001",
         'ENTRYPOINT ["peyto-model-runner"]',
@@ -81,9 +86,11 @@ def _add_wheel(dist: LocalDist, wheels: Path, scratch: Path, run: Runner) -> Non
 
 
 def write_context(root: Path, *, base: ImageRef, plugin: str, lock: Lock, run: Runner) -> Path:
-    """Write the context to ``root``: ``Dockerfile``, ``requirements.lock`` and ``wheels/``.
+    """Write the context: Dockerfile, requirements.lock, requirements.local and wheels.
 
-    Local distributions of the lock are built into wheels (or copied when they already are).
+    Local distributions of the lock are built into wheels (or copied when they already are) and
+    listed in ``requirements.local``, which is installed with the index off; everything else is
+    in ``requirements.lock``.
 
     Args:
         root: The (new) context directory.
@@ -108,7 +115,10 @@ def write_context(root: Path, *, base: ImageRef, plugin: str, lock: Lock, run: R
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     (root / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-    (root / "requirements.lock").write_text(
-        "".join(f"{line}\n" for line in lock.lines), encoding="utf-8"
-    )
+    local = {canonicalize_name(d.name) for d in lock.local_dists}
+    is_local = [canonicalize_name(line.split("==")[0]) in local for line in lock.lines]
+    public = [line for line, loc in zip(lock.lines, is_local, strict=True) if not loc]
+    private = [line for line, loc in zip(lock.lines, is_local, strict=True) if loc]
+    (root / "requirements.lock").write_text("".join(f"{x}\n" for x in public), encoding="utf-8")
+    (root / "requirements.local").write_text("".join(f"{x}\n" for x in private), encoding="utf-8")
     return root
