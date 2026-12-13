@@ -930,9 +930,11 @@ key you hold, hash it without a trailing newline: `printf %s "$KEY" | sha256sum`
 default `PEYTO_API_DSN`) ends a key. `ID` is the sha256 hex or a prefix of at least 8 digits; an
 unknown or ambiguous prefix and a key that already ended exit 2. Without `--grace` or `--at` the
 key is revoked at once (`revoked_at`); with one it keeps working until then (`expires_at`; an
-earlier end it already had is never moved later). The API answers 401 for it at once, but `serve`
-caches a key's principal for up to `PRINCIPAL_TTL_S` (30 seconds), so it can keep accepting a
-revoked key for that long. The row stays, and `core.api_key_events` records the action,
+earlier end it already had is never moved later). The API answers 401 for it at once. `serve`
+caches a key's principal (`PRINCIPAL_TTL_S`, 5 seconds), but every revoke, timed end, rotation and
+bootstrap supersede sends a Postgres notification on `peyto_api_keys` and each serve replica evicts
+the key at once (within about a second); the 5 seconds only cover a notification that was missed
+while the replica's listener connection was down (it clears its cache when it reconnects). The row stays, and `core.api_key_events` records the action,
 the key's sha256 and principal, the actor (`cli:<user>`, or `api:<principal>` for `DELETE /v1/keys/ID`) and the
 time. `revoke-key` refuses to end an admin key when no other admin key would stay active: another
 admin key counts only if it never ends, or ends later and has no end set by a revoke or a
