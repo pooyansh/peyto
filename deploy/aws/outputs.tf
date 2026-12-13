@@ -83,3 +83,28 @@ output "dns_name_servers" {
   description = "With manage_dns, delegate the domain to these name servers."
   value       = one(aws_route53_zone.main[*].name_servers)
 }
+
+output "models_subnet_ids" {
+  description = "Subnets of the model tasks (empty when models are off)."
+  value       = aws_subnet.models[*].id
+}
+
+output "models_security_group_id" {
+  description = "Security group of the model tasks."
+  value       = one(aws_security_group.models[*].id)
+}
+
+output "model_execution_role_arn" {
+  description = "Execution role of the model tasks."
+  value       = one(aws_iam_role.model_execution[*].arn)
+}
+
+output "runs_efs_id" {
+  description = "File system that holds the run directories."
+  value       = one(aws_efs_file_system.runs[*].id)
+}
+
+output "ecr_models_url" {
+  description = "Repository of the model images (peyto-model image build pushes here)."
+  value       = one(aws_ecr_repository.models[*].repository_url)
+}
