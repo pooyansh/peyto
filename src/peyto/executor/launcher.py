@@ -37,6 +37,7 @@ from peyto.executor.port import (
     ImageRef,
     ImageUnavailable,
     ResourceProfile,
+    RunFailed,
     RunHandle,
     RunStatus,
 )
@@ -228,7 +229,9 @@ def create_app(settings: LauncherSettings, backend: LauncherBackend) -> FastAPI:
             reuse_launches=tuple(body.reuse_launches),
         )
         try:
-            return backend.launch(spec).to_json()
+            return backend.launch(spec).to_json()  # idempotent by (run_key, launch_id)
+        except RunFailed as exc:  # Docker refused the container: retrying cannot help
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (ExecutorUnavailable, ImageUnavailable) as exc:
             raise unavailable(exc) from exc
 

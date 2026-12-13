@@ -177,7 +177,7 @@ def run_sweeper(
         while not stop.wait(interval):
             try:
                 report = sweep_round(ctx, grace=grace, retention=retention)
-            except (psycopg.Error, OSError, ExecutorError):
+            except Exception:  # one bad round must not end the sweeper thread
                 log.exception("sweep failed")
                 continue
             if report is not None and (report.killed or report.removed_dirs):

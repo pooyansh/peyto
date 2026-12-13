@@ -35,6 +35,7 @@ from peyto.executor.port import (
     ImageUnavailable,
     PreparedRun,
     ResourceProfile,
+    RunFailed,
     RunHandle,
     RunOutcome,
     RunStatus,
@@ -250,18 +251,24 @@ class DockerExecutor:
             )
 
     def launch(self, spec: LaunchSpec) -> RunHandle:
-        """Start the container of ``spec`` (same-key containers still running are stopped first)."""
+        """Start the container of ``spec``; idempotent by ``(run_key, launch_id)``.
+
+        A launch that already exists is returned as it is (a client that timed out may retry the
+        same launch). Other containers of the run still running are stopped first.
+
+        Raises:
+            ImageUnavailable: If the image is missing.
+            RunFailed: If Docker refuses the container (a permanent error).
+            ExecutorUnavailable: If the daemon cannot be reached or failed.
+        """
+        existing = self.find(spec.run_key, spec.launch_id)
+        if existing is not None:
+            return existing
         self._stop_siblings(spec.run_key)
         self.check_image(spec.image)
         started_at = datetime.now(UTC)
         body = container_spec(spec, self._mounts, run_labels(spec, self._deployment, started_at))
-        try:
-            container = self._client.containers.create(**body)
-            container.start()
-        except docker_errors.ImageNotFound as exc:
-            raise ImageUnavailable(f"image {spec.image} is not available here") from exc
-        except (docker_errors.DockerException, OSError) as exc:
-            raise ExecutorUnavailable(f"cannot start the model container: {exc}") from exc
+        container = self._create_and_start(spec, body)
         run_dir = "" if isinstance(self._mounts, VolumeMounts) else self._host_run_dir(spec.run_key)
         return RunHandle(
             kind=self.kind,
@@ -275,6 +282,34 @@ class DockerExecutor:
             queue=spec.queue,
         )
 
+    def _create_and_start(self, spec: LaunchSpec, body: dict[str, Any]) -> Any:
+        container = None
+        try:
+            container = self._client.containers.create(**body)
+            container.start()
+        except docker_errors.ImageNotFound as exc:
+            self._discard(container)
+            raise ImageUnavailable(f"image {spec.image} is not available here") from exc
+        except docker_errors.APIError as exc:
+            self._discard(container)
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                reason = exc.explanation or str(exc)
+                raise RunFailed(f"Docker refused the model container: {reason}") from exc
+            raise ExecutorUnavailable(f"cannot start the model container: {exc}") from exc
+        except (docker_errors.DockerException, OSError) as exc:
+            self._discard(container)
+            raise ExecutorUnavailable(f"cannot start the model container: {exc}") from exc
+        return container
+
+    def _discard(self, container: Any) -> None:
+        """Remove a container that was created but never ran (it would leak otherwise)."""
+        if container is None:
+            return
+        try:
+            container.remove(force=True)
+        except (docker_errors.DockerException, OSError):
+            log.exception("could not remove container %s after a failed start", container.id)
+
     def _host_run_dir(self, run_key: str) -> str:
         assert isinstance(self._mounts, BindMounts)
         return str(self._mounts.runs_dir / run_key)
@@ -282,7 +317,13 @@ class DockerExecutor:
     def _stop_siblings(self, run_key: str) -> None:
         try:
             found = self._client.containers.list(
-                filters={"label": f"peyto.run_key={run_key}", "status": "running"}
+                filters={
+                    "label": [
+                        f"peyto.deployment={self._deployment}",
+                        f"peyto.run_key={run_key}",
+                    ],
+                    "status": "running",
+                }
             )
             for container in found:
                 container.stop(timeout=self._grace)
@@ -310,6 +351,11 @@ class DockerExecutor:
 
     def status(self, handle: RunHandle) -> RunStatus:
         """Running, exited (with the exit code, and whether it ran out of memory) or gone."""
+        if not handle.ref:  # recorded before the start answered: look it up by its labels
+            found = self.find(handle.run_key, handle.launch_id)
+            if found is None:
+                return RunStatus("gone")
+            handle = found
         try:
             state = self._client.containers.get(handle.ref).attrs["State"]
         except docker_errors.NotFound:
@@ -390,7 +436,15 @@ class DockerExecutor:
             )
         except (docker_errors.DockerException, OSError) as exc:
             raise ExecutorUnavailable(f"cannot list model containers: {exc}") from exc
-        return [self._handle_of(container) for container in found]
+        return [handle for c in found if (handle := self._safe_handle(c)) is not None]
+
+    def _safe_handle(self, container: Any) -> RunHandle | None:
+        """The handle of a labelled container, or ``None`` when its labels are malformed."""
+        try:
+            return self._handle_of(container)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            log.warning("skipping container %s: malformed peyto labels", container.id)
+            return None
 
     def find(self, run_key: str, launch_id: str) -> RunHandle | None:
         """The container of one launch of this deployment, or ``None``."""
@@ -407,7 +461,7 @@ class DockerExecutor:
             )
         except (docker_errors.DockerException, OSError) as exc:
             raise ExecutorUnavailable(f"cannot look up the model container: {exc}") from exc
-        return self._handle_of(found[0]) if found else None
+        return self._safe_handle(found[0]) if found else None
 
     def _handle_of(self, container: Any) -> RunHandle:
         labels: Mapping[str, str] = container.labels

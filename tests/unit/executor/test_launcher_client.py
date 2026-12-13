@@ -138,3 +138,59 @@ def test_from_env(tmp_path: Path) -> None:
         {"PEYTO_LAUNCHER_URL": "http://model-launcher:8090", "PEYTO_RUNS_DIR": str(tmp_path)}
     )
     assert built.kind == "launcher"
+
+
+def test_terminal_launcher_answers_are_not_retried_for_a_day(tmp_path: Path) -> None:
+    from peyto.executor.port import RunFailed
+
+    for status in (401, 422):
+        executor, _ = _executor(
+            lambda r, s=status: httpx.Response(s, json={"detail": "bad token or field"}), tmp_path
+        )
+        with pytest.raises(RunFailed, match="bad token or field"):
+            executor.start(_prepared(tmp_path))
+        with pytest.raises(RunFailed):
+            executor.status(RunHandle.from_json(_handle_json(kind="launcher", run_dir="x")))
+
+
+def test_start_retries_the_same_launch_after_a_timeout(tmp_path: Path) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if len(bodies) < 3:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(201, json=_handle_json())
+
+    executor, _ = _executor(flaky, tmp_path)
+    handle = executor.start(_prepared(tmp_path))
+    assert len(bodies) == 3 and handle.launch_id == LAUNCH
+    assert {b["launch_id"] for b in bodies} == {LAUNCH}  # idempotent: one launch id throughout
+
+
+def test_start_gives_up_as_unavailable_after_the_retries(tmp_path: Path) -> None:
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("no answer")
+
+    executor, _ = _executor(down, tmp_path)
+    with pytest.raises(ExecutorUnavailable):
+        executor.start(_prepared(tmp_path))
+
+
+def test_the_slow_calls_have_a_long_configurable_timeout(tmp_path: Path) -> None:
+    seen: dict[str, Any] = {}
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.extensions["timeout"]["read"]
+        return httpx.Response(200, json={"ok": True, "state": "running"})
+
+    executor, _ = _executor(record, tmp_path)
+    executor._slow = 1234.0
+    executor.check_image(IMAGE)
+    executor.status(RunHandle.from_json(_handle_json(kind="launcher", run_dir="x")))
+    assert seen["/images/check"] == 1234.0
+    assert seen[f"/runs/{KEY}/{LAUNCH}"] != 1234.0
+    built = LauncherExecutor.from_env(
+        {"PEYTO_LAUNCHER_URL": "http://x", "PEYTO_LAUNCHER_START_TIMEOUT_SECONDS": "42"}
+    )
+    assert built._slow == 42.0

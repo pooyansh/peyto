@@ -219,3 +219,16 @@ def test_image_check(client: TestClient, backend: FakeBackend) -> None:
     assert client.post("/images/check", json={"image": image}).status_code == 404
     other = f"reg.example:5000/other@sha256:{DIGEST}"
     assert client.post("/images/check", json={"image": other}).status_code == 403
+
+
+def test_a_container_docker_refuses_is_a_422_not_a_retry(
+    client: TestClient, backend: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.executor.port import RunFailed
+
+    def refuse(spec: LaunchSpec) -> RunHandle:
+        raise RunFailed("Docker refused the model container: invalid mount")
+
+    monkeypatch.setattr(backend, "launch", refuse)
+    response = client.post("/runs", json=_body())
+    assert response.status_code == 422 and "invalid mount" in response.json()["detail"]

@@ -184,13 +184,13 @@ def test_start_kills_previous_same_run_key(tmp_path: Path) -> None:
 
     client = _client()
     older = MagicMock()
-    client.containers.list.return_value = [older]
+    client.containers.list.side_effect = [[], [older]]  # find (no such launch), then siblings
     client.containers.create.return_value.id = "cid"
     executor = _executor(client)
     handle = executor.start(PreparedRun(_request(), LAUNCH, tmp_path, image=IMAGE, profile=PROFILE))
     older.stop.assert_called_once_with(timeout=30)
     filters = client.containers.list.call_args.kwargs["filters"]
-    assert filters["label"] == f"peyto.run_key={KEY}"
+    assert filters["label"] == ["peyto.deployment=dep", f"peyto.run_key={KEY}"]
     client.containers.create.return_value.start.assert_called_once()
     assert handle.ref == "cid" and handle.kind == "docker" and handle.image == str(IMAGE)
 
@@ -329,3 +329,75 @@ def test_find_looks_up_one_launch_by_labels() -> None:
     assert f"peyto.run_key={KEY}" in wanted and f"peyto.launch_id={LAUNCH}" in wanted
     client.containers.list.return_value = []
     assert _executor(client).find(KEY, LAUNCH) is None
+
+
+def _prepared(tmp_path: Path) -> Any:
+    from peyto.executor.port import PreparedRun
+
+    return PreparedRun(_request(), LAUNCH, tmp_path, image=IMAGE, profile=PROFILE)
+
+
+def test_launch_is_idempotent_by_run_key_and_launch_id(tmp_path: Path) -> None:
+    client = _client()
+    client.containers.list.return_value = [MagicMock(id="cid", labels=_labels())]
+    handle = _executor(client).start(_prepared(tmp_path))
+    assert handle.ref == "cid"
+    client.containers.create.assert_not_called()  # a retried POST finds the container
+    older = MagicMock()
+    assert older.stop.call_count == 0  # and stops nothing
+
+
+def test_failed_start_removes_the_created_container(tmp_path: Path) -> None:
+    client = _client()
+    client.containers.list.return_value = []
+    created = client.containers.create.return_value
+    created.start.side_effect = docker_errors.APIError("boom", response=MagicMock(status_code=500))
+    with pytest.raises(ExecutorUnavailable):
+        _executor(client).start(_prepared(tmp_path))
+    created.remove.assert_called_once_with(force=True)
+
+
+def test_a_refused_container_is_a_permanent_failure(tmp_path: Path) -> None:
+    from peyto.executor.port import RunFailed
+
+    client = _client()
+    client.containers.list.return_value = []
+    response = MagicMock(status_code=400)
+    client.containers.create.side_effect = docker_errors.APIError(
+        "bad", response=response, explanation="invalid mount"
+    )
+    with pytest.raises(RunFailed, match="invalid mount"):
+        _executor(client).start(_prepared(tmp_path))
+    created = client.containers.create.return_value
+    created.start.side_effect = docker_errors.APIError("bad", response=response)
+    client.containers.create.side_effect = None
+    with pytest.raises(RunFailed):
+        _executor(client).start(_prepared(tmp_path))
+    created.remove.assert_called_once_with(force=True)
+
+
+def test_list_runs_and_find_skip_containers_with_malformed_labels() -> None:
+    client = _client()
+    bad = MagicMock(id="bad", labels={"peyto.run_key": KEY})  # no launch id, no start time
+    good = MagicMock(id="cid", labels=_labels())
+    client.containers.list.return_value = [bad, good]
+    assert [h.ref for h in _executor(client).list_runs()] == ["cid"]
+    client.containers.list.return_value = [bad]
+    assert _executor(client).find(KEY, LAUNCH) is None
+
+
+def test_status_of_a_provisional_handle_finds_the_container_by_labels(tmp_path: Path) -> None:
+    client = _client()
+    client.containers.list.return_value = [MagicMock(id="cid", labels=_labels())]
+    client.containers.get.return_value.attrs = {"State": {"Status": "running"}}
+    executor = _executor(client)
+    handle = executor.attach(
+        {
+            "kind": "docker", "role": "train", "run_key": KEY, "launch_id": LAUNCH, "ref": "",
+            "run_dir": str(tmp_path), "image": None, "started_at": "2026-12-12T00:00:00Z",
+        }
+    )  # fmt: skip
+    assert executor.status(handle).state == "running"
+    client.containers.get.assert_called_once_with("cid")
+    client.containers.list.return_value = []
+    assert executor.status(handle).state == "gone"

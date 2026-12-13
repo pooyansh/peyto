@@ -18,6 +18,7 @@ from peyto.executor.port import (
     ImageRef,
     ImageUnavailable,
     PreparedRun,
+    RunFailed,
     RunHandle,
     RunOutcome,
     RunStatus,
@@ -26,7 +27,11 @@ from peyto.executor.rundir import launch_dir, read_outcome, reuse_launch_ids
 
 __all__ = ["LauncherExecutor"]
 
-TIMEOUT_SECONDS = 60.0
+TIMEOUT_SECONDS = 30.0
+# POST /runs may wait for a running sibling to stop (30 s each), and /images/check pulls images
+# of several GB: both get a long, configurable timeout (PEYTO_LAUNCHER_START_TIMEOUT_SECONDS).
+SLOW_TIMEOUT_SECONDS = 900.0
+START_ATTEMPTS = 3  # POST /runs is idempotent by (run_key, launch_id), so a retry is safe
 _NOT_FOUND = 404
 _FORBIDDEN = 403
 _CLIENT_ERRORS = (401, 403, 422)
@@ -46,10 +51,12 @@ class LauncherExecutor:
         *,
         token: str | None = None,
         client: httpx.Client | None = None,
+        slow_timeout: float = SLOW_TIMEOUT_SECONDS,
     ) -> None:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._http = client or httpx.Client(base_url=url, headers=headers, timeout=TIMEOUT_SECONDS)
         self._runs_root = runs_root
+        self._slow = slow_timeout
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> LauncherExecutor:
@@ -62,18 +69,29 @@ class LauncherExecutor:
         if not url:
             raise ValueError("PEYTO_EXECUTOR=launcher needs PEYTO_LAUNCHER_URL")
         runs = Path(env.get("PEYTO_RUNS_DIR") or "/var/lib/peyto/runs")
-        return cls(url, runs, token=env.get("PEYTO_LAUNCHER_TOKEN") or None)
+        slow = float(env.get("PEYTO_LAUNCHER_START_TIMEOUT_SECONDS") or SLOW_TIMEOUT_SECONDS)
+        return cls(url, runs, token=env.get("PEYTO_LAUNCHER_TOKEN") or None, slow_timeout=slow)
 
-    def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        try:
-            return self._http.request(method, path, **kwargs)
-        except httpx.HTTPError as exc:
-            raise ExecutorUnavailable(f"the launcher is unreachable: {type(exc).__name__}") from exc
+    def _call(
+        self, method: str, path: str, *, slow: bool = False, attempts: int = 1, **kwargs: Any
+    ) -> httpx.Response:
+        if slow:
+            kwargs["timeout"] = self._slow
+        for attempt in range(attempts):
+            try:
+                return self._http.request(method, path, **kwargs)
+            except httpx.HTTPError as exc:
+                if attempt + 1 == attempts:
+                    raise ExecutorUnavailable(
+                        f"the launcher is unreachable: {type(exc).__name__}"
+                    ) from exc
+        raise AssertionError("unreachable")  # attempts >= 1
 
     def _fail(self, response: httpx.Response, what: str) -> Exception:
         detail = _detail(response)
         if response.status_code in _CLIENT_ERRORS:
-            return ExecutorUnavailable(f"the launcher refused {what}: {detail}")
+            # The launcher said no, and asking again cannot change that: a terminal failure.
+            return RunFailed(f"the launcher refused {what}: {detail}", category="launcher")
         return ExecutorUnavailable(f"the launcher failed {what} ({response.status_code}): {detail}")
 
     def start(self, run: PreparedRun) -> RunHandle:
@@ -91,7 +109,7 @@ class LauncherExecutor:
             "role": request.role,
             "reuse_launches": list(reuse_launch_ids(request.reuse)),
         }
-        response = self._call("POST", "/runs", json=body)
+        response = self._call("POST", "/runs", json=body, slow=True, attempts=START_ATTEMPTS)
         if response.status_code == _NOT_FOUND:
             raise ImageUnavailable(_detail(response))
         if response.status_code == _FORBIDDEN:
@@ -151,7 +169,7 @@ class LauncherExecutor:
             ImageUnavailable: If it is not allowed or not in its registry.
             ExecutorUnavailable: If the launcher or the registry cannot be reached.
         """
-        response = self._call("POST", "/images/check", json={"image": str(image)})
+        response = self._call("POST", "/images/check", json={"image": str(image)}, slow=True)
         if response.status_code in (_NOT_FOUND, _FORBIDDEN):
             raise ImageUnavailable(f"image {image}: {_detail(response)}")
         if response.status_code != 200:

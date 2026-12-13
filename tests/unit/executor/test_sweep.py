@@ -133,3 +133,23 @@ def test_only_lock_holder_sweeps() -> None:
     assert executor.kills == []
     report = sweep_round(_ctx(True, executor), grace=GRACE, retention=RETENTION, now=NOW)
     assert report is not None and report.killed == [A]
+
+
+def test_one_bad_round_does_not_end_the_sweeper_thread() -> None:
+    import threading
+
+    calls: list[int] = []
+    stop = threading.Event()
+    ctx = MagicMock()
+
+    def connect() -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("unexpected")  # not a database or executor error
+        stop.set()
+        raise ConnectionError("second round also fails; the thread is still alive")
+
+    ctx.connect = connect
+    thread = sweep.run_sweeper(ctx, stop, interval=0.01)
+    thread.join(5)
+    assert len(calls) == 2 and not thread.is_alive()  # it ended only because ``stop`` was set
