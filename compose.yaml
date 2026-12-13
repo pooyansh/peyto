@@ -380,6 +380,16 @@ services:
     depends_on:
       migrate: {condition: service_completed_successfully}
 
+  # A local OCI registry for model images (docker compose --profile registry up registry): the
+  # build CLI pushes to localhost:5050 and records digests. Host 5050 because MLflow has 5000.
+  registry:
+    image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+    restart: unless-stopped
+    profiles: ["registry"]
+    ports: ["127.0.0.1:${PEYTO_REGISTRY_PORT:-5050}:5000"]
+    volumes:
+      - registry-data:/var/lib/registry
+
 volumes:
   pgdata:
   feastdata:
@@ -390,3 +400,4 @@ volumes:
   workdir-mon:
   schedulerdata:
   prefectdata:
+  registry-data:
