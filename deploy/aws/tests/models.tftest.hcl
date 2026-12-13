@@ -146,7 +146,7 @@ run "models_off_creates_nothing_and_placeholders_empty" {
     error_message = "the model placeholders are empty"
   }
   assert {
-    condition     = alltrue([for k, td in aws_ecs_task_definition.unit : !strcontains(td.container_definitions, "/var/lib/peyto/runs")])
+    condition     = alltrue([for k, td in aws_ecs_task_definition.unit : length(td.volume) == 0 && !strcontains(td.container_definitions, "mountPoints")])
     error_message = "no unit mounts the runs volume"
   }
 }

@@ -24,6 +24,7 @@ from peyto.deploy.check import (
     compose_secret_names,
     dex_port_problem,
     missing_file_secrets,
+    model_notes,
     probes_for,
     resolve_to_loopback,
     run_probes,
@@ -99,6 +100,8 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     if config.target == "compose-cloud" and config.secrets.store == "keychain":
         keychain = open_keychain(config.secret_namespace)
         problems += [f"missing secret: {name}" for name in _missing_in(keychain, config)]
+    for line in model_notes(config):
+        print(line)
     for line in problems:
         print(line)
     if problems:
