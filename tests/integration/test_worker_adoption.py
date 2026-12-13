@@ -12,7 +12,7 @@ import textwrap
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -22,6 +22,7 @@ import pytest
 
 from peyto.executor.port import Detached, RunHandle
 from peyto.executor.subprocess import SubprocessExecutor
+from peyto.executor.sweep import sweep_once
 from peyto.jobqueue import Lease, QueueClient
 from peyto.jobqueue.client import LeaseLost
 from peyto.jobqueue.lease import LeaseKeeper
@@ -320,3 +321,60 @@ def test_old_worker_cannot_publish_after_adoption(
         client.record_manifest(first, {"executor": {"runs": {}}}, strict=True)
     row = db["super"].execute("SELECT state, worker_id FROM core.jobs WHERE id = %s", (job_id,))
     assert row.fetchone() == ("RUNNING", second.worker_id)
+
+
+def _sweep(db: Db, ctx: WorkerContext, tmp_path: Path) -> Any:
+    return sweep_once(
+        ctx.executor,
+        db["exp"],
+        datetime.now(UTC),
+        timedelta(0),  # no grace: only the liveness rule decides
+        timedelta(hours=24),
+        runs_root=tmp_path / "runs",
+        wall_seconds=21600,
+    )
+
+
+def test_sweeper_kills_run_of_cancelled_job(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    make_ctx: Callable[..., WorkerContext],
+    tmp_path: Path,
+) -> None:
+    job_id = _start_job(db, insert_job)
+    lease, keeper = _claim(db, "w1"), SwitchKeeper()
+    ctx = make_ctx("w1")
+    thread, _ = _fit_in_thread(ctx, db["exp"], lease, keeper, make_inputs(n_series=2, n_periods=40))
+    handle = _handle_of(_wait_for_block(db, job_id, 1))
+    assert _sweep(db, ctx, tmp_path).killed == []  # named by a RUNNING job
+    db["super"].execute("UPDATE core.jobs SET state = 'CANCELLED' WHERE id = %s", (job_id,))
+    assert _sweep(db, ctx, tmp_path).killed == [handle.run_key]
+    thread.join(WAIT)
+
+
+def test_sweeper_spares_run_named_by_pending_job_of_other_queue(
+    db: Db,
+    insert_job: Callable[..., UUID],
+    make_ctx: Callable[..., WorkerContext],
+    tmp_path: Path,
+) -> None:
+    job_id = _start_job(db, insert_job)
+    lease, keeper = _claim(db, "w1"), SwitchKeeper()
+    ctx = make_ctx("w1")
+    thread, _ = _fit_in_thread(ctx, db["exp"], lease, keeper, make_inputs(n_series=2, n_periods=40))
+    handle = _handle_of(_wait_for_block(db, job_id, 1))
+    db["super"].execute("UPDATE core.jobs SET state = 'CANCELLED' WHERE id = %s", (job_id,))
+
+    other = insert_job(db["api"], kind="predict", queue="inference")
+    inference = QueueClient(db["inf"])
+    claimed = inference.claim("inference", "w9")
+    assert claimed is not None and claimed.job.id == other
+    inference.record_manifest(
+        claimed, {"executor": {"runs": {handle.run_key: {"role": "train"}}}}, strict=True
+    )
+    assert inference.release(claimed, "worker stopping; run detached") == "released"
+
+    assert _sweep(db, ctx, tmp_path).killed == []  # a PENDING job of another queue names it
+    db["super"].execute("UPDATE core.jobs SET state = 'CANCELLED' WHERE id = %s", (other,))
+    assert _sweep(db, ctx, tmp_path).killed == [handle.run_key]
+    thread.join(WAIT)
