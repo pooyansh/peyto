@@ -12,6 +12,8 @@ Paths are relative to the repository root, the compose project directory.
 
 from __future__ import annotations
 
+import copy
+import json
 import shlex
 from typing import Any
 
@@ -67,6 +69,72 @@ def _env_file(config: DeployConfig) -> str:
     return _header(config) + "".join(f"{key}={value}\n" for key, value in values.items())
 
 
+LAUNCHER_PORT = 8090
+RUNS_DIR = "/var/lib/peyto/runs"
+WORKERS = ("worker-exp", "worker-inf")
+
+
+def _docker_models(config: DeployConfig) -> bool:
+    return config.models.executor == "docker"
+
+
+def _profiles_json(config: DeployConfig) -> str:
+    """``PEYTO_EXECUTOR_PROFILES``: the deployment's resource profiles, sorted and compact."""
+    profiles = {name: p.model_dump() for name, p in sorted(config.models.profiles.items())}
+    return json.dumps(profiles, sort_keys=True, separators=(",", ":"))
+
+
+def _executor_services(config: DeployConfig) -> dict[str, dict[str, Any]]:
+    """Per-service settings for ``models.executor: docker``: the launcher and who talks to it."""
+    models = config.models
+    cloud = config.target == "compose-cloud"
+    shared = {"PEYTO_EXECUTOR_PROFILES": _profiles_json(config), "PEYTO_DEPLOYMENT": config.name}
+    worker_env = {
+        **shared,
+        "PEYTO_EXECUTOR": "launcher",
+        "PEYTO_LAUNCHER_URL": f"http://model-launcher:{LAUNCHER_PORT}",
+        "PEYTO_RUNS_DIR": RUNS_DIR,
+        "PEYTO_RUN_DIR_RETENTION_HOURS": str(models.run_dir_retention_hours),
+        "PEYTO_RUN_GRACE_SECONDS": str(models.run_grace_seconds),
+    }
+    launcher_env = {
+        **shared,
+        "PEYTO_LAUNCHER_ALLOWED_REPOS": ",".join(models.allowed_repositories),
+        "PEYTO_RUNS_VOLUME": f"{config.name}_peyto-runs",
+    }
+    networks: dict[str, dict[str, Any]] = {"data": {}, "app": {}} if cloud else {"default": {}}
+    worker: dict[str, Any] = {
+        "environment": worker_env,
+        "networks": {**networks, "launcher": {}},
+        "depends_on": {"model-launcher": {"condition": "service_healthy"}},
+    }
+    launcher: dict[str, Any] = {"environment": launcher_env}
+    if cloud:
+        token = {"PEYTO_LAUNCHER_TOKEN_FILE": "/run/secrets/launcher_token"}
+        worker["environment"] = {**worker_env, **token}
+        worker["secrets"] = ["launcher_token"]
+        launcher = {"environment": {**launcher_env, **token}, "secrets": ["launcher_token"]}
+    else:
+        launcher["environment"]["PEYTO_LAUNCHER_INSECURE_DEV"] = "1"  # dev target only
+    return {
+        "worker": worker,
+        "model-launcher": launcher,
+        "api": {"environment": {**shared, "PEYTO_EXECUTOR_BACKEND": "docker"}},
+    }
+
+
+def _add_executor(doc: dict[str, Any], config: DeployConfig) -> None:
+    parts = _executor_services(config)
+    for name in WORKERS:
+        service = doc["services"][name]
+        service["environment"] = {**service["environment"], **parts["worker"]["environment"]}
+        for key in ("networks", "depends_on", "secrets"):
+            if key in parts["worker"]:
+                service[key] = copy.deepcopy(parts["worker"][key])
+    doc["services"]["model-launcher"] = parts["model-launcher"]
+    doc["services"]["api"] = {**doc["services"].get("api", {}), **parts["api"]}
+
+
 def _overlay(config: DeployConfig) -> str:
     doc: dict[str, Any] = {
         "services": {name: {"deploy": {"replicas": n}} for name, n in _replicas(config).items()}
@@ -80,6 +148,8 @@ def _overlay(config: DeployConfig) -> str:
         doc["services"][name]["environment"] = {
             "PEYTO_WORKER_DRAIN_SECONDS": str(worker.drain_seconds)
         }
+    if _docker_models(config):
+        _add_executor(doc, config)
     # The monitor compares job durations with these windows (job_durations check).
     doc["services"]["monitor"]["environment"] = config.drain_env()
     if config.secrets.store == "keychain":
@@ -98,6 +168,8 @@ def _profiles(config: DeployConfig) -> list[str]:
         profiles.append("prefect")
     if config.target == "compose" and config.lineage:
         profiles.append("lineage-ui")
+    if _docker_models(config):
+        profiles.append("executor")
     return profiles
 
 

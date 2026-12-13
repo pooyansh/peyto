@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -26,7 +27,7 @@ def _example(name: str) -> DeployConfig:
     return load_config(EXAMPLES / f"{name}.peyto.deploy.yaml")
 
 
-@pytest.mark.parametrize("example", ["dev", "cloud"])
+@pytest.mark.parametrize("example", ["dev", "cloud", "dev-docker"])
 def test_rendering_matches_the_golden_files(example: str, check_golden: GoldenCheck) -> None:
     check_golden(example, render(_example(example)))
 
@@ -178,3 +179,87 @@ def test_the_monitor_learns_the_drain_windows_to_judge_job_durations() -> None:
         "PEYTO_DRAIN_SECONDS_EXPERIMENT": "90",
         "PEYTO_DRAIN_SECONDS_INFERENCE": "90",
     }  # no platform maximum on compose
+
+
+def _docker_cloud() -> DeployConfig:
+    base = _example("cloud")
+    models = base.models.model_copy(
+        update={"executor": "docker", "allowed_repositories": ("registry.internal:5000/models",)}
+    )
+    return base.model_copy(update={"models": models})
+
+
+def test_docker_models_adds_executor_profile_and_env() -> None:
+    files = render(_example("dev-docker"))
+    assert "--profile executor" in files["command.txt"]
+    services = yaml.safe_load(files["compose.peyto.yaml"])["services"]
+    worker = services["worker-exp"]["environment"]
+    assert worker["PEYTO_EXECUTOR"] == "launcher"
+    assert worker["PEYTO_LAUNCHER_URL"] == "http://model-launcher:8090"
+    assert worker["PEYTO_RUNS_DIR"] == "/var/lib/peyto/runs"
+    assert worker["PEYTO_DEPLOYMENT"] == "peyto"
+    assert json.loads(worker["PEYTO_EXECUTOR_PROFILES"])["default"]["memory_mib"] == 2048
+    assert worker["PEYTO_RUN_GRACE_SECONDS"] == "3600"
+    assert worker["PEYTO_RUN_DIR_RETENTION_HOURS"] == "24"
+    assert worker["PEYTO_WORKER_DRAIN_SECONDS"] == "90"  # the existing keys survive
+    launcher = services["model-launcher"]["environment"]
+    assert launcher["PEYTO_LAUNCHER_ALLOWED_REPOS"] == "localhost:5050/peyto/models"
+    assert launcher["PEYTO_RUNS_VOLUME"] == "peyto_peyto-runs"
+    assert launcher["PEYTO_LAUNCHER_INSECURE_DEV"] == "1"
+    assert services["api"]["environment"]["PEYTO_EXECUTOR_BACKEND"] == "docker"
+    assert "launcher" in services["worker-exp"]["networks"]
+    assert "default" in services["worker-exp"]["networks"]  # naming networks drops the default
+
+
+def test_inprocess_renders_unchanged() -> None:
+    for example in ("dev", "cloud"):
+        files = render(_example(example))
+        assert "launcher" not in files["compose.peyto.yaml"]
+        assert "executor" not in files["command.txt"]
+        assert "PEYTO_EXECUTOR" not in files["compose.peyto.yaml"]
+
+
+def test_launcher_token_only_on_cloud() -> None:
+    dev = render(_example("dev-docker"))["compose.peyto.yaml"]
+    assert "launcher_token" not in dev and "PEYTO_LAUNCHER_TOKEN" not in dev
+    cloud = yaml.safe_load(render(_docker_cloud())["compose.peyto.yaml"])["services"]
+    for name in ("model-launcher", "worker-exp", "worker-inf"):
+        assert cloud[name]["secrets"] == ["launcher_token"]
+        assert cloud[name]["environment"]["PEYTO_LAUNCHER_TOKEN_FILE"] == (
+            "/run/secrets/launcher_token"
+        )
+    assert "PEYTO_LAUNCHER_INSECURE_DEV" not in cloud["model-launcher"]["environment"]
+    assert "data" in cloud["worker-exp"]["networks"]
+
+
+def test_runs_dir_owned_by_peyto_in_dockerfile() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "/var/lib/peyto/runs" in dockerfile
+    assert "chown peyto /var/lib/peyto/work /var/lib/peyto/scheduler /var/lib/peyto/runs" in (
+        dockerfile
+    )
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
+@pytest.mark.parametrize("which", ["dev-docker", "cloud-docker"])
+def test_compose_accepts_the_docker_models_output(
+    which: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode != 0:
+        pytest.skip("docker compose unavailable")
+    config = _docker_cloud() if which == "cloud-docker" else _example("dev-docker")
+    out = tmp_path / "out"
+    write_rendered(render(config, str(out)), out)
+    if which == "cloud-docker":
+        secrets = tmp_path / "secrets"
+        ensure_local_secrets(FileStore(secrets), https_port=8443, materialize=True)
+        monkeypatch.setenv("PEYTO_SECRETS_HOST_DIR", str(secrets))
+    args = compose_args(config, str(out))
+    result = subprocess.run(
+        ["docker", "compose", *args, "config", "-q"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

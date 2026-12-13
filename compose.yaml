@@ -214,6 +214,7 @@ services:
       PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
     volumes:
       - workdir-exp:/var/lib/peyto/work
+      - peyto-runs:/var/lib/peyto/runs
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_healthy}
@@ -232,6 +233,7 @@ services:
       PEYTO_IMAGE_TAG: ${PEYTO_VERSION:-local}
     volumes:
       - workdir-inf:/var/lib/peyto/work
+      - peyto-runs:/var/lib/peyto/runs
     depends_on:
       feast-apply: {condition: service_completed_successfully}
       mlflow: {condition: service_healthy}
@@ -390,6 +392,26 @@ services:
     volumes:
       - registry-data:/var/lib/registry
 
+# Model containers (docker compose --profile executor): a worker with models.executor: docker
+# asks this service to start them. It is the only service with the Docker socket, which is
+# root-equivalent on the Docker host, so it takes a few validated fields and builds every
+# container from a fixed template (no network, read-only, uid 10001). It never touches run
+# files: the daemon mounts subpaths of the peyto-runs volume. Needs Docker Engine >= 26.
+  model-launcher:
+    <<: *peyto
+    profiles: ["executor"]
+    command: ["peyto-launcher", "--host", "0.0.0.0", "--port", "8090"]
+    # The socket's group on the host (stat -c %g /var/run/docker.sock); 0 works on Docker Desktop.
+    user: "10001:${DOCKER_GID:-0}"
+    environment:
+      PEYTO_RUNS_VOLUME: ${PEYTO_RUNS_VOLUME:-peyto_peyto-runs}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [launcher]
+    healthcheck:
+      <<: *health-probe
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8090/healthz')"]
+
 volumes:
   pgdata:
   feastdata:
@@ -401,3 +423,8 @@ volumes:
   schedulerdata:
   prefectdata:
   registry-data:
+  peyto-runs:
+
+networks:
+  launcher:
+    internal: true  # only the workers and the launcher join it

@@ -174,6 +174,7 @@ COMPOSE_SECRETS = (
     "feast-db.crt",
     "feast-db.key",
     "feast_db_password",
+    "launcher_token",
     "marquez-db.crt",
     "marquez-db.key",
     "marquez_db_password",
@@ -514,6 +515,8 @@ def ensure_local_secrets(
 
     gen.secret("bootstrap_admin_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
     gen.secret("scheduler_api_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
+    # Bearer token between the workers and peyto-launcher (models.executor: docker).
+    gen.secret("launcher_token", secrets.token_urlsafe(SECRET_BYTES))
     # Optional alert webhook URL: an empty value keeps alerts "recorded only"; never rotated.
     if not gen.has("alert_webhook"):
         store.put("alert_webhook", "")

@@ -1,0 +1,13 @@
+# The dev stack with model containers: image-only models train, backtest and predict in
+# containers with no network, started by the model-launcher service (profile executor).
+# The local registry (profile registry) listens on 127.0.0.1:5050. Build images into it first (docs/deploy.md, "Model containers on Docker").
+version: 1
+name: peyto
+target: compose
+secrets:
+  store: none
+sso:
+  provider: none
+models:
+  executor: docker
+  allowed_repositories: [localhost:5050/peyto/models]
