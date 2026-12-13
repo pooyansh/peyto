@@ -51,7 +51,7 @@ class SubprocessExecutor:
     """Starts ``<command> run --dir D --launch ID`` in a new session and watches it."""
 
     kind: ClassVar[str] = "subprocess"
-    detachable: ClassVar[bool] = True
+    detachable: ClassVar[bool] = False  # the child shares its worker's fate across deploys
     file_based: ClassVar[bool] = True
 
     def __init__(

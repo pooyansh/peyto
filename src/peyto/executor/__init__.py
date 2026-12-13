@@ -9,7 +9,9 @@ from peyto.executor.port import Executor
 __all__ = ["BACKENDS", "build_executor", "container_backend", "executor_for", "is_detachable"]
 
 BACKENDS = ("inprocess", "subprocess", "launcher", "docker")
-DETACHABLE_KINDS = frozenset({"subprocess", "launcher", "docker", "ecs"})
+# A subprocess child dies with its worker container and its pid means nothing in another one, so
+# only container backends outlive a worker.
+DETACHABLE_KINDS = frozenset({"launcher", "docker", "ecs"})
 ENV_VAR = "PEYTO_EXECUTOR"
 _DEFAULT = "inprocess"
 BACKEND_ENV_VAR = "PEYTO_EXECUTOR_BACKEND"

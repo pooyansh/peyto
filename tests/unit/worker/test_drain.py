@@ -277,7 +277,7 @@ def test_stop_before_run_started_detaches_when_run_starts(
     h.drain.job_started(_lease(), h.keeper)
     h.drain.request_stop()
     assert not h.exited.wait(0.2)  # no run yet: the window applies
-    h.drain.run_started(_handle("subprocess"))
+    h.drain.run_started(_handle("docker"))
     assert h.exited.wait(WAIT)
     assert h.releases[0][1] == "worker stopping; run detached"
 
@@ -310,3 +310,14 @@ def test_release_reason_mentions_detached(monkeypatch: pytest.MonkeyPatch) -> No
     h.drain.request_stop()
     assert h.exited.wait(WAIT)
     assert "detached" in h.releases[0][1]
+
+
+def test_subprocess_run_keeps_the_drain_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=0.4)
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("subprocess"))  # a child cannot outlive its worker container
+    h.drain.request_stop()
+    assert not h.exited.wait(0.2)
+    assert h.exited.wait(WAIT)
+    assert h.releases[0][1] == "worker stopping"
+    h.ctx.detaching.set.assert_not_called()
