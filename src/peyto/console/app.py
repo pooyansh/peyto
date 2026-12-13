@@ -59,6 +59,16 @@ __all__ = ["connection_kwargs", "create_app", "main"]
 
 DSN_ENV = "PEYTO_CONSOLE_DSN"
 _LOG = logging.getLogger(__name__)
+# The pages are server-rendered with one inline <style> block and no script, image or font.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
 HEALTHZ_PATH = "/healthz"
@@ -286,6 +296,15 @@ def create_app(
 
     if mode is not AuthMode.NONE:  # in the default mode the headers are never read
         app.middleware("http")(sign_in)
+
+    @app.middleware("http")  # added last, so it wraps sign-in: refusals carry the headers too
+    async def security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
 
     def render(
         request: Request,
