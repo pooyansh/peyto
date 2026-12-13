@@ -831,6 +831,32 @@ the ones shared by all active keys of `P`; if they differ, the command exits 2 n
 and you must pass `--roles` to say which roles the new key gets. A principal with no active key
 exits 2. Empty roles are rejected everywhere (`create-key`, `bootstrap-key`, `--roles`).
 
+### Revoking keys and bootstrap rotation
+
+`peyto-api list-keys [--principal P] [--dsn DSN]` prints one line per stored key: the first 12 hex
+digits of its sha256 (the key id), its state (`active`, `expired`, `revoked`), principal, roles,
+end time and a `bootstrap` flag. The key itself is not stored and never shown. To find the id of a
+key you hold, hash it without a trailing newline: `printf %s "$KEY" | sha256sum`.
+
+`peyto-api revoke-key ID [--grace 24h | --at 2026-12-20T00:00:00Z] [--force] [--dsn DSN]` (DSN
+default `PEYTO_API_DSN`) ends a key. `ID` is the sha256 hex or a prefix of at least 8 digits; an
+unknown or ambiguous prefix and a key that already ended exit 2. Without `--grace` or `--at` the
+key gets 401 at once (`revoked_at`); with one it keeps working until then (`expires_at`, never
+later than an end it already had). The row stays, and `core.api_key_events` records the action,
+the key's sha256 and principal, the actor (`cli:<user>`, or `api` for `DELETE /v1/keys/ID`) and the
+time. The last active admin key is refused unless `--force`.
+
+`bootstrap-key` marks the keys it stores. When it stores a new key for a principal, every other
+active bootstrap key of that principal ends after `--grace` (default `$PEYTO_BOOTSTRAP_GRACE`, else
+`24h`), each with a `bootstrap_supersede` event; a later end is never moved, and running the same
+secret again does nothing. Keys of other principals, and keys made with `create-key` or the API,
+are untouched. Keys bootstrapped before this feature carry no mark: after the first `init --force`
+end them by hand with `list-keys` and `revoke-key --grace`.
+
+Rotation with the compose overlay: `peyto-secrets init --force`, run the `bootstrap-key` one-shot
+again, restart `scheduler` and any client of the admin key, then (optionally, to end the old keys
+before the grace) `exec api peyto-api revoke-key ID`. After the grace, the old keys get 401.
+
 ### Keys in the overlay
 
 The one-shot `bootstrap-key` registers `bootstrap_admin_key` (role `admin`, principal `admin`) and
