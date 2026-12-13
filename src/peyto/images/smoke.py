@@ -22,7 +22,7 @@ from peyto.executor.port import (
 from peyto.executor.rundir import StagedInputs, materialize, new_launch_id, out_dir, read_outcome
 from peyto.executor.rundir import stage_inputs as stage
 from peyto.images.process import Runner
-from peyto.images.sandbox import Mount, sandbox_command
+from peyto.images.sandbox import RUNNER_GID, RUNNER_UID, RUNNER_USER, Mount, sandbox_command
 from peyto.registry.port import FetchedArtifact
 from peyto.runner.contract import Op, Role, RunRequest
 from peyto.testing import make_inputs
@@ -39,6 +39,22 @@ class SmokeFailed(RuntimeError):
     """The image did not fit or predict through the runner contract."""
 
 
+def _container_user(run_dir: Path) -> str:
+    """The user the container runs as, never root.
+
+    The host user owns the temporary run directory, so it can write ``out`` on Linux and macOS.
+    When the build itself runs as root (CI), the container uses the runner user instead and the
+    run directory is handed over to it.
+    """
+    if os.getuid() != 0:
+        return f"{os.getuid()}:{os.getgid()}"
+    for directory, _, files in os.walk(run_dir):
+        os.chown(directory, RUNNER_UID, RUNNER_GID)
+        for name in files:
+            os.chown(Path(directory, name), RUNNER_UID, RUNNER_GID)
+    return RUNNER_USER
+
+
 def _launch(
     run: Runner, image: ImageRef, runs_root: Path, staged: StagedInputs, request: RunRequest
 ) -> RunOutcome:
@@ -49,8 +65,7 @@ def _launch(
         Mount(out_dir(run_dir, launch_id), f"{CONTAINER_RUN_DIR}/launches/{launch_id}/out"),
     )
     command = ["run", "--dir", CONTAINER_RUN_DIR, "--launch", launch_id]
-    # The host user owns the temporary run directory, so it can write ``out`` on Linux and macOS.
-    user = f"{os.getuid()}:{os.getgid()}"
+    user = _container_user(run_dir)
     done = run(sandbox_command(image, command, user=user, mounts=mounts))
     try:
         return read_outcome(run_dir, launch_id, RunStatus("exited", done.returncode))
