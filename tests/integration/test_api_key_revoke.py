@@ -191,6 +191,31 @@ def test_the_http_delete_is_audited_too(api_client: ApiClientFactory, db: Db) ->
     assert (action, principal) == ("revoke", "rv6") and actor.startswith("api:")
 
 
+def test_the_http_delete_refuses_to_revoke_the_last_active_admin_key(
+    api_client: ApiClientFactory, db: Db
+) -> None:
+    client = api_client(roles=("admin",), principal="only-admin")
+    own = client.headers["X-API-Key"]
+    db["super"].execute(
+        "UPDATE core.api_keys SET revoked_at = now()"
+        " WHERE 'admin' = ANY (roles) AND revoked_at IS NULL AND key_sha256 <> %s",
+        (hash_key(own),),
+    )
+    assert client.delete(f"/v1/keys/{hash_key(own).hex()}").status_code == 409
+    assert client.get("/v1/plugins").status_code == 200  # still active
+
+
+def test_the_http_delete_of_an_already_revoked_or_unknown_key_is_404(
+    api_client: ApiClientFactory, db: Db
+) -> None:
+    client = api_client(roles=("admin",))
+    key = make_key(db["api"], "rv7", ["viewer"])
+    assert client.delete(f"/v1/keys/{hash_key(key).hex()}").status_code == 204
+    assert client.delete(f"/v1/keys/{hash_key(key).hex()}").status_code == 404
+    assert client.delete(f"/v1/keys/{'0' * 64}").status_code == 404
+    assert client.delete(f"/v1/keys/{hash_key(key).hex().upper()}").status_code == 404
+
+
 def test_list_keys_shows_ids_and_states_but_never_a_key(
     db: Db, api_dsn: str, capsys: pytest.CaptureFixture[str]
 ) -> None:

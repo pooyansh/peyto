@@ -131,7 +131,9 @@ def _create_key(args: argparse.Namespace) -> None:
         print("peyto-api: --roles must not be empty", file=sys.stderr)
         raise SystemExit(2)
     with connect(args.dsn) as conn:
-        row = conn.execute("SELECT core.create_api_key(%s, %s)", (args.principal, roles)).fetchone()
+        row = conn.execute(
+            "SELECT core.create_api_key(%s, %s, NULL)", (args.principal, roles)
+        ).fetchone()
         conn.commit()
     assert row is not None
     print(row[0])
