@@ -38,7 +38,7 @@ from peyto.deploy.config import (
 )
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
-from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE
+from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE, EXECUTOR_SECRETS
 from peyto.secrets_cli.cli import secret_env
 from peyto.secrets_cli.stores import SecretStore, StoreError, open_keychain
 
@@ -86,7 +86,11 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     fresh = render(config, shown, repo_env=_repo_env(root))
     problems = [f"stale: {name}" for name in stale_files(fresh, path)]
     if config.target == "compose-cloud" and config.secrets.store == "file":
-        names = compose_secret_names(root)
+        names = [
+            n
+            for n in compose_secret_names(root)
+            if config.models.executor == "docker" or n not in EXECUTOR_SECRETS
+        ]
         missing = missing_file_secrets(names, _secrets_folder(config, root))
         problems += [f"missing secret: {name}" for name in missing]
         port_problem = dex_port_problem(_secrets_folder(config, root), config.front_door.https_port)
@@ -94,7 +98,7 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
             problems.append(port_problem)
     if config.target == "compose-cloud" and config.secrets.store == "keychain":
         keychain = open_keychain(config.secret_namespace)
-        problems += [f"missing secret: {name}" for name in _missing_in(keychain)]
+        problems += [f"missing secret: {name}" for name in _missing_in(keychain, config)]
     for line in problems:
         print(line)
     if problems:
@@ -104,13 +108,14 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     return _live(config, root, timeout) if live else EXIT_OK
 
 
-def _missing_in(store: SecretStore) -> list[str]:
+def _missing_in(store: SecretStore, config: DeployConfig) -> list[str]:
     """Stored compose secrets the store lacks (derived-at-use ones are built, not stored).
 
     Each name is read, not looked up in the store's index, so an item removed from the keychain
     behind the index's back is reported too.
     """
-    stored = [name for name in COMPOSE_SECRETS if name not in DERIVED_AT_USE]
+    wanted = (*COMPOSE_SECRETS, *(EXECUTOR_SECRETS if config.models.executor == "docker" else ()))
+    stored = [name for name in wanted if name not in DERIVED_AT_USE]
     return sorted(name for name in stored if store.get(name) is None)
 
 
@@ -185,7 +190,7 @@ def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]
     env = dict(os.environ)
     if config.secrets.store == "keychain":
         store = open_keychain(config.secret_namespace)
-        missing = _missing_in(store)
+        missing = _missing_in(store, config)
         if missing:
             shown_names = ", ".join(missing)
             print(

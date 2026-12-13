@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from fakes import EXITED, GONE, NOW, RUNNING, FakeClock, FakeExecutor, make_handle
@@ -181,3 +182,22 @@ def test_gpu_profile_is_isolated() -> None:
 def test_profile_rejects_non_positive_limits() -> None:
     with pytest.raises(ValueError):
         ResourceProfile("bad", cpu=0, memory_mib=1)
+
+
+def test_build_executor_knows_the_container_backends(tmp_path: Path) -> None:
+    from peyto.executor import build_executor, is_detachable
+    from peyto.executor.launcher_client import LauncherExecutor
+
+    built = build_executor(
+        {
+            "PEYTO_EXECUTOR": "launcher",
+            "PEYTO_LAUNCHER_URL": "http://model-launcher:8090",
+            "PEYTO_RUNS_DIR": str(tmp_path),
+        }
+    )
+    assert isinstance(built, LauncherExecutor)
+    assert is_detachable("launcher") and is_detachable("docker") and not is_detachable("inprocess")
+    with pytest.raises(ValueError, match="PEYTO_LAUNCHER_URL"):
+        build_executor({"PEYTO_EXECUTOR": "launcher"})
+    with pytest.raises(ValueError, match="PEYTO_RUNS_DIR"):
+        build_executor({"PEYTO_EXECUTOR": "docker"})

@@ -42,6 +42,7 @@ __all__ = [
     "new_launch_id",
     "out_dir",
     "read_outcome",
+    "reuse_launch_ids",
     "run_dir_for",
     "stage_inputs",
 ]
@@ -51,6 +52,7 @@ OOM_EXIT_CODE = 137
 SIGTERM_EXIT_CODE = 143
 MAX_RESULT_BYTES = 1 << 20
 _BYTES_PER_MB = 1 << 20
+_LAUNCH_ID = re.compile(r"^[0-9a-f]{16}$")
 _FOLD_KEY = re.compile(r"^[0-9a-f]{64}$")
 _MAX_OUTPUT_ENV = "PEYTO_RUN_MAX_OUTPUT_MB"
 
@@ -139,6 +141,21 @@ def materialize(staged: StagedInputs, runs_root: Path, request: RunRequest, laun
     write_json_atomic(final_in / "request.json", request.to_json())
     out_dir(run, launch_id).mkdir(parents=True, exist_ok=True)
     return run
+
+
+def reuse_launch_ids(reuse: tuple[str, ...]) -> tuple[str, ...]:
+    """Launch ids named by a request's relative ``launches/<id>/out/folds`` reuse entries."""
+    found: list[str] = []
+    for entry in reuse:
+        parts = Path(entry).parts
+        if (
+            len(parts) >= 3
+            and parts[0] == "launches"
+            and parts[2] == "out"
+            and _LAUNCH_ID.match(parts[1])
+        ):
+            found.append(parts[1])
+    return tuple(found)
 
 
 def _invalid(message: str) -> RunFailed:

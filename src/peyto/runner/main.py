@@ -144,13 +144,19 @@ def _load_artifact(run: Path, request: RunRequest) -> FetchedArtifact | None:
     return FetchedArtifact(run / "in" / "artifact", manifest, request.artifact_id or "")
 
 
-def _reuse_folds(request: RunRequest, keys: Sequence[str], out_folds: Path) -> frozenset[str]:
-    """Link or copy finished fold files of earlier launches whose fingerprint and schema match."""
+def _reuse_folds(
+    run: Path, request: RunRequest, keys: Sequence[str], out_folds: Path
+) -> frozenset[str]:
+    """Link or copy finished fold files of earlier launches whose fingerprint and schema match.
+
+    A relative ``reuse`` entry is relative to the run directory, which is how a container sees
+    it (the worker's own paths do not exist there).
+    """
     expected = output_schema(request.quantiles)
     reused: set[str] = set()
     for source in request.reuse:
         for key in keys:
-            candidate = Path(source) / f"{key}.arrow"
+            candidate = run / source / f"{key}.arrow"
             if key in reused or candidate.is_symlink() or not candidate.is_file():
                 continue
             try:
@@ -214,7 +220,7 @@ def _execute(
     if request.op == "folds":
         out_folds = out / FOLDS_DIR
         out_folds.mkdir(exist_ok=True)
-        skip = _reuse_folds(request, ops.fold_fingerprints(ws), out_folds)
+        skip = _reuse_folds(run, request, ops.fold_fingerprints(ws), out_folds)
         on_fold = _write_fold(out_folds)
         log.line(f"folds total={len(request.folds)} reused={len(skip)}")
     return ops.execute(ws, plugins=plugins, skip=skip, on_fold=on_fold)

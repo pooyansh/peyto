@@ -7,10 +7,18 @@ import logging
 import os
 import signal
 import sys
+import threading
+from datetime import timedelta
 
 import psycopg
 
 from peyto.config.secrets import resolve_or_exit
+from peyto.executor import is_detachable
+from peyto.executor.sweep import (
+    DEFAULT_GRACE_SECONDS,
+    DEFAULT_RETENTION_HOURS,
+    run_sweeper,
+)
 from peyto.features.factory import build_feature_source
 from peyto.monitor import PostgresSink
 from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
@@ -42,6 +50,13 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
         deps_policy=settings.deps_check,
         sink=PostgresSink(connect) if queue == "monitoring" else None,
     )
+
+
+def _start_sweeper(ctx: WorkerContext, stop: threading.Event) -> None:
+    """Sweep this deployment's model runs (one sweeper wins the advisory lock per round)."""
+    grace = int(os.environ.get("PEYTO_RUN_GRACE_SECONDS", DEFAULT_GRACE_SECONDS))
+    hours = int(os.environ.get("PEYTO_RUN_DIR_RETENTION_HOURS", DEFAULT_RETENTION_HOURS))
+    run_sweeper(ctx, stop, grace=timedelta(seconds=grace), retention=timedelta(hours=hours))
 
 
 def _drain_seconds(text: str) -> int:
@@ -81,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"peyto-worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     drain = Drain(ctx, seconds=args.drain_seconds)
+    ctx.attach_drain(drain)
+    if is_detachable(ctx.executor.kind):
+        _start_sweeper(ctx, drain.stop)
     drain.start()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: drain.request_stop())

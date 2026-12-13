@@ -32,6 +32,7 @@ OPT_IN_PROFILES = {
     "prefect-server": ["prefect"],
     "prefect-scheduler": ["prefect"],
     "registry": ["registry"],
+    "model-launcher": ["executor"],
 }
 
 
@@ -340,3 +341,43 @@ def test_base_file_has_no_start_interval_so_it_runs_on_older_engines(
 def test_local_registry_listens_on_loopback_only(services: dict[str, dict[str, Any]]) -> None:
     ports = services["registry"]["ports"]
     assert ports and all(str(p).startswith("127.0.0.1:") for p in ports)
+
+
+def test_only_the_launcher_has_the_docker_socket(services: dict[str, dict[str, Any]]) -> None:
+    holders = {
+        name
+        for name, service in services.items()
+        if any("docker.sock" in str(v) for v in service.get("volumes", []))
+    }
+    assert holders == {"model-launcher"}
+    launcher = services["model-launcher"]
+    assert launcher["volumes"] == ["/var/run/docker.sock:/var/run/docker.sock"]  # no run files
+    assert launcher["networks"] == ["launcher"]
+    assert launcher["user"].startswith("10001:")
+
+
+def test_workers_share_the_runs_volume_and_the_launcher_network_is_internal(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    for name in ("worker-exp", "worker-inf"):
+        assert "peyto-runs:/var/lib/peyto/runs" in services[name]["volumes"]
+    loaded = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    assert loaded["networks"]["launcher"]["internal"] is True
+    assert "peyto-runs" in loaded["volumes"]
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
+def test_docker_compose_config_validates_with_the_executor_and_registry_profiles() -> None:
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("docker compose unavailable")
+    result = subprocess.run(
+        [
+            *("docker", "compose", "-f", str(COMPOSE)),
+            *("--profile", "executor", "--profile", "registry", "config", "-q"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

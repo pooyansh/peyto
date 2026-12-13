@@ -570,6 +570,10 @@ secrets:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.crt
   marquez-db.key:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez-db.key
+  # Only used with models.executor: docker (the rendered overlay hands it to the launcher and
+  # the workers).
+  launcher_token:
+    file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/launcher_token
   marquez_db_password:
     file: ${PEYTO_SECRETS_HOST_DIR:-./secrets}/marquez_db_password
   minio_aws_credentials:

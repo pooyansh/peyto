@@ -133,8 +133,9 @@ def test_cleanup_removes_the_launch_directory(tmp_path: Path) -> None:
     assert executor.list_runs() == []
 
 
-def test_detachable_true() -> None:
-    assert SubprocessExecutor.detachable is True and SubprocessExecutor.file_based is True
+def test_subprocess_is_not_detachable() -> None:
+    # A child dies with its worker container and a pid means nothing in another one.
+    assert SubprocessExecutor.detachable is False and SubprocessExecutor.file_based is True
 
 
 def test_image_placement_is_refused() -> None:

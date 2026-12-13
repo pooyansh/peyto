@@ -17,6 +17,7 @@ import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -25,22 +26,27 @@ import psycopg
 import pyarrow as pa
 
 from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, ForecastOutput
+from peyto.executor import is_detachable
 from peyto.executor.port import (
     DEFAULT_PROFILE,
     Detached,
+    Executor,
+    ExecutorError,
+    ExecutorUnavailable,
     ImageRef,
     PreparedRun,
     ResourceProfile,
+    RunFailed,
     RunHandle,
     wait_for,
 )
-from peyto.executor.rundir import materialize, new_launch_id, stage_inputs
-from peyto.jobqueue.client import Lease, QueueClient
+from peyto.executor.rundir import materialize, new_launch_id, run_dir_for, stage_inputs
+from peyto.jobqueue.client import Lease, LeaseLost, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.placement import Placement
 from peyto.registry.loader import PluginNotInstalled
 from peyto.registry.port import FetchedArtifact
-from peyto.runner.contract import Fold, Op, Role, RunRequest, canonical_json
+from peyto.runner.contract import Fold, Op, Role, RunRequest, canonical_json, format_ts
 from peyto.runner.ops import RunOutcome, Workspace
 from peyto.specs.model import ForecastSpec
 from peyto.worker.context import WorkerContext
@@ -54,6 +60,7 @@ __all__ = [
     "fit",
     "fit_incremental",
     "folds",
+    "inputs_as_of",
     "placed_ref",
     "predict",
     "profile_of",
@@ -228,7 +235,7 @@ def _confirm_ended(ctx: WorkerContext, lease: Lease) -> bool | None:
             row = conn.execute(
                 "SELECT state FROM core.jobs WHERE id = %s", (lease.job.id,)
             ).fetchone()
-    except psycopg.Error:
+    except (psycopg.Error, OSError):
         return None
     if row is None:
         return None
@@ -239,7 +246,7 @@ def _record(conn: psycopg.Connection[Any], lease: Lease, runs: AttemptRuns) -> N
     QueueClient(conn).record_manifest(lease, {"executor": runs.block()}, strict=True)
 
 
-def _handle_entry(handle: RunHandle) -> dict[str, Any]:
+def _handle_entry(handle: RunHandle, adopted_from: int | None = None) -> dict[str, Any]:
     data = handle.to_json()
     return {
         "kind": data["kind"],
@@ -249,8 +256,62 @@ def _handle_entry(handle: RunHandle) -> dict[str, Any]:
         "launch_id": data["launch_id"],
         "image": data["image"],
         "started_at": data["started_at"],
-        "adopted_from": None,
+        "adopted_from": adopted_from,
     }
+
+
+@dataclass(frozen=True)
+class PreviousAttempt:
+    """An earlier attempt of the job, as its run row recorded it.
+
+    Attributes:
+        attempt: The attempt number.
+        outcome: How it ended (``preempted`` for a release), ``None`` while unfinished.
+        as_of: The knowledge time the attempt was claimed with.
+        block: Its ``manifest.executor`` block, if it recorded one.
+    """
+
+    attempt: int
+    outcome: str | None
+    as_of: datetime
+    block: Mapping[str, Any] | None
+
+
+def _previous_blocks(conn: psycopg.Connection[Any], lease: Lease) -> list[PreviousAttempt]:
+    """The job's earlier attempts, newest first."""
+    rows = conn.execute(
+        "SELECT attempt, outcome, as_of, manifest -> 'executor' FROM core.runs"
+        " WHERE job_id = %s AND attempt < %s ORDER BY attempt DESC",
+        (lease.job.id, lease.attempt),
+    ).fetchall()
+    return [PreviousAttempt(int(a), o, as_of, block) for a, o, as_of, block in rows]
+
+
+def inputs_as_of(ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease) -> datetime:
+    """The knowledge time a train or backtest builds its inputs at, pinned across preemptions.
+
+    A claim stamps the attempt with ``now``, so after a detach the new attempt's inputs would
+    differ from the running container's and it could never be adopted. If the previous attempt
+    was preempted and recorded an executor block, its ``inputs_as_of`` (else its own ``as_of``)
+    is used again, which chains across any number of preemptions. After a failure or lease loss
+    the inputs are fresh. The value is recorded in the attempt's executor block. With an
+    executor that keeps no files nothing is recorded and ``lease.as_of`` stands.
+    """
+    if not ctx.executor.file_based:
+        return lease.as_of
+    pinned = lease.as_of
+    for earlier in _previous_blocks(conn, lease):  # newest first
+        if earlier.outcome != "preempted":
+            break  # a failure or a lost lease: the inputs are fresh
+        if earlier.block is not None:  # preempted before it recorded anything: look further back
+            recorded = earlier.block.get("inputs_as_of")
+            pinned = datetime.fromisoformat(recorded) if recorded else earlier.as_of
+            break
+    attempt = _attempt_runs(lease)
+    attempt.inputs_as_of = format_ts(pinned)
+    # Recorded at once, so a stop before the first run still leaves the pin for the next attempt.
+    _record(conn, lease, attempt)
+    return pinned
 
 
 def _plugins_of(ref: ModelRef) -> Mapping[str, type[Forecaster]] | None:
@@ -286,6 +347,115 @@ def _run_in_memory(
         ctx.executor.cleanup(handle)
 
 
+@dataclass(frozen=True)
+class _Launched:
+    """A finished run: its outcome and every handle whose files and record are still held."""
+
+    outcome: RunOutcome
+    handles: tuple[RunHandle, ...]
+    run_dir: Path
+
+
+def _entry_handle(
+    executor: Executor, key: str, entry: Mapping[str, Any], queue: str
+) -> RunHandle | None:
+    """The handle a block entry describes, or ``None`` if another executor made it."""
+    if entry.get("kind") != executor.kind:
+        return None
+    return executor.attach({**entry, "run_key": key, "queue": queue})
+
+
+def _kill_quietly(executor: Executor, handle: RunHandle) -> None:
+    try:
+        executor.kill(handle, "superseded by a new attempt")
+        executor.cleanup(handle)
+    except ExecutorError as exc:  # the new launch goes on: the sweeper catches what is left
+        log.warning("could not stop earlier run %s: %s", handle.run_key, exc)
+
+
+def _superseded_keys(runs: Mapping[str, Any], key: str, role: Role) -> list[str]:
+    """Keys of an attempt's runs of ``role`` that a run of ``key`` replaces.
+
+    One job can run several keys of one role in a row: an incremental fit that fails and the
+    full fit it falls back to. Retrying the first must not kill the later one, which the retry may
+    still reach. So when ``key`` is one of the attempt's runs, only the ones started before it are
+    superseded (the order is by ``started_at``, since JSON objects keep no order). When it is not
+    (the inputs changed), every run of the role is.
+    """
+    same = sorted(
+        (k for k, entry in runs.items() if entry.get("role") == role),
+        key=lambda k: str(runs[k].get("started_at", "")),
+    )
+    if key not in same:
+        return same
+    return same[: same.index(key)]
+
+
+def _takeover(
+    executor: Executor, previous: Sequence[PreviousAttempt], key: str, role: Role, queue: str
+) -> None:
+    """Kill and clean up earlier runs of the same role that this run replaces."""
+    for attempt in previous:
+        runs = (attempt.block or {}).get("runs", {})
+        for other in _superseded_keys(runs, key, role):
+            handle = _entry_handle(executor, other, runs[other], queue)
+            if handle is not None:
+                _kill_quietly(executor, handle)
+                shutil.rmtree(handle.run_dir, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class _Adopted:
+    handle: RunHandle
+    from_attempt: int
+    outcome: RunOutcome | None  # already read when the run had ended
+
+
+def _try_adopt(
+    executor: Executor, previous: Sequence[PreviousAttempt], key: str, queue: str
+) -> _Adopted | None:
+    """The newest earlier run of ``key`` that is still running or ended with an ok result.
+
+    Anything else (an error result, an out-of-memory kill, a timeout, a vanished run) is not
+    adopted: the caller starts a new launch and reuses the finished folds.
+    """
+    for attempt in previous:
+        entry = (attempt.block or {}).get("runs", {}).get(key)
+        if entry is None:
+            continue
+        handle = _entry_handle(executor, key, entry, queue)
+        if handle is None:
+            continue
+        status = executor.status(handle)
+        if status.state == "running":
+            return _Adopted(handle, attempt.attempt, None)
+        if status.state == "exited":
+            try:
+                outcome = executor.result(handle)
+            except RunFailed:
+                continue  # an error result: try again with the folds that finished
+            return _Adopted(handle, attempt.attempt, outcome)
+    return None
+
+
+def _reusable(previous: Sequence[PreviousAttempt], key: str, run_dir: Path) -> tuple[str, ...]:
+    """``launches/<id>/out/folds`` of earlier launches of ``key`` that still hold fold files."""
+    found: list[str] = []
+    for attempt in previous:
+        entry = (attempt.block or {}).get("runs", {}).get(key)
+        if entry is None:
+            continue
+        relative = f"launches/{entry['launch_id']}/out/folds"
+        if (run_dir / relative).is_dir() and relative not in found:
+            found.append(relative)
+    return tuple(found)
+
+
+def _track(ctx: WorkerContext, handle: RunHandle) -> None:
+    if ctx.drain is not None:
+        ctx.drain.run_started(handle)
+
+
 def _run_files(
     ctx: WorkerContext,
     conn: psycopg.Connection[Any],
@@ -297,8 +467,8 @@ def _run_files(
     history: pa.Table,
     future: pa.Table | None = None,
     static: pa.Table | None = None,
-) -> tuple[RunOutcome, RunHandle]:
-    """Run through the run-directory contract: stage, start, record, wait, read."""
+) -> _Launched:
+    """Run through the run-directory contract: stage, adopt or start, record, wait, read."""
     executor = ctx.executor
     profile = ref.profile
     if ref.image is not None:
@@ -309,50 +479,131 @@ def _run_files(
     key = compute_run_key(
         lease.job.id, request.role, _fingerprint(request, staged.fingerprint, ref.image, profile)
     )
-    request = replace(request, run_key=key, wall_seconds=profile.wall_seconds)
-    launch_id = new_launch_id()
     try:
-        run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+        # Only a container that outlives its worker can be adopted: a child process cannot.
+        previous = _previous_blocks(conn, lease) if is_detachable(executor.kind) else []
+        queue = lease.job.queue
+        _takeover(executor, previous, key, request.role, queue)
+        adopted = _try_adopt(executor, previous, key, queue)
+        run_dir = run_dir_for(ctx.runs_root, key)
+        reuse = () if adopted else _reusable(previous, key, run_dir)
+        request = replace(request, run_key=key, wall_seconds=profile.wall_seconds, reuse=reuse)
+        launch_id = new_launch_id()
+        if adopted is None:
+            run_dir = materialize(staged, ctx.runs_root, request, launch_id)
+        else:
+            shutil.rmtree(staged.root, ignore_errors=True)  # the earlier run's inputs stand
     except BaseException:
         shutil.rmtree(staged.root, ignore_errors=True)
         raise
-    prepared = PreparedRun(
-        request=request,
-        launch_id=launch_id,
-        run_dir=run_dir,
-        image=ref.image,
-        profile=profile,
-        job_id=str(lease.job.id),
-        queue=lease.job.queue,
-    )
+    superseded = _superseded(executor, previous, key, queue, adopted)
     handle: RunHandle | None = None
+    ended: list[bool | None] = []  # what ``confirm_ended`` last saw, if the lease was lost
+
+    def confirm() -> bool | None:
+        ended.append(_confirm_ended(ctx, lease))
+        return ended[-1]
+
     try:
-        handle = executor.start(prepared)
-        attempt = _attempt_runs(lease)
-        if request.role in FIT_ROLES:
-            attempt.fit_image = None if ref.image is None else str(ref.image)
-        attempt.runs[key] = _handle_entry(handle)
-        _record(conn, lease, attempt)
+        if adopted is not None:
+            handle = adopted.handle
+            log.info("adopting run %s of attempt %s", key, adopted.from_attempt)
+        else:
+            if is_detachable(executor.kind):
+                # Written before the start: a start that times out may still have made the
+                # container, and the next attempt then finds it by its labels and adopts it.
+                provisional = RunHandle(
+                    executor.kind, request.role, key, launch_id, "", str(run_dir),
+                    None if ref.image is None else str(ref.image), datetime.now(UTC), queue,
+                )  # fmt: skip
+                _record_run(conn, lease, request, ref, provisional, None)
+            handle = executor.start(
+                PreparedRun(
+                    request=request,
+                    launch_id=launch_id,
+                    run_dir=run_dir,
+                    image=ref.image,
+                    profile=profile,
+                    job_id=str(lease.job.id),
+                    queue=lease.job.queue,
+                )
+            )
+        _track(ctx, handle)
+        _record_run(
+            conn, lease, request, ref, handle, None if adopted is None else adopted.from_attempt
+        )
         wait_for(
             executor,
             handle,
             check=keeper.check,
             detaching=ctx.detaching,
-            confirm_ended=lambda: _confirm_ended(ctx, lease),
+            confirm_ended=confirm,
             wall_seconds=profile.wall_seconds,
         )
-        return executor.result(handle), handle
+        outcome = adopted.outcome if adopted is not None else None
+        return _Launched(outcome or executor.result(handle), (handle, *superseded), run_dir)
     except Detached:
         raise  # the run is left alone on purpose
-    except BaseException:
-        _release(executor, handle, run_dir)
+    except LeaseLost:
+        # Only a run of an ended job is ours to remove. Otherwise another attempt may have
+        # adopted it, and its files must stay (the sweeper removes strays).
+        if ended and ended[-1] is True:
+            _release(executor, [h for h in (handle, *superseded) if h is not None], run_dir)
         raise
+    except ExecutorUnavailable:
+        # Transient (the launcher restarting, a timeout): the container may be healthy and
+        # still running, so it and its files stay. The job is deferred, and the next attempt
+        # adopts the run (or starts it again when it is gone).
+        raise
+    except BaseException:
+        _release(executor, [h for h in (handle, *superseded) if h is not None], run_dir)
+        raise
+    finally:
+        if ctx.drain is not None:
+            ctx.drain.run_finished()
 
 
-def _release(executor: Any, handle: RunHandle | None, run_dir: Path) -> None:
-    """Remove a run's launch directory and its inputs: nothing of it is needed any more."""
-    if handle is not None:
-        executor.cleanup(handle)
+def _superseded(
+    executor: Executor,
+    previous: Sequence[PreviousAttempt],
+    key: str,
+    queue: str,
+    adopted: _Adopted | None,
+) -> list[RunHandle]:
+    """Earlier launches of ``key`` that were not adopted: their containers go with this run."""
+    if adopted is not None:
+        return []
+    found: list[RunHandle] = []
+    for attempt in previous:
+        entry = (attempt.block or {}).get("runs", {}).get(key)
+        handle = None if entry is None else _entry_handle(executor, key, entry, queue)
+        if handle is not None:
+            found.append(handle)
+    return found
+
+
+def _record_run(
+    conn: psycopg.Connection[Any],
+    lease: Lease,
+    request: RunRequest,
+    ref: ModelRef,
+    handle: RunHandle,
+    adopted_from: int | None,
+) -> None:
+    attempt = _attempt_runs(lease)
+    if request.role in FIT_ROLES:
+        attempt.fit_image = None if ref.image is None else str(ref.image)
+    attempt.runs[request.run_key] = _handle_entry(handle, adopted_from)
+    _record(conn, lease, attempt)
+
+
+def _release(executor: Executor, handles: Sequence[RunHandle], run_dir: Path) -> None:
+    """Remove a run's containers and launch directories, and its inputs."""
+    for handle in handles:
+        try:
+            executor.cleanup(handle)
+        except ExecutorError as exc:  # keep going: the sweeper removes what is left
+            log.warning("could not remove run %s: %s", handle.run_key, exc)
     shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -374,7 +625,7 @@ def _execute(
         return _run_in_memory(ctx, lease, keeper, ref, request, workspace), _nothing
     if request.op in ("predict", "fit_incremental") and ref.artifact is None:
         raise ValueError(f"{request.op} on a file-based executor needs the version's artifact")
-    outcome, handle = _run_files(
+    launched = _run_files(
         ctx,
         conn,
         lease,
@@ -387,12 +638,12 @@ def _execute(
     )
 
     def discard() -> None:
-        _release(ctx.executor, handle, Path(handle.run_dir))
+        _release(ctx.executor, launched.handles, launched.run_dir)
 
     if not keep_files:
         discard()
-        return outcome, _nothing
-    return outcome, discard
+        return launched.outcome, _nothing
+    return launched.outcome, discard
 
 
 def _fit_dir(ctx: WorkerContext, lease: Lease) -> Path:
