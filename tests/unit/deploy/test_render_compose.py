@@ -263,3 +263,18 @@ def test_compose_accepts_the_docker_models_output(
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_the_launcher_token_is_a_keychain_secret_only_with_docker_models() -> None:
+    plain = render(_example("cloud-keychain"))["compose.peyto.yaml"]
+    assert "launcher_token" not in plain
+    base = _example("cloud-keychain")
+    docker = base.model_copy(
+        update={
+            "models": base.models.model_copy(
+                update={"executor": "docker", "allowed_repositories": ("reg.internal:5000/m",)}
+            )
+        }
+    )
+    overlay = render(docker)["compose.peyto.yaml"]
+    assert "  launcher_token: !override\n    environment: PEYTO_SECRET_LAUNCHER_TOKEN\n" in overlay

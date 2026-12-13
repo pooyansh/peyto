@@ -377,7 +377,7 @@ def test_a_second_run_on_a_store_changes_nothing() -> None:
 def test_compose_secrets_are_exactly_what_the_overlay_declares() -> None:
     from peyto.deploy.check import compose_secret_names
 
-    assert list(ms.COMPOSE_SECRETS) == compose_secret_names(ROOT)
+    assert sorted([*ms.COMPOSE_SECRETS, *ms.EXECUTOR_SECRETS]) == compose_secret_names(ROOT)
     memory = MemoryStore()
     ms.ensure_local_secrets(memory)
     assert set(ms.COMPOSE_SECRETS) <= set(memory.names())
@@ -425,3 +425,15 @@ def test_the_file_store_still_gets_dex_config_and_it_matches_the_derived_one(
     store = FileStore(tmp_path / "s")
     ms.ensure_local_secrets(store, https_port=8443)
     assert store.get("dex_config") == ms.derived_at_use(store, https_port=8443)["dex_config"]
+
+
+def test_launcher_token_is_made_only_for_docker_models() -> None:
+    plain, docker = MemoryStore(), MemoryStore()
+    ms.ensure_local_secrets(plain)
+    ms.ensure_local_secrets(docker, launcher_token=True)
+    assert "launcher_token" not in plain.names()  # an existing store stays complete
+    assert "launcher_token" in docker.names()
+    assert "launcher_token" not in ms.COMPOSE_SECRETS and "launcher_token" in ms.EXECUTOR_SECRETS
+    before = dict(plain.items)
+    ms.ensure_local_secrets(plain, launcher_token=True)  # an upgrade adds just the token
+    assert {k: v for k, v in plain.items.items() if k != "launcher_token"} == before

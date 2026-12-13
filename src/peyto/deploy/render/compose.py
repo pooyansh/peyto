@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 
 from peyto.deploy.config import DeployConfig
-from peyto.secrets_cli.catalog import COMPOSE_SECRETS, env_var_for
+from peyto.secrets_cli.catalog import COMPOSE_SECRETS, EXECUTOR_SECRETS, env_var_for
 
 __all__ = ["compose_args", "render_compose"]
 
@@ -154,7 +154,8 @@ def _overlay(config: DeployConfig) -> str:
     doc["services"]["monitor"]["environment"] = config.drain_env()
     if config.secrets.store == "keychain":
         doc["secrets"] = {
-            name: _Override({"environment": env_var_for(name)}) for name in COMPOSE_SECRETS
+            name: _Override({"environment": env_var_for(name)})
+            for name in (*COMPOSE_SECRETS, *(EXECUTOR_SECRETS if _docker_models(config) else ()))
         }
     body = yaml.dump(doc, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
     return _header(config) + body

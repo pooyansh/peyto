@@ -43,6 +43,7 @@ __all__ = [
     "DEMO_USERS",
     "DERIVED_AT_USE",
     "DSN_FILES",
+    "EXECUTOR_SECRETS",
     "FORCE_WARNING",
     "PUBLIC_HOST",
     "WINDOWS_ITEM_CHARS",
@@ -174,7 +175,6 @@ COMPOSE_SECRETS = (
     "feast-db.crt",
     "feast-db.key",
     "feast_db_password",
-    "launcher_token",
     "marquez-db.crt",
     "marquez-db.key",
     "marquez_db_password",
@@ -202,6 +202,10 @@ COMPOSE_SECRETS = (
     "role_password_serve_role",
     "scheduler_api_key",
 )
+# Needed only when the deployment runs model containers (``models.executor: docker``): the
+# bearer token between the workers and peyto-launcher. Declared in compose.cloud.yaml like the
+# others, but a store without it stays complete for a deployment that does not use it.
+EXECUTOR_SECRETS = ("launcher_token",)
 # Never stored in a keychain: built from stored values when the environment is assembled.
 DERIVED_AT_USE = ("dex_config",)
 # A Windows Credential Manager item is 2560 bytes of UTF-16: about 1280 characters.
@@ -493,6 +497,7 @@ def ensure_local_secrets(
     force: bool = False,
     https_port: int = DEFAULT_HTTPS_PORT,
     materialize: bool = True,
+    launcher_token: bool = False,
 ) -> list[str]:
     """Create or complete the secrets in ``store``.
 
@@ -500,6 +505,7 @@ def ensure_local_secrets(
         store: Where the values go.
         force: Rotate every secret and certificate instead of keeping existing ones.
         https_port: Public HTTPS port of Caddy; part of the Dex issuer and redirect URL.
+        launcher_token: Also create ``launcher_token`` (``models.executor: docker``).
         materialize: Also store the ``DERIVED_AT_USE`` items (the file store: Compose reads
             ``dex_config`` as a file). The keychain derives them at use instead.
 
@@ -515,8 +521,8 @@ def ensure_local_secrets(
 
     gen.secret("bootstrap_admin_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
     gen.secret("scheduler_api_key", "pk_" + secrets.token_hex(KEY_HEX_BYTES))
-    # Bearer token between the workers and peyto-launcher (models.executor: docker).
-    gen.secret("launcher_token", secrets.token_urlsafe(SECRET_BYTES))
+    if launcher_token:  # bearer token between the workers and peyto-launcher
+        gen.secret("launcher_token", secrets.token_urlsafe(SECRET_BYTES))
     # Optional alert webhook URL: an empty value keeps alerts "recorded only"; never rotated.
     if not gen.has("alert_webhook"):
         store.put("alert_webhook", "")

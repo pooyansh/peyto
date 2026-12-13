@@ -80,8 +80,6 @@ secrets:
     environment: PEYTO_SECRET_FEAST_DB_KEY
   feast_db_password: !override
     environment: PEYTO_SECRET_FEAST_DB_PASSWORD
-  launcher_token: !override
-    environment: PEYTO_SECRET_LAUNCHER_TOKEN
   marquez-db.crt: !override
     environment: PEYTO_SECRET_MARQUEZ_DB_CRT
   marquez-db.key: !override

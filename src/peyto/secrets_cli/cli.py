@@ -34,6 +34,7 @@ from peyto.secrets_cli.catalog import (
     COMPOSE_SECRETS,
     DEFAULT_HTTPS_PORT,
     DERIVED_AT_USE,
+    EXECUTOR_SECRETS,
     FORCE_WARNING,
     aws_secret_names,
     derived_at_use,
@@ -62,6 +63,7 @@ class Settings:
     region: str | None = None  # the aws store: the deployment's region and secret prefix
     secret_prefix: str | None = None
     serve_enabled: bool = True  # whether the deployment has a dsn_serve slot
+    docker_models: bool = False  # models.executor: docker, so a launcher_token is needed
 
 
 def _settings(ns: argparse.Namespace) -> Settings:
@@ -80,6 +82,7 @@ def _settings(ns: argparse.Namespace) -> Settings:
         region=config.aws.region if config and config.aws else None,
         secret_prefix=config.secret_prefix if config and config.target == "aws" else None,
         serve_enabled=config.services.serve.enabled if config else True,
+        docker_models=config.models.executor == "docker" if config else False,
     )
 
 
@@ -122,7 +125,7 @@ def secret_env(store: SecretStore, *, https_port: int) -> dict[str, str]:
         StoreError: A derived secret lacks an input; the message names it, never a value.
     """
     env: dict[str, str] = {}
-    for name in COMPOSE_SECRETS:
+    for name in (*COMPOSE_SECRETS, *EXECUTOR_SECRETS):  # the token is exported when there is one
         value = None if name in DERIVED_AT_USE else store.get(name)
         if value is not None:
             env[env_var_for(name)] = value if value else EMPTY_VALUE
@@ -173,6 +176,7 @@ def _init(
             force=force,
             https_port=settings.https_port,
             materialize=isinstance(store, FileStore),
+            launcher_token=settings.docker_models,
         )
     for line in report:
         print(line)
