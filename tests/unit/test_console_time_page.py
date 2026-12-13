@@ -8,13 +8,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from peyto.console.app import create_app
+from peyto.console.auth import AuthMode
 
 BANNER = 'class="banner"'
 
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(create_app(None))
+    return TestClient(create_app(None, auth_mode=AuthMode.NONE))
 
 
 def _calendar(**extra: str) -> dict[str, str]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -41,6 +42,7 @@ from peyto.console.alb import (
     HEADER as ALB_HEADER,
 )
 from peyto.console.auth import (
+    AUTH_ENV,
     PROXY_SECRET_ENV,
     AuthMode,
     AuthRejectedError,
@@ -56,6 +58,7 @@ from peyto.timegrid import GridError, parse_duration, validate_tz
 __all__ = ["connection_kwargs", "create_app", "main"]
 
 DSN_ENV = "PEYTO_CONSOLE_DSN"
+_LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
 HEALTHZ_PATH = "/healthz"
@@ -200,7 +203,7 @@ def create_app(
     Args:
         dsn: Postgres DSN; falls back to ``PEYTO_CONSOLE_DSN``; None means no database.
         auth_mode: ``proxy`` trusts the oauth2-proxy headers and requires a role; ``none``
-            ignores them. Falls back to ``PEYTO_CONSOLE_AUTH`` (default ``none``).
+            ignores them. Falls back to ``PEYTO_CONSOLE_AUTH``, which has no default.
         role_groups: Group names that grant each role; falls back to the
             ``PEYTO_CONSOLE_*_GROUPS`` variables.
         proxy_secret: The secret the proxy sends in ``X-Peyto-Proxy-Secret``; required in proxy
@@ -210,7 +213,8 @@ def create_app(
             from ``PEYTO_CONSOLE_ALB_ARN`` and ``PEYTO_CONSOLE_ALB_REGION`` when not given.
 
     Raises:
-        ValueError: If the auth environment variables hold invalid values, proxy mode has
+        ValueError: If ``PEYTO_CONSOLE_AUTH`` is unset (and ``auth_mode`` not given), the auth
+            environment variables hold invalid values, proxy mode has
             no proxy secret, or alb mode has no load balancer ARN and region.
     """
     app = FastAPI(title="peyto console", docs_url=None, redoc_url=None, openapi_url=None)
@@ -219,6 +223,12 @@ def create_app(
     mode = auth_mode if auth_mode is not None else auth_mode_from_env(os.environ)
     groups_map = role_groups if role_groups is not None else RoleGroups.from_env(os.environ)
     secret = (proxy_secret if proxy_secret is not None else os.environ.get(PROXY_SECRET_ENV)) or ""
+    if mode is AuthMode.NONE:
+        _LOG.warning(
+            "%s=none: the console shows every page to anyone who can reach it; "
+            "use it for local development only",
+            AUTH_ENV,
+        )
     if mode is AuthMode.PROXY and not secret:
         raise ValueError(
             f"{PROXY_SECRET_ENV} (or {PROXY_SECRET_ENV}_FILE) is required in proxy mode"

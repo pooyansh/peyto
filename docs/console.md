@@ -71,11 +71,11 @@ in [deploy.md](deploy.md#single-sign-on-dex-and-oauth2-proxy).
 
 ## Roles from SSO groups
 
-`PEYTO_CONSOLE_AUTH` decides whether the console trusts those headers.
+`PEYTO_CONSOLE_AUTH` decides whether the console trusts those headers. It has no default: with the variable unset or empty the console refuses to start (`peyto-console` exits 2), so a deployment that forgets it is not silently open.
 
 | Value | Behaviour |
 | --- | --- |
-| `none` (default) | The headers are ignored and no one is signed in. This is the behaviour of a direct run and of local compose. |
+| `none` | The headers are ignored and no one is signed in, and every page is served to anyone who can reach the port. For local development only; the console logs a warning at startup. Set it explicitly (the local compose file does). |
 | `proxy` | The console reads `X-Auth-Request-User`, `X-Auth-Request-Email` and `X-Auth-Request-Groups`. A request without a user gets 401, and a user whose groups grant no role gets 403. `/healthz` stays open for container probes. |
 
 Groups map to roles, and the highest matching role wins.

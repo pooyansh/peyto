@@ -79,8 +79,11 @@ def test_a_user_without_a_known_group_is_forbidden(groups: str | None) -> None:
     assert caught.value.status_code == 403
 
 
-def test_auth_mode_defaults_to_none_and_rejects_unknown_values() -> None:
-    assert auth_mode_from_env({}) is AuthMode.NONE
+def test_auth_mode_has_no_default_and_rejects_unknown_values() -> None:
+    for unset in ({}, {"PEYTO_CONSOLE_AUTH": ""}, {"PEYTO_CONSOLE_AUTH": "  "}):
+        with pytest.raises(ValueError, match="PEYTO_CONSOLE_AUTH is not set"):
+            auth_mode_from_env(unset)
+    assert auth_mode_from_env({"PEYTO_CONSOLE_AUTH": "none"}) is AuthMode.NONE
     assert auth_mode_from_env({"PEYTO_CONSOLE_AUTH": " Proxy "}) is AuthMode.PROXY
     with pytest.raises(ValueError, match="PEYTO_CONSOLE_AUTH"):
         auth_mode_from_env({"PEYTO_CONSOLE_AUTH": "oidc"})
@@ -187,4 +190,13 @@ def test_env_switches_proxy_mode_on(monkeypatch: pytest.MonkeyPatch) -> None:
     assert client.get("/time").status_code == 403
     assert client.get("/time", headers={SECRET_HEADER: SECRET}).status_code == 401
     monkeypatch.delenv("PEYTO_CONSOLE_AUTH")
+    with pytest.raises(ValueError, match="PEYTO_CONSOLE_AUTH is not set"):
+        create_app(None)  # fails closed: no variable, no console
+    monkeypatch.setenv("PEYTO_CONSOLE_AUTH", "none")
     assert TestClient(create_app(None)).get("/time").status_code == 200
+
+
+def test_explicit_none_logs_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="peyto.console.app"):
+        create_app(None, auth_mode=AuthMode.NONE)
+    assert "anyone who can reach it" in caplog.text
