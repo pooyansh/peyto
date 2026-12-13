@@ -8,7 +8,7 @@ resource "aws_cognito_user_pool" "main" {
   name                     = var.name
   username_attributes      = ["email"]
   auto_verified_attributes = ["email"]
-  mfa_configuration        = "OPTIONAL"
+  mfa_configuration        = var.cognito_mfa
   deletion_protection      = var.deletion_protection ? "ACTIVE" : "INACTIVE"
 
   admin_create_user_config {
