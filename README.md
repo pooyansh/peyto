@@ -235,12 +235,14 @@ The time playground works without a database. The console has no login of its ow
 | `peyto-load` | loads observations into the feature store |
 | `peyto-feast-apply` | registers the Feast feature definitions |
 | `peyto-deploy` | renders and checks a deployment from one `peyto.deploy.yaml` |
+| `peyto-launcher` | starts model containers for the workers, the only service that holds the Docker socket |
 
 ## Roadmap
 
 The full pipeline runs today, from backtest and training through promotion, batch and online prediction, publishing, monitoring and scheduled runs with lineage. Work in progress and next:
 
 - **Cloud deployment.** One deployment file renders a local Compose stack, a cloud rehearsal with single sign-on, or AWS (ECS Fargate, RDS, S3 and Cognito), with Kubernetes, Azure and GCP after that. Secrets stay in the OS keychain or the cloud's secret manager, never in files.
+- **Model containers.** A model whose dependencies conflict with the platform's can train, backtest and predict in its own image, started by a small launcher service on Docker today (ECS next). A worker deploy no longer kills a long training: the run keeps going and the next attempt picks it up.
 - **MCP server.** Assistants and agents query forecasts and request runs through the API's own keys and roles.
 - **Access and governance.** An SDK that reaches a running peyto with only its URL and a login, per-dataset access checks, and user, group and permission management.
 

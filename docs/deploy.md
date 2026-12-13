@@ -502,10 +502,98 @@ deployment without these settings runs every model in the worker's own process.
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `PEYTO_EXECUTOR` | workers | `inprocess` (default) or `subprocess`. Container backends come with later work. |
+| `PEYTO_EXECUTOR` | workers | `inprocess` (default), `subprocess`, `launcher` (model containers through `peyto-launcher`, see below) or `docker` (the Docker socket in the worker itself, for tests and workers that run on the Docker host). `ecs` comes with the AWS work. |
 | `PEYTO_EXECUTOR_BACKEND` | api, monitor | The executor the workers use, so job creation and the promotion gate can refuse what no worker could place. Only a container backend (`launcher`, `docker`, `ecs`) lets a spec use a model image. Default `inprocess`. |
 | `PEYTO_EXECUTOR_PROFILES` | api, workers, monitor | A JSON object of named resource profiles for `model.compute`, for example `{"big": {"cpu": 4, "memory_mib": 16384, "isolated": true}}`. Keys: `cpu`, `memory_mib`, `gpu`, `wall_seconds`, `disk_gib`, `isolated`; a key left out takes the default profile's value, and `default` always exists. A profile with `gpu > 0` is isolated. An unknown name in a spec is a validation error. |
 | `PEYTO_RUNS_DIR` | workers | Where file-based executors keep run directories (default `<PEYTO_WORKDIR>/runs`). |
+| `PEYTO_RUN_GRACE_SECONDS`, `PEYTO_RUN_DIR_RETENTION_HOURS` | workers | The sweeper spares a run younger than the grace period (default 3600), and deletes the directories of runs no live job names after the retention (default 24 hours). |
+
+## Model containers on Docker
+
+With `models.executor: docker` on a compose target, a model that needs its own image (its plugin
+is not installed in the platform image, its spec pins `model.image`, or its `model.compute`
+profile is isolated) trains, backtests and predicts in a container with no network. Models that
+the platform image can run keep running in the worker's process, as fast as before. Without the
+setting, nothing changes: `models.executor: inprocess` renders and runs exactly as before.
+
+```yaml
+models:
+  executor: docker
+  allowed_repositories: [localhost:5050/peyto/models]
+  profiles:
+    default: {cpu: 1, memory_mib: 2048, wall_seconds: 21600}
+    big: {cpu: 4, memory_mib: 16384, isolated: true}
+```
+
+`deploy/examples/dev-docker.peyto.deploy.yaml` is a ready example. `peyto-deploy render` adds the
+`executor` compose profile, the `model-launcher` service and the worker settings
+(`PEYTO_EXECUTOR=launcher`, the profiles, the runs volume and the grace and retention times).
+
+### The launcher and the Docker socket
+
+Mounting `/var/run/docker.sock` is root on the Docker host: `containers/create` accepts
+`Privileged`, `Binds: ["/:/host"]` and `PidMode: host`, and socket proxies filter paths, not
+bodies. So a worker never gets the socket. Only `peyto-launcher` (the `model-launcher` service)
+does, and it takes a few validated fields: a run key and launch id (hex of a fixed length, because
+they are volume subpaths), a job, a queue, a profile name from its own configuration and an image
+pinned by digest whose repository equals an entry of `models.allowed_repositories` exactly (never
+as a prefix). It builds every container from a fixed template: no network, a read-only root, a
+1 GiB `/tmp`, no capabilities, `no-new-privileges`, uid 10001, the profile's CPU and memory, 512
+processes and the environment `HOME=/tmp` only. It sets the labels itself and mounts only
+subpaths of the runs volume (`<run_key>/in` read-only and `<run_key>/launches/<id>/out`
+read-write); it never touches run files. A compromised worker can therefore at most start allowed
+images, with no network, on those subpaths. The launcher sits on an internal `launcher` network
+that only the workers join, and answers only to a bearer token (`launcher_token`, a secret on
+`compose-cloud`; the dev target runs it with `PEYTO_LAUNCHER_INSECURE_DEV=1`).
+
+The grant is still root-equivalent for whoever controls the launcher process. Rootless Docker or
+Podman, or gVisor (`runsc`) as the daemon's default runtime, are host hardening that this stack
+documents and does not build. ECS (and Kubernetes later) is the answer for anything multi-tenant.
+
+Volume subpaths need Docker Engine 26 or newer (API 1.45); an older engine makes the launcher exit
+with code 2 at start. Set `"live-restore": true` in `daemon.json`: without it a daemon restart or
+upgrade kills every running model container, and the launcher logs a warning at start when it is
+off.
+
+### Building images locally
+
+The `registry` profile starts a local registry on `127.0.0.1:5050`. Build the base and the model
+image into it (see [model-runner.md](model-runner.md)), with that address as the repository
+prefix, and list `localhost:5050/peyto/models` in `allowed_repositories`:
+
+```bash
+docker compose --profile registry up -d registry
+uv run peyto-model base build --repository localhost:5050/peyto/base
+uv run peyto-model image build --plugin my_plugin --repository localhost:5050/peyto/models ...
+```
+
+### What happens on a deploy
+
+A container run outlives its worker. When a worker stops while it waits for one, it does not use
+the drain window: it releases the job at once (reason `worker stopping; run detached`) and leaves
+the container running, and the job is back in `PENDING` within seconds. The next attempt finds the
+earlier attempt's run in its run manifest and adopts it when the run is still going or ended
+with an ok result, without fitting again. A run that failed, ran out of memory or vanished is
+started again, reusing the backtest folds it had finished. An in-process run keeps the drain
+window described below, even on a worker that has a container backend.
+
+For this to work the inputs have to be the same, so a train or backtest that was preempted builds
+its inputs at the earlier attempt's knowledge time (`executor.inputs_as_of`), and the run key
+stays stable across any number of releases. A job that was detached more than 10 times fails
+(`preempted too many times`); the cap is the same one as for in-process runs.
+
+A worker only kills a run it knows is unwanted. When it loses its lease it reads the job's state
+on a fresh connection and kills the container only when the job is cancelled, failed or
+succeeded. A database blip, or a job another worker has already adopted, never kills a training.
+Cancelling a running job therefore takes up to about 70 seconds: the keeper notices within its 30
+second heartbeat, the worker polls every 5 seconds, then the container gets SIGTERM and SIGKILL
+after 30 seconds.
+
+One sweeper per deployment (a thread of the workers, serialized by an advisory lock) removes the
+rest. A run is live when an attempt of a pending or running job in any queue names its run key, or
+when it started less than `run_grace_seconds` ago. Runs that are not live are killed and removed,
+a run is killed even when named once it passes its wall time plus an hour, and run directories of
+runs that are not live are deleted after `run_dir_retention_hours`.
 
 ## Worker drain and preemption
 
