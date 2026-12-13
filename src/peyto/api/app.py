@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -15,7 +16,7 @@ from fastapi.responses import JSONResponse
 
 from peyto.api.deps import connect
 from peyto.api.instance import add_instance_header
-from peyto.api.keys_admin import bootstrap_key, rotate_key
+from peyto.api.keys_admin import bootstrap_key, list_keys, revoke_key, rotate_key
 from peyto.api.routes import (
     chains,
     forecasts,
@@ -134,6 +135,14 @@ def _create_key(args: argparse.Namespace) -> None:
     print(row[0])
 
 
+def _parse_at(text: str) -> datetime:
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        print(f"peyto-api: --at: invalid time {text!r}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``peyto-api``: serve with uvicorn, or ``create-key`` to bootstrap a key."""
     resolve_or_exit()
@@ -161,7 +170,40 @@ def main(argv: Sequence[str] | None = None) -> None:
     rk.add_argument("--expires-in", help="lifetime of the new key (default: as the newest key)")
     rk.add_argument("--roles", help="comma-separated roles of the new key (default: as the old)")
     rk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    bk.add_argument(
+        "--grace",
+        help="how long the bootstrap key it replaces keeps working "
+        "(default: $PEYTO_BOOTSTRAP_GRACE or 24h)",
+    )
+    rv = sub.add_parser("revoke-key", help="revoke a key by id (sha256 hex prefix), audited")
+    rv.add_argument("key_id", help="hex sha256 of the key or a prefix of 8+ digits (list-keys)")
+    when = rv.add_mutually_exclusive_group()
+    when.add_argument("--grace", help="end the key after this long, e.g. 24h (default: now)")
+    when.add_argument("--at", help="end the key at this ISO time with zone, e.g. 2026-12-20T00:00Z")
+    rv.add_argument("--force", action="store_true", help="allow revoking the last active admin key")
+    rv.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    lk = sub.add_parser("list-keys", help="list stored keys by id prefix (never the key itself)")
+    lk.add_argument("--principal")
+    lk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
+    if args.command == "revoke-key":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        at = _parse_at(args.at) if args.at else None
+        ended = revoke_key(args.dsn, args.key_id.lower(), args.grace, at, args.force)
+        print(f"peyto-api: key {args.key_id.lower()} ends at {ended.isoformat()}")
+        return
+    if args.command == "list-keys":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        for info in list_keys(args.dsn, args.principal):
+            ends = info.revoked_at or info.expires_at
+            print(
+                f"{info.key_id}  {info.state:<8}  {info.principal}  {','.join(info.roles)}"
+                f"  ends={ends.isoformat() if ends else '-'}"
+                f"{'  bootstrap' if info.bootstrap else ''}"
+            )
+        return
     if args.command == "rotate-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")
@@ -172,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if not args.dsn:
             parser.error("--dsn or PEYTO_BOOTSTRAP_DSN is required")
         roles = _split_roles(args.roles)
-        created = bootstrap_key(args.dsn, args.principal, roles)
+        created = bootstrap_key(args.dsn, args.principal, roles, args.grace)
         print(f"peyto-api: bootstrap key {'registered' if created else 'already registered'}")
         return
     if args.command == "create-key":
