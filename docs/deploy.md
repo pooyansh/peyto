@@ -949,6 +949,19 @@ are untouched. Keys bootstrapped before this feature carry no mark: run `bootstr
 the current secrets before the first `init --force`, which marks them (registering the same secret
 again marks it), or end them by hand with `list-keys` and `revoke-key --grace`.
 
+A bootstrap key has no expiry of its own (`list-keys` shows `ends=-` and the `bootstrap` flag), so
+its secret is as long-lived as the file or secret-store entry that holds it. A default lifetime
+would lock the platform out when it ran out, because the same secret cannot be registered again
+once it has expired. Treat it as a bootstrap credential: after the first sign-in, create named
+keys (`create-key` or `POST /v1/keys`, with `--expires-in` where it fits), hand the humans SSO, and
+rotate the bootstrap secret on a schedule as described next. The API refuses a key that is not
+`pk_` plus 64 lowercase hex digits, so a weak or short bootstrap value is rejected at registration.
+
+Request bodies to the API are limited to `PEYTO_API_MAX_BODY_BYTES` (default 1048576, 413 above
+it) and the interactive docs can be switched off with `PEYTO_API_DOCS=off` (default `on`; hides
+`/docs`, `/redoc` and `/openapi.json`). Set the Caddy and load balancer limits at or below the same
+size.
+
 Rotation with the compose overlay: `peyto-secrets init --force`, run the `bootstrap-key` one-shot
 again, restart `scheduler` and any client of the admin key, then (optionally, to end the old keys
 before the grace) `exec api peyto-api revoke-key ID`. After the grace, the old keys get 401.
