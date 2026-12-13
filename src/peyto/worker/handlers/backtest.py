@@ -151,7 +151,8 @@ def handle_backtest(
         profile=modelops.profile_of(ctx, spec),
     )
     champion, skipped = _load_champion(ctx, spec)
-    window = payload_window(lease.job.payload, spec, grid, lease.job.origin or lease.as_of)
+    as_of = modelops.inputs_as_of(ctx, conn, lease)  # pinned across preemptions
+    window = payload_window(lease.job.payload, spec, grid, lease.job.origin or as_of)
 
     def fold_runner(
         ref: modelops.ModelRef, history: pa.Table, folds: tuple[Fold, ...], role: Role
@@ -175,11 +176,11 @@ def handle_backtest(
         grid,
         ctx.features,
         info.cls,
-        lease.as_of,
+        as_of,
         champion,
         candidate=candidate,
         check=keeper.check,
-        history_end=lease.job.origin or lease.as_of,
+        history_end=lease.job.origin or as_of,
         benchmark_cls=ctx.plugins.classes()[BENCHMARK_PLUGIN],
         window=window,
         fold_runner=fold_runner,

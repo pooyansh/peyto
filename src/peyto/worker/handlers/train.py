@@ -113,16 +113,16 @@ def _training_inputs(
     ctx: WorkerContext,
     spec: ForecastSpec,
     grid: TimeGrid,
-    lease: Lease,
     origin: datetime,
     window: int | None,
+    as_of: datetime,
 ) -> ForecastInputs:
     return build_inputs(
         spec,
         grid,
         ctx.features,
         origin=origin,
-        as_of=lease.as_of,
+        as_of=as_of,
         window=window,
         require_fresh=False,
     )
@@ -297,7 +297,8 @@ def handle_train(
         _requested_strategy(payload), info, ctx.registry.resolve(name, ALIAS_CHAMPION)
     )
     window = payload_window(payload, spec, grid, origin)
-    inputs = _training_inputs(ctx, spec, grid, lease, origin, window)
+    as_of = modelops.inputs_as_of(ctx, conn, lease)  # pinned across preemptions
+    inputs = _training_inputs(ctx, spec, grid, origin, window, as_of)
     keeper.check()
     fitted, choice = _fit(
         ctx, conn, lease, keeper, spec, info, inputs, choice, dict(payload.get("budget") or {})
