@@ -75,14 +75,16 @@ def create_key(
 @router.delete("/keys/{key_sha256_hex}", status_code=204)
 def revoke_key(
     key_sha256_hex: str,
-    _: Principal = Depends(require_role(ADMIN)),
+    caller: Principal = Depends(require_role(ADMIN)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> Response:
     """Revoke a key by the hex sha256 of its plaintext; 404 if unknown or already revoked."""
     if not _KEY_ID.fullmatch(key_sha256_hex):
         raise HTTPException(status_code=422, detail="key id must be 64 hex characters")
     digest = bytes.fromhex(key_sha256_hex)
-    row = conn.execute("SELECT core.revoke_api_key(%s)", (digest,)).fetchone()
+    row = conn.execute(
+        "SELECT core.revoke_api_key(%s, %s)", (digest, f"api:{caller.name}")
+    ).fetchone()
     conn.commit()
     if row is None or not row[0]:
         raise HTTPException(status_code=404, detail="unknown or already revoked key")

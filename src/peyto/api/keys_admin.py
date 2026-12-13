@@ -65,7 +65,10 @@ def bootstrap_key(dsn: str, principal: str, roles: list[str], grace: str | None 
     """
     if not roles:
         raise _fail("roles must not be empty")
-    delta = _parse_grace(grace or os.environ.get(GRACE_ENV) or DEFAULT_BOOTSTRAP_GRACE, GRACE_ENV)
+    if grace:
+        delta = _parse_grace(grace, "--grace")
+    else:
+        delta = _parse_grace(os.environ.get(GRACE_ENV) or DEFAULT_BOOTSTRAP_GRACE, GRACE_ENV)
     key = os.environ.get(KEY_ENV, "")
     if not key:
         raise _fail(f"{KEY_ENV} is not set")
@@ -179,17 +182,15 @@ def revoke_key(
         raise _fail("key id must be 8 to 64 lowercase hex digits (see list-keys)")
     if grace is not None and at is not None:
         raise _fail("use --grace or --at, not both")
-    when = at
-    if grace is not None:
-        when = datetime.now(UTC) + _parse_grace(grace, "--grace")
-    if when is not None and when.tzinfo is None:
+    delta = None if grace is None else _parse_grace(grace, "--grace")
+    if at is not None and at.tzinfo is None:
         raise _fail("--at needs a time zone, e.g. 2026-12-20T00:00:00Z")
     actor = f"cli:{getpass.getuser()}"
     try:
         with connect(dsn) as conn:
             row = conn.execute(
-                "SELECT core.revoke_api_key_at(%s, %s::timestamptz, %s, %s)",
-                (key_id, when, actor, force),
+                "SELECT core.revoke_api_key_at(%s, %s::timestamptz, %s::interval, %s, %s)",
+                (key_id, at, delta, actor, force),
             ).fetchone()
             conn.commit()
     except psycopg.errors.NoDataFound as exc:

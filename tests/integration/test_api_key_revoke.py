@@ -187,7 +187,8 @@ def test_the_http_delete_is_audited_too(api_client: ApiClientFactory, db: Db) ->
     key = make_key(db["api"], "rv6", ["viewer"])
     r = api_client(roles=("admin",)).delete(f"/v1/keys/{hash_key(key).hex()}")
     assert r.status_code == 204
-    assert _events(db, key) == [("revoke", "rv6", "api")]
+    [(action, principal, actor)] = _events(db, key)
+    assert (action, principal) == ("revoke", "rv6") and actor.startswith("api:")
 
 
 def test_list_keys_shows_ids_and_states_but_never_a_key(
@@ -206,9 +207,11 @@ def super_dsn(postgres_container: PostgresContainer, migrated_db: None) -> str:
     return f"postgresql://postgres@{host}:{port}/forecast_app"
 
 
-def _bootstrap(dsn: str, key: str, mp: pytest.MonkeyPatch, *extra: str, principal: str) -> None:
+def _bootstrap(
+    dsn: str, key: str, mp: pytest.MonkeyPatch, *extra: str, principal: str, roles: str = "admin"
+) -> None:
     mp.setenv("PEYTO_BOOTSTRAP_KEY", key)
-    main(["bootstrap-key", "--dsn", dsn, "--principal", principal, *extra])
+    main(["bootstrap-key", "--dsn", dsn, "--principal", principal, "--roles", roles, *extra])
 
 
 def _new_key() -> str:
@@ -272,3 +275,56 @@ def test_a_bad_bootstrap_grace_exits_2(super_dsn: str, monkeypatch: pytest.Monke
     with pytest.raises(SystemExit) as err:
         _bootstrap(super_dsn, _new_key(), monkeypatch, "--grace", "0h", principal="rot-e")
     assert err.value.code == 2
+
+
+def test_scheduling_one_admin_then_revoking_the_other_cannot_leave_no_admin(
+    db: Db, api_dsn: str
+) -> None:
+    db["super"].execute("UPDATE core.api_keys SET revoked_at = now() WHERE 'admin' = ANY(roles)")
+    a = make_key(db["api"], "adm3", ["admin"])
+    b = make_key(db["api"], "adm3", ["admin"])
+    main(["revoke-key", _kid(a), "--grace", "1h", "--dsn", api_dsn])
+    with pytest.raises(SystemExit) as err:
+        main(["revoke-key", _kid(b), "--dsn", api_dsn])
+    assert err.value.code == 2
+    assert _events(db, b) == []
+
+
+def test_scheduling_the_end_of_the_only_admin_key_needs_force(db: Db, api_dsn: str) -> None:
+    db["super"].execute("UPDATE core.api_keys SET revoked_at = now() WHERE 'admin' = ANY(roles)")
+    only = make_key(db["api"], "adm4", ["admin"])
+    with pytest.raises(SystemExit):
+        main(["revoke-key", _kid(only), "--grace", "1h", "--dsn", api_dsn])
+    assert _expires_at(db, only) is None
+
+
+def test_a_scheduled_revoke_that_changes_nothing_writes_no_event(db: Db, api_dsn: str) -> None:
+    make_key(db["api"], "other5", ["admin"])
+    key = make_key(db["api"], "rv7", ["viewer"])
+    main(["revoke-key", _kid(key), "--grace", "1h", "--dsn", api_dsn])
+    first = _expires_at(db, key)
+    main(["revoke-key", _kid(key), "--grace", "48h", "--dsn", api_dsn])
+    assert _expires_at(db, key) == first and len(_events(db, key)) == 1
+
+
+def test_re_registering_an_unmarked_key_marks_it_so_a_later_bootstrap_retires_it(
+    db: Db, super_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _new_key()
+    db["super"].execute(
+        "INSERT INTO core.api_keys (key_sha256, principal, roles)"
+        " VALUES (%s, 'rot-f', ARRAY['admin'])",
+        (hash_key(old),),
+    )
+    _bootstrap(super_dsn, old, monkeypatch, principal="rot-f", roles="admin")
+    _bootstrap(super_dsn, _new_key(), monkeypatch, "--grace", "1h", principal="rot-f")
+    assert [e[0] for e in _events(db, old)] == ["bootstrap_supersede"]
+
+
+def test_a_bad_bootstrap_grace_in_the_environment_is_named(
+    super_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PEYTO_BOOTSTRAP_GRACE", "soon")
+    with pytest.raises(SystemExit):
+        _bootstrap(super_dsn, _new_key(), monkeypatch, principal="rot-g")
+    assert "PEYTO_BOOTSTRAP_GRACE" in capsys.readouterr().err
