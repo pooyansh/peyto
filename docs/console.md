@@ -50,10 +50,11 @@ the console shows.
 
 ```
 uv sync --extra console
-uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app
+PEYTO_CONSOLE_AUTH=none uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app
 ```
 
-Defaults: `127.0.0.1:8002`. Options: `--host`, `--port`, `--dsn`; environment: `PEYTO_CONSOLE_DSN`,
+Defaults: `127.0.0.1:8002`. Options: `--host`, `--port`, `--dsn`; environment: `PEYTO_CONSOLE_AUTH`
+(required: `none`, `proxy` or `alb`; `none` is for local development only), `PEYTO_CONSOLE_DSN`,
 `PEYTO_CONSOLE_HOST`, `PEYTO_CONSOLE_PORT`.
 
 ### Local compose

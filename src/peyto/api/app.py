@@ -93,8 +93,9 @@ def create_app(
 
     docs = {} if cfg.docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
     app = FastAPI(title="peyto API", lifespan=lifespan, **docs)  # type: ignore[arg-type]
-    add_instance_header(app)
+    # Added first, so it sits inside the instance header: a 413 names the replica too.
     app.add_middleware(BodyLimitMiddleware, max_bytes=cfg.max_body_bytes)
+    add_instance_header(app)
     app.state.settings = cfg
     app.state.registry = None
     app.state.lineage = NoopEmitter()

@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
@@ -21,6 +23,10 @@ from peyto.registry import FilesystemRegistry
 LIMIT = 2048
 UNREACHABLE_DSN = "postgresql://nobody@127.0.0.1:1/none?connect_timeout=1"
 GOOD_SHAPE_KEY = "pk_" + "0" * 64
+
+
+class Item(BaseModel):
+    name: str
 
 
 @pytest.fixture
@@ -118,3 +124,33 @@ def test_docs_setting_reads_the_environment_and_defaults_to_on() -> None:
     assert ApiSettings.from_env({**base, "PEYTO_API_DOCS": " ON "}).docs is True
     with pytest.raises(ValueError, match="PEYTO_API_DOCS"):
         ApiSettings.from_env({**base, "PEYTO_API_DOCS": "maybe"})
+
+
+def test_chunked_oversized_body_on_a_pydantic_route_is_413_not_400() -> None:
+    app = FastAPI()
+    app.add_middleware(BodyLimitMiddleware, max_bytes=LIMIT)
+
+    @app.post("/items")
+    def create(item: Item) -> str:
+        return item.name
+
+    def chunks() -> Iterator[bytes]:
+        yield b'{"name": "'
+        for _ in range(LIMIT // 100 + 2):
+            yield b"a" * 100
+        yield b'"}'
+
+    with TestClient(app) as c:
+        assert (
+            c.post(
+                "/items", content=chunks(), headers={"content-type": "application/json"}
+            ).status_code
+            == 413
+        )
+        assert c.post("/items", json={"name": "ok"}).status_code == 200
+
+
+def test_a_413_carries_the_instance_header(client: TestClient) -> None:
+    response = client.post("/v1/specs", content="a" * (LIMIT + 1))
+    assert response.status_code == 413
+    assert "x-peyto-instance" in response.headers
