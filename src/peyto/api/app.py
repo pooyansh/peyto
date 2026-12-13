@@ -22,6 +22,7 @@ from peyto.api.routes import (
     jobs,
     keys,
     meta,
+    model_images,
     models,
     monitoring,
     runs,
@@ -101,7 +102,18 @@ def create_app(
 
     app.include_router(meta.public_router)
     app.include_router(meta.public_router, prefix=API_PREFIX)
-    for module in (meta, keys, specs, chains, runs, jobs, forecasts, models, monitoring):
+    for module in (
+        meta,
+        keys,
+        specs,
+        chains,
+        runs,
+        jobs,
+        forecasts,
+        models,
+        model_images,
+        monitoring,
+    ):
         app.include_router(module.router, prefix=API_PREFIX)
     return app
 
