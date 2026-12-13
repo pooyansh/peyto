@@ -340,3 +340,95 @@ def test_every_field_of_a_planned_section_is_required(
     fields = {k: v for k, v in base[section].items() if k != missing}
     with pytest.raises(ValueError, match=f"{section}.{missing}"):
         DeployConfig.model_validate(_with(base, **{section: fields}))
+
+
+# --- the models section ------------------------------------------------------------------------
+
+
+def _models(base: dict[str, Any], **models: Any) -> dict[str, Any]:
+    return _with(base, models=models)
+
+
+def _problem(raw: dict[str, Any]) -> str:
+    with pytest.raises(ValueError) as err:
+        DeployConfig.model_validate(raw)
+    return str(err.value)
+
+
+def test_models_default_inprocess() -> None:
+    for raw in (DEV, CLOUD, AWS):
+        models = DeployConfig.model_validate(raw).models
+        assert models.executor == "inprocess" and list(models.profiles) == ["default"]
+        assert models.profiles["default"].memory_mib == 2048
+        assert models.run_dir_retention_hours == 24 and models.run_grace_seconds == 3600
+
+
+def test_the_profile_name_pattern_matches_the_executor_port() -> None:
+    from peyto.deploy.config import PROFILE_NAME
+    from peyto.executor.port import PROFILE_NAME_PATTERN
+
+    assert PROFILE_NAME == PROFILE_NAME_PATTERN
+
+
+def test_docker_needs_compose_target() -> None:
+    repos = ["localhost:5000/peyto/models"]
+    ok = DeployConfig.model_validate(_models(DEV, executor="docker", allowed_repositories=repos))
+    assert ok.models.executor == "docker"
+    DeployConfig.model_validate(_models(CLOUD, executor="docker", allowed_repositories=repos))
+    assert "compose targets only" in _problem(
+        _models(AWS, executor="docker", allowed_repositories=repos)
+    )
+
+
+def test_ecs_needs_aws() -> None:
+    assert "target aws only" in _problem(_models(DEV, executor="ecs"))
+    DeployConfig.model_validate(_models(AWS, executor="ecs"))
+
+
+def test_aws_gpu_rejected() -> None:
+    gpu = {"default": {}, "gpu": {"gpu": 1, "isolated": True}}
+    assert "no GPU" in _problem(_models(AWS, profiles=gpu))
+    DeployConfig.model_validate(_models(DEV, profiles=gpu))
+
+
+def test_aws_profile_must_fit_fargate() -> None:
+    assert "takes" in _problem(_models(AWS, profiles={"default": {"cpu": 3}}))
+    assert "MiB" in _problem(_models(AWS, profiles={"default": {"cpu": 1, "memory_mib": 16384}}))
+    DeployConfig.model_validate(
+        _models(AWS, profiles={"default": {"cpu": 0.5, "memory_mib": 2048}})
+    )
+    DeployConfig.model_validate(_models(DEV, profiles={"default": {"cpu": 3, "memory_mib": 99999}}))
+
+
+def test_profiles_need_default() -> None:
+    assert "named default" in _problem(_models(DEV, profiles={"big": {}}))
+    assert "must match" in _problem(_models(DEV, profiles={"default": {}, "Big_One": {}}))
+
+
+def test_nat_rejected_on_compose() -> None:
+    assert "nat is for aws" in _problem(_models(DEV, network="nat"))
+    DeployConfig.model_validate(_models(AWS, network="nat"))
+
+
+def test_docker_needs_qualified_allowed_repositories() -> None:
+    assert "at least one" in _problem(_models(DEV, executor="docker"))
+    for bad in ("peyto/models", "ubuntu", "reg.io/x@sha256:abc", "reg.io/"):
+        assert "fully qualified" in _problem(
+            _models(DEV, executor="docker", allowed_repositories=[bad])
+        )
+
+
+def test_run_grace_must_stay_below_the_shortest_wall_time() -> None:
+    profiles = {"default": {"wall_seconds": 600}}
+    assert "run_grace_seconds" in _problem(_models(DEV, profiles=profiles))
+    DeployConfig.model_validate(_models(DEV, profiles=profiles, run_grace_seconds=300))
+
+
+def test_planned_targets_still_validate_with_the_default_models() -> None:
+    azure = {
+        "version": 1, "name": "peyto-az", "target": "azure", "secrets": {"store": "azure"},
+        "sso": {"provider": "entra"},
+        "azure": {"subscription_id": "s", "location": "l", "resource_group": "r"},
+    }  # fmt: skip
+    assert DeployConfig.model_validate(azure).models.executor == "inprocess"
+    assert "target aws only" in _problem(_models(azure, executor="ecs"))

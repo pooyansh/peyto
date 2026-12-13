@@ -9,6 +9,7 @@ into what the target needs.
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -30,6 +31,8 @@ __all__ = [
     "FrontDoor",
     "Gcp",
     "Image",
+    "Models",
+    "Profile",
     "Secrets",
     "Serve",
     "Services",
@@ -77,6 +80,11 @@ FARGATE_MAX_STOP_TIMEOUT = 120  # ECS Fargate caps stopTimeout at 120 s
 ENV_VALUE = r"^[^\x00-\x1f\x7f#]*$"
 EnvValue = Annotated[str, Field(pattern=ENV_VALUE)]
 MIN_POSTGRES_MAJOR = 16
+# Deployment tooling runs without psycopg, so it cannot import peyto.executor.port: this is that
+# module's PROFILE_NAME_PATTERN (a test keeps the two equal).
+PROFILE_NAME = r"^[a-z][a-z0-9-]{0,31}$"
+FARGATE_UNITS_PER_CORE = 1024
+MIB_PER_GIB = 1024
 SINGLE_PORT_UNITS = ("api", "serve", "console", "mlflow")  # the dev stack publishes one port each
 
 
@@ -146,6 +154,32 @@ class Services(_Model):
         }
 
 
+class Profile(_Model):
+    """The limits of one model run (a spec's ``model.compute`` names a profile).
+
+    A profile with ``gpu > 0`` is isolated whatever ``isolated`` says (the executor applies it).
+    """
+
+    cpu: float = Field(default=1, gt=0)
+    memory_mib: int = Field(default=2048, ge=256)
+    gpu: int = Field(default=0, ge=0)
+    wall_seconds: int = Field(default=21600, ge=60, le=7 * 86400)
+    disk_gib: int = Field(default=21, ge=21, le=200)
+    isolated: bool = False
+
+
+class Models(_Model):
+    """Where model runs happen: in the worker process, in Docker containers, or on ECS."""
+
+    executor: Literal["inprocess", "docker", "ecs"] = "inprocess"
+    network: Literal["endpoints", "nat"] = "endpoints"  # aws only: how model tasks reach ECR
+    profiles: dict[str, Profile] = Field(default_factory=lambda: {"default": Profile()})
+    # docker: fully qualified registry/path repositories the launcher may run images from
+    allowed_repositories: tuple[str, ...] = ()
+    run_dir_retention_hours: int = Field(default=24, ge=1)
+    run_grace_seconds: int = Field(default=3600, ge=300)
+
+
 class FrontDoor(_Model):
     host: str = LOCAL_HOST
     https_port: int = Field(
@@ -212,6 +246,7 @@ class DeployConfig(_Model):
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,22}[a-z0-9]$")]
     target: Target
     image: Image = Image()
+    models: Models = Models()
     secrets: Secrets
     services: Services = Services()
     front_door: FrontDoor = FrontDoor()
@@ -276,6 +311,7 @@ def _target_problems(c: DeployConfig) -> list[str]:
     if c.services.monitor.replicas > 1:
         problems.append("services.monitor.replicas: the monitor is a singleton (0 or 1)")
     problems.extend(_section_problems(c))
+    problems.extend(_models_problems(c))
     if c.target in COMPOSE_TARGETS and not c.lineage:
         problems.append("compose targets always run Marquez; lineage: false is for aws")
     if c.target == "compose":
@@ -295,6 +331,70 @@ def _target_problems(c: DeployConfig) -> list[str]:
             problems.append("services.serve.enabled: the cloud overlay always runs serve")
     if c.target == "aws":
         problems.extend(_aws_problems(c))
+    return problems
+
+
+def _repository_problem(entry: str) -> str | None:
+    """Why ``entry`` is not a fully qualified ``registry/path`` repository, if it is not."""
+    host, _, path = entry.partition("/")
+    qualified = path and ("." in host or ":" in host or host == "localhost")
+    if not qualified or "@" in entry or not re.match(r"^[a-z0-9][a-z0-9._/-]*$", path):
+        return f"models.allowed_repositories: {entry!r} must be registry/path (fully qualified)"
+    return None
+
+
+def _models_problems(c: DeployConfig) -> list[str]:
+    m = c.models
+    problems: list[str] = []
+    if m.executor == "docker" and c.target not in COMPOSE_TARGETS:
+        problems.append("models.executor: docker works with the compose targets only")
+    if m.executor == "ecs" and c.target != "aws":
+        problems.append("models.executor: ecs works with target aws only")
+    if "default" not in m.profiles:
+        problems.append("models.profiles: a profile named default is required")
+    problems.extend(
+        f"models.profiles: name {name!r} must match {PROFILE_NAME}"
+        for name in m.profiles
+        if not re.match(PROFILE_NAME, name)
+    )
+    if m.network == "nat" and c.target in COMPOSE_TARGETS:
+        problems.append("models.network: nat is for aws; compose models always run with no network")
+    problems.extend(_repository_problems(c))
+    if m.profiles:
+        shortest = min(p.wall_seconds for p in m.profiles.values())
+        if m.run_grace_seconds >= shortest:
+            problems.append(
+                f"models.run_grace_seconds: {m.run_grace_seconds} must stay below the shortest "
+                f"profile wall_seconds ({shortest})"
+            )
+    if c.target == "aws":
+        problems.extend(_aws_profile_problems(m))
+    return problems
+
+
+def _repository_problems(c: DeployConfig) -> list[str]:
+    repos = c.models.allowed_repositories
+    problems = [p for p in map(_repository_problem, repos) if p is not None]
+    if c.models.executor == "docker" and not repos:
+        problems.append("models.allowed_repositories: docker needs at least one repository")
+    return problems
+
+
+def _aws_profile_problems(m: Models) -> list[str]:
+    problems: list[str] = []
+    for name, profile in m.profiles.items():
+        label = f"models.profiles.{name}"
+        if profile.gpu > 0:
+            problems.append(f"{label}.gpu: Fargate has no GPU; gpu profiles are compose-only")
+        units = int(profile.cpu * FARGATE_UNITS_PER_CORE)
+        if units not in FARGATE_MEMORY or units != profile.cpu * FARGATE_UNITS_PER_CORE:
+            problems.append(
+                f"{label}.cpu: Fargate takes {', '.join(map(str, FARGATE_MEMORY))} units"
+            )
+            continue
+        low, high = FARGATE_MEMORY[units]
+        if not low <= profile.memory_mib <= high:
+            problems.append(f"{label}: Fargate cpu {profile.cpu} takes {low} to {high} MiB")
     return problems
 
 
