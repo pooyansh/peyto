@@ -264,8 +264,8 @@ def test_role_fences(pdb: Db) -> None:
     pdb["api"].execute("UPDATE core.promotions SET state = 'DONE' WHERE model_name = 'x'")
     assert pdb["monitor"].execute("SELECT count(*) FROM core.promotions").fetchone() == (1,)
     for role in ("exp", "inf"):
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            pdb[role].execute("SELECT * FROM core.promotions")
+        # workers read the audit (the champion comes from it) but never write it
+        assert pdb[role].execute("SELECT count(*) FROM core.promotions").fetchone() == (1,)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             pdb[role].execute(
                 "INSERT INTO core.promotions (model_name, to_version, kind, actor) "
@@ -391,3 +391,23 @@ def test_promote_rejects_gate_approved_by_another_actor(pdb: Db) -> None:
         _promote(pdb, reg, 1, gate=_gate(1, approver="mallory"))
     assert _rows(pdb) == [] and reg.aliases == {}
     assert _promote(pdb, reg, 1, gate=_gate(1, approver="alice")).state == "DONE"
+
+
+def test_db_champion_follows_latest_done_row_and_ignores_pending(pdb: Db, connect_as: Any) -> None:
+    from peyto.promotion.champion import db_champion
+
+    reg = FakeRegistry()
+    serve = connect_as("serve_role")
+    assert db_champion(serve, NAME) is None
+    _promote(pdb, reg, 1)
+    _promote(pdb, reg, 2)
+    assert db_champion(serve, NAME) == 2
+    service.rollback(pdb["api"], reg, NAME, actor="b", reason="")
+    assert db_champion(serve, NAME) == 1
+    pdb["api"].execute(
+        "INSERT INTO core.promotions (model_name, from_version, to_version, kind, actor) "
+        "VALUES (%s, 1, 3, 'promote', 'a')",
+        (NAME,),
+    )
+    assert db_champion(serve, NAME) == 1  # PENDING does not count
+    assert db_champion(serve, "other") is None
