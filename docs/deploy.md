@@ -752,7 +752,11 @@ can read them (the directory is what protects them on the host), except the TLS 
 - a local CA (`ca.crt`, `ca.key`) and a server certificate and key for `postgres`, `feast-db`,
   `marquez-db` and `caddy` (the last also names `peyto.localhost`). The CA and every certificate
   carry key identifiers and the key usages a strict verifier expects; an older CA without them is
-  replaced, with a message, and all server certificates are reissued under it while passwords stay;
+  replaced, with a message, and all server certificates are reissued under it while passwords stay.
+  The CA also carries a critical name constraint (only `localhost`, `peyto.localhost`, `caddy`, the
+  database service names and 127.0.0.1), so if `ca.key` leaks it cannot impersonate other sites to
+  a browser or keychain that trusts `ca.crt`. A CA without the constraint is replaced the same way,
+  and you trust the new `ca.crt` again;
 - for single sign-on, `demo_password_<user>` and `demo_hash_<user>` for the demo users `viewer`,
   `approver` and `admin`, and `dex_config`, the complete Dex configuration (client secret, password
   hashes, issuer).
