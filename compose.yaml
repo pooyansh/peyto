@@ -375,6 +375,7 @@ services:
     command: ["peyto-console", "--host", "0.0.0.0", "--port", "8002"]
     environment:
       PEYTO_CONSOLE_DSN: postgresql://console_role@postgres:5432/forecast_app
+      PEYTO_CONSOLE_AUTH: none  # local dev only: no sign-in (compose.cloud.yaml sets proxy)
     healthcheck:
       <<: *health-probe
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8002/healthz')"]
