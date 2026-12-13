@@ -2112,6 +2112,7 @@ feast = [
 ]
 images = [
     { name = "httpx" },
+    { name = "psycopg", extra = ["binary"] },
 ]
 lineage = [
     { name = "openlineage-python" },
@@ -2206,6 +2207,7 @@ requires-dist = [
     { name = "packaging", specifier = ">=21.0" },
     { name = "prefect", marker = "extra == 'prefect'", specifier = "==3.9.6" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'console'", specifier = ">=3.2" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'images'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'monitor'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'worker'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'api'", specifier = ">=3.2" },
