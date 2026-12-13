@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from peyto.executor.port import RunHandle
 from peyto.jobqueue.client import Job, Lease
 from peyto.worker import drain as drain_mod
 from peyto.worker.drain import Drain
@@ -221,3 +222,91 @@ def test_job_finished_waits_while_the_watcher_is_releasing(
     assert h.exited.wait(WAIT)
     assert done.wait(WAIT)
     assert h.ends and len(h.ends) == 1  # only the watcher emitted
+
+
+def _handle(kind: str) -> RunHandle:
+    return RunHandle(
+        kind=kind,
+        role="train",
+        run_key="a" * 32,
+        launch_id="b" * 16,
+        ref="x",
+        run_dir="/runs/x",
+        image=None,
+        started_at=datetime(2026, 12, 11, tzinfo=UTC),
+    )
+
+
+def test_detachable_run_releases_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=60)  # a long window that must not be waited out
+    lease = _lease()
+    h.drain.job_started(lease, h.keeper)
+    h.drain.run_started(_handle("launcher"))
+    h.drain.request_stop()
+    assert h.exited.wait(WAIT)
+    assert h.releases == [(lease, "worker stopping; run detached")]
+    assert h.exits == [0]
+
+
+def test_detaching_set_before_keeper_abandoned(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=60)
+    h.ctx.detaching.set.side_effect = lambda: h.order.append("detaching")
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("docker"))
+    h.drain.request_stop()
+    assert h.exited.wait(WAIT)
+    assert h.order == ["detaching", "abandon", "release", "emit_end", "flush", "exit"]
+
+
+def test_inprocess_run_on_docker_worker_keeps_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=0.4)
+    h.ctx.executor.kind = "launcher"  # the worker's backend is a container one ...
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("inprocess"))  # ... but this run is in-process
+    h.drain.request_stop()
+    assert not h.exited.wait(0.2)  # still inside the window
+    assert h.exited.wait(WAIT)  # the window then ends as before
+    assert h.releases[0][1] == "worker stopping"
+    h.ctx.detaching.set.assert_not_called()
+
+
+def test_stop_before_run_started_detaches_when_run_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, seconds=60)
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.request_stop()
+    assert not h.exited.wait(0.2)  # no run yet: the window applies
+    h.drain.run_started(_handle("subprocess"))
+    assert h.exited.wait(WAIT)
+    assert h.releases[0][1] == "worker stopping; run detached"
+
+
+def test_no_kill_on_detach(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=60)
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("launcher"))
+    h.drain.request_stop()
+    assert h.exited.wait(WAIT)
+    h.ctx.executor.kill.assert_not_called()  # the drain never kills a run
+    assert h.ctx.detaching.set.called
+
+
+def test_finished_run_no_longer_detaches(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=0.3)
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("launcher"))
+    h.drain.run_finished()
+    h.drain.request_stop()
+    assert not h.exited.wait(0.15)  # back to the plain window
+    assert h.exited.wait(WAIT)
+    assert h.releases[0][1] == "worker stopping"
+
+
+def test_release_reason_mentions_detached(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(monkeypatch, seconds=0)
+    h.drain.job_started(_lease(), h.keeper)
+    h.drain.run_started(_handle("ecs"))
+    h.drain.request_stop()
+    assert h.exited.wait(WAIT)
+    assert "detached" in h.releases[0][1]

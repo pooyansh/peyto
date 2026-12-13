@@ -328,6 +328,8 @@ def _run_files(
     handle: RunHandle | None = None
     try:
         handle = executor.start(prepared)
+        if ctx.drain is not None:
+            ctx.drain.run_started(handle)
         attempt = _attempt_runs(lease)
         if request.role in FIT_ROLES:
             attempt.fit_image = None if ref.image is None else str(ref.image)
@@ -347,6 +349,9 @@ def _run_files(
     except BaseException:
         _release(executor, handle, run_dir)
         raise
+    finally:
+        if ctx.drain is not None:
+            ctx.drain.run_finished()
 
 
 def _release(executor: Any, handle: RunHandle | None, run_dir: Path) -> None:

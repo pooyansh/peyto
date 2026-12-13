@@ -12,6 +12,12 @@ effect of a handler, such as registering a model or writing scores, is guarded b
 ``keeper.check()`` right before it, which fails once the lease is abandoned. A handler can still
 be past such a check when the release lands, so those writes must be harmless to repeat.
 
+A running model run that outlives its worker (``is_detachable``: a child process or a
+container) changes that. Waiting out the window would be pointless, so the watcher releases at
+once: it sets ``ctx.detaching`` (the wait loop then leaves the run alone), abandons the keeper,
+releases the job as ``worker stopping; run detached`` and exits. The next attempt adopts the run.
+An in-process run keeps the window, even on a worker whose executor is a container backend.
+
 A second stop signal during the drain releases at once.
 """
 
@@ -27,18 +33,21 @@ from typing import Any
 
 import psycopg
 
+from peyto.executor import is_detachable
+from peyto.executor.port import RunHandle
 from peyto.jobqueue.client import Lease, QueueClient
 from peyto.jobqueue.lease import LeaseKeeper
 from peyto.lineage import RunEvent
 from peyto.worker.context import WorkerContext
 from peyto.worker.lineage import emit_end
 
-__all__ = ["DEFAULT_DRAIN_SECONDS", "RELEASE_REASON", "Drain"]
+__all__ = ["DEFAULT_DRAIN_SECONDS", "DETACH_REASON", "RELEASE_REASON", "Drain"]
 
 log = logging.getLogger(__name__)
 
 DEFAULT_DRAIN_SECONDS = 90
 RELEASE_REASON = "worker stopping"
+DETACH_REASON = "worker stopping; run detached"
 LINEAGE_FLUSH_SECONDS = 5.0
 KEEPER_JOIN_SECONDS = 1.0
 
@@ -69,6 +78,7 @@ class Drain:
         self.stop = threading.Event()
         self._cond = threading.Condition()  # re-entrant: a signal can land inside a held section
         self._job: _Job | None = None
+        self._run: RunHandle | None = None
         self._stop_at: float | None = None
         self._forced = False
         self._releasing = False
@@ -93,6 +103,18 @@ class Drain:
             self._job = (lease, keeper, start)
             self._cond.notify_all()
 
+    def run_started(self, handle: RunHandle) -> None:
+        """A model run is in flight; a detachable one lets a stop release the job at once."""
+        with self._cond:
+            self._run = handle
+            self._cond.notify_all()
+
+    def run_finished(self) -> None:
+        """The model run's wait ended (any outcome)."""
+        with self._cond:
+            self._run = None
+            self._cond.notify_all()
+
     def job_finished(self) -> None:
         """The main thread is done with its job (any outcome); call before ``emit_end``.
 
@@ -105,30 +127,38 @@ class Drain:
             self._job = None
             self._cond.notify_all()
 
-    def _due(self) -> _Job:
-        """Block until a running job has outlived the window (or a second signal); claim it."""
+    def _detachable_run(self) -> bool:
+        return self._run is not None and is_detachable(self._run.kind)
+
+    def _due(self) -> tuple[_Job, bool]:
+        """Block until a running job has outlived the window, a second signal came or a
+        detachable run is in flight; claim the job. The flag says the run is left running."""
         with self._cond:
             while True:
                 job = self._job
                 if job is not None and self._stop_at is not None:
+                    detach = self._detachable_run()
                     left = self._stop_at + self._seconds - time.monotonic()
-                    if self._forced or left <= 0:
+                    if detach or self._forced or left <= 0:
                         self._releasing = True
-                        return job
+                        return job, detach
                     self._cond.wait(left)
                 else:
                     self._cond.wait()
 
     def _watch(self) -> None:
-        lease, keeper, start = self._due()
+        (lease, keeper, start), detach = self._due()
         began = time.monotonic()
         try:
+            if detach:
+                self._ctx.detaching.set()  # before the abandon: the wait loop must see it
             keeper.abandon(KEEPER_JOIN_SECONDS)  # handlers fail their next check(); no more beats
-            result = self._release(lease, start)
+            result = self._release(lease, start, DETACH_REASON if detach else RELEASE_REASON)
             log.warning(
-                "drain ended: job=%s release=%s elapsed=%.1fs",
+                "drain ended: job=%s release=%s detached=%s elapsed=%.1fs",
                 lease.job.id,
                 result,
+                detach,
                 time.monotonic() - began,
             )
         except Exception as exc:  # the process must still exit, whatever went wrong
@@ -142,12 +172,12 @@ class Drain:
                     self._releasing = False
                     self._cond.notify_all()
 
-    def _release(self, lease: Lease, start: RunEvent | None) -> str:
+    def _release(self, lease: Lease, start: RunEvent | None, reason: str) -> str:
         result = "error"
         conn = self._ctx.connect()
         with contextlib.closing(conn):
             try:
-                result = QueueClient(conn).release(lease, RELEASE_REASON)
+                result = QueueClient(conn).release(lease, reason)
             except (psycopg.Error, OSError):
                 # The lease then expires and the reaper takes over.
                 log.exception("release failed: job=%s", lease.job.id)
