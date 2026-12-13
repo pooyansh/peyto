@@ -64,6 +64,22 @@ images = [
     "httpx>=0.27",
     "psycopg[binary]>=3.2",
 ]
+executor-docker = [
+    "docker>=7.2",
+    "psycopg[binary]>=3.2",
+]
+# The worker side of the launcher backend (PEYTO_EXECUTOR=launcher).
+executor-launcher = [
+    "httpx>=0.27",
+    "psycopg[binary]>=3.2",
+]
+# peyto-launcher holds the Docker socket; peyto.executor.port imports psycopg through jobqueue.
+launcher = [
+    "docker>=7.2",
+    "fastapi>=0.115",
+    "psycopg[binary]>=3.2",
+    "uvicorn>=0.30",
+]
 monitor = [
     "httpx>=0.27",
     "psycopg[binary]>=3.2",
@@ -129,6 +145,7 @@ dev = [
     "bcrypt>=5.1.0",
     "pyjwt[crypto]>=2.8",
     "keyring>=25",
+    "docker>=7.2",
 ]
 
 [build-system]
@@ -178,5 +195,5 @@ module = ["pandas", "pandas.*", "jsonschema", "jsonschema.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["boto3", "azure.*", "google.cloud", "google.cloud.*"]
+module = ["boto3", "docker", "docker.*", "azure.*", "google.cloud", "google.cloud.*"]
 ignore_missing_imports = true
