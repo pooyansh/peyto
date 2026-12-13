@@ -270,18 +270,26 @@ In this order.
    writes new values into every slot.
 2. Run the `migrate-app` and `migrate-features` one-shots again. Their commands carry
    `--managed --set-passwords <roles>`, so Postgres takes the new role passwords.
-3. Run `bootstrap-admin-key` and `bootstrap-scheduler-key` again. They register the new keys.
+3. Run `bootstrap-admin-key` and `bootstrap-scheduler-key` again. They register the new keys and
+   set the keys they replace to end after the grace period: 24 hours, or `PEYTO_BOOTSTRAP_GRACE`
+   (for example `2h`) set in the task's environment.
 4. Restart every service so each task reads the new values.
 
 ```bash
 aws ecs update-service --cluster "$cluster" --service api --force-new-deployment
 ```
 
-`--force` also replaces the two API keys, and re-bootstrapping adds the new keys beside the old
-ones. A key registered earlier stays valid until it expires, and nothing in these steps revokes
-it. Give the old keys an end with `peyto-api rotate-key --principal P --grace 24h` (see API keys in
-`docs/deploy.md`), or avoid `--force` and rotate keys alone with that command. The RDS
-administrator password rotates on its own and needs no step here.
+5. After the grace period the old keys get 401. To end them sooner, once the services run on the
+   new keys, find the ids with `peyto-api list-keys --principal admin` (and `scheduler`) and run
+   `peyto-api revoke-key ID` as a one-off task (`run-task --overrides` with that command and the
+   `PEYTO_API_DSN` of the `api` service). The revocation is audited in `core.api_key_events`, and
+   the last active admin key is refused without `--force`.
+
+Keys bootstrapped before this behaviour existed carry no bootstrap mark, and a rotation does not
+end them. Run `bootstrap-admin-key` and `bootstrap-scheduler-key` once with the current secrets
+before the first `init --force`: registering the same key again marks it. Otherwise revoke the
+old keys once by hand as in step 5. See API keys in
+`docs/deploy.md`. The RDS administrator password rotates on its own and needs no step here.
 
 ## Offline checks
 
