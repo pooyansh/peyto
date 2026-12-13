@@ -1032,6 +1032,13 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
 - **One login for the whole site:** MLflow is a path on the same name, so the one session
   cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
   URL it asked for.
+- **`/mlflow/` is for admins only.** MLflow has no authorization of its own, so Caddy answers
+  403 unless the `X-Auth-Request-Groups` oauth2-proxy sets contains the group named by
+  `PEYTO_MLFLOW_ADMIN_GROUP` (default `peyto-admin`; it must match your console admin group). A
+  viewer or approver can use the console but not MLflow. Peyto reads the champion from the
+  promotion audit, not from MLflow's `@champion` alias, so moving the alias there changes
+  nothing (serve and the workers log a warning). Services on the `app` network still reach
+  MLflow without a login; the network is the boundary there.
 
 Demo users (written by `peyto-secrets`; the passwords are in `secrets/demo_password_<user>`
 and are for the rehearsal only):

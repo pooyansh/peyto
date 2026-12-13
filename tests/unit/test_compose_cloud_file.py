@@ -469,6 +469,12 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     )
     assert "?rd=" not in text  # the return URL is never built by hand (it would need escaping)
     assert text.count("import sso") == 2  # the console's catch-all handle and the /mlflow handle
+    mlflow_part = text[text.index("handle /mlflow/*") :]
+    mlflow_part = mlflow_part[: mlflow_part.index("# Everything else")]
+    assert "header_regexp X-Auth-Request-Groups" in mlflow_part  # admin group only
+    assert "peyto-admin" in mlflow_part and "403" in mlflow_part
+    assert mlflow_part.index("import sso") < mlflow_part.index("respond @not_mlflow_admin")
+    assert mlflow_part.index("respond @not_mlflow_admin") < mlflow_part.index("reverse_proxy")
     api_part = text[text.index("handle /v1/online/*") : text.index("# MLflow runs")]
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication
 
