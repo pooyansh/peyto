@@ -194,7 +194,7 @@ on Fargate.
 **First check (gated, not run by the offline suite).** Train one tiny image-only model, then:
 
 ```bash
-aws ecs list-tasks --cluster prod --started-by peyto:prod --desired-status STOPPED
+aws ecs list-tasks --cluster prod --started-by peyto-prod --desired-status STOPPED
 aws ecs describe-tasks --cluster prod --tasks <arn>   # stopCode, exit code, no task role
 aws logs tail /peyto/prod/models --since 1h
 ```

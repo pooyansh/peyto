@@ -6,12 +6,14 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import boto3
 import pytest
 from botocore.stub import Stubber
 
 from peyto.executor.ecs import (
+    AP_POLLS,
     FARGATE_MEMORY,
     EcsExecutor,
     EcsSettings,
@@ -78,7 +80,9 @@ class Rig:
         }
         for stub in self.stubs.values():
             stub.activate()
-        self.executor = EcsExecutor(self.settings, ecs=self.ecs, efs=self.efs, ecr=self.ecr)
+        self.executor = EcsExecutor(
+            self.settings, ecs=self.ecs, efs=self.efs, ecr=self.ecr, sleep=lambda _seconds: None
+        )
 
     def _record(self, params: dict[str, Any], model: Any, **_: Any) -> None:
         self.calls.append((model.name, params))
@@ -179,7 +183,9 @@ def _ready_to_run_task(rig: Rig) -> None:
     rig.stubs["ecs"].add_response("list_tasks", {"taskArns": []})  # siblings: RUNNING only
     _image_found(rig)
     rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
-    rig.stubs["efs"].add_response("create_access_point", {"AccessPointId": AP_ID})
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "available"}
+    )
     _definition_registered(rig)
 
 
@@ -243,7 +249,9 @@ def test_existing_definition_with_the_same_template_is_reused(rig: Rig) -> None:
 
 def test_access_point_per_digest_created_once(rig: Rig) -> None:
     rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
-    rig.stubs["efs"].add_response("create_access_point", {"AccessPointId": AP_ID})
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "available"}
+    )
 
     assert rig.executor._access_point(D12) == AP_ID
     assert rig.executor._access_point(D12) == AP_ID  # cached: no second API call
@@ -269,7 +277,9 @@ def test_access_point_of_another_deployment_is_not_reused(rig: Rig) -> None:
         ],
     }
     rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": [other]})
-    rig.stubs["efs"].add_response("create_access_point", {"AccessPointId": AP_ID})
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "available"}
+    )
 
     assert rig.executor._access_point(D12) == AP_ID
 
@@ -287,7 +297,7 @@ def test_run_task_models_subnets_sg_no_public_ip_tags_include_queue(rig: Rig) ->
         "securityGroups": ["sg-models"],
         "assignPublicIp": "DISABLED",
     }
-    assert call["startedBy"] == "peyto:demo"
+    assert call["startedBy"] == "peyto-demo"
     assert call["enableExecuteCommand"] is False
     assert call["launchType"] == "FARGATE"
     assert call["taskDefinition"] == DEF_ARN
@@ -372,6 +382,39 @@ def test_check_image_other_error_is_ExecutorUnavailable(rig: Rig) -> None:
         rig.executor.check_image(IMAGE)
 
 
+def test_check_image_access_denied_is_permanent(rig: Rig) -> None:
+    rig.stubs["ecr"].add_client_error(
+        "describe_images", "AccessDeniedException", http_status_code=400
+    )
+
+    with pytest.raises(RunFailed):
+        rig.executor.check_image(IMAGE)
+
+
+def test_check_image_invalid_parameter_is_permanent(rig: Rig) -> None:
+    rig.stubs["ecr"].add_client_error("describe_images", "InvalidParameterException")
+
+    with pytest.raises(RunFailed):
+        rig.executor.check_image(IMAGE)
+
+
+def test_check_image_throttling_is_ExecutorUnavailable(rig: Rig) -> None:
+    rig.stubs["ecr"].add_client_error("describe_images", "ThrottlingException")
+
+    with pytest.raises(ExecutorUnavailable):
+        rig.executor.check_image(IMAGE)
+
+
+def test_check_image_transport_error_is_ExecutorUnavailable(rig: Rig) -> None:
+    from botocore.exceptions import EndpointConnectionError
+
+    rig.executor._ecr = MagicMock()
+    rig.executor._ecr.describe_images.side_effect = EndpointConnectionError(endpoint_url="x")
+
+    with pytest.raises(ExecutorUnavailable):
+        rig.executor.check_image(IMAGE)
+
+
 def test_check_image_outside_ecr_is_ImageUnavailable(rig: Rig) -> None:
     with pytest.raises(ImageUnavailable):
         rig.executor.check_image(ImageRef.parse(f"localhost:5000/demo@sha256:{DIGEST}"))
@@ -418,7 +461,54 @@ def test_profile_beyond_fargate_is_RunFailed(rig: Rig) -> None:
 
 
 def test_failed_to_start_is_gone(rig: Rig) -> None:
-    stopped = _task("STOPPED", stopCode="TaskFailedToStart", stoppedReason="CannotPullContainer")
+    reason = "Capacity is unavailable at this time"
+    stopped = _task("STOPPED", stopCode="TaskFailedToStart", stoppedReason=reason)
+    rig.stubs["ecs"].add_response("describe_tasks", {"tasks": [stopped]})
+
+    assert rig.executor.status(_handle()).state == "gone"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "CannotPullContainerError: no matching manifest for linux/arm64/v8 in the manifest list",
+        "CannotPullContainerError: failed to resolve ref: manifest unknown: not found",
+        "ResourceInitializationError: failed to invoke EFS utils commands to set up EFS volumes: "
+        "mount.nfs4: access denied by server while mounting",
+    ],
+)
+def test_permanent_start_failures_are_RunFailed_with_the_reason(rig: Rig, reason: str) -> None:
+    stopped = _task("STOPPED", stopCode="TaskFailedToStart", stoppedReason=reason)
+    rig.stubs["ecs"].add_response("describe_tasks", {"tasks": [stopped]})
+
+    with pytest.raises(RunFailed, match=reason[:40]):
+        rig.executor.status(_handle())
+
+
+def test_the_container_reason_counts_for_a_permanent_start_failure(rig: Rig) -> None:
+    box = {"name": "model", "reason": "CannotPullContainerError: pull access denied"}
+    stopped = _task(
+        "STOPPED",
+        stopCode="TaskFailedToStart",
+        stoppedReason="Task failed to start",
+        containers=[box],
+    )
+    rig.stubs["ecs"].add_response("describe_tasks", {"tasks": [stopped]})
+
+    with pytest.raises(RunFailed, match="pull access denied"):
+        rig.executor.status(_handle())
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "CannotPullContainerError: pull image manifest has been retried 5 time(s): i/o timeout",
+        "ResourceInitializationError: unable to pull secrets: connection reset by peer",
+        "CannotPullContainerError: dial tcp: lookup api.ecr: temporary failure in name resolution",
+    ],
+)
+def test_transient_start_failures_stay_gone(rig: Rig, reason: str) -> None:
+    stopped = _task("STOPPED", stopCode="TaskFailedToStart", stoppedReason=reason)
     rig.stubs["ecs"].add_response("describe_tasks", {"tasks": [stopped]})
 
     assert rig.executor.status(_handle()).state == "gone"
@@ -502,7 +592,7 @@ def test_list_runs_filters_started_by(rig: Rig) -> None:
 
     assert [(h.run_key, h.launch_id, h.ref) for h in handles] == [(KEY, LAUNCH, TASK_ARN)]
     assert handles[0].started_at == datetime(2026, 12, 12, tzinfo=UTC)
-    assert {p["startedBy"] for p in rig.params("ListTasks")} == {"peyto:demo"}
+    assert {p["startedBy"] for p in rig.params("ListTasks")} == {"peyto-demo"}
     assert {p["desiredStatus"] for p in rig.params("ListTasks")} == {"RUNNING", "STOPPED"}
     assert rig.params("DescribeTasks")[0]["include"] == ["TAGS"]
 
@@ -598,3 +688,105 @@ def test_settings_from_env_reads_the_ecs_variables(tmp_path: Path) -> None:
 def test_settings_from_env_names_what_is_missing() -> None:
     with pytest.raises(ValueError, match="PEYTO_ECS_CLUSTER"):
         EcsSettings.from_env({})
+
+
+def _point(state: str, point_id: str = AP_ID) -> dict[str, Any]:
+    return {
+        "AccessPointId": point_id,
+        "LifeCycleState": state,
+        "Tags": [
+            {"Key": "peyto:image", "Value": D12},
+            {"Key": "peyto:deployment", "Value": "demo"},
+        ],
+    }
+
+
+def test_a_lost_create_race_uses_the_access_point_the_other_worker_made(rig: Rig) -> None:
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
+    rig.stubs["efs"].add_client_error(
+        "create_access_point", "AccessPointAlreadyExists", http_status_code=409
+    )
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": [_point("available")]})
+
+    assert rig.executor._access_point(D12) == AP_ID
+
+
+def test_a_create_race_whose_winner_is_not_visible_yet_is_ExecutorUnavailable(rig: Rig) -> None:
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
+    rig.stubs["efs"].add_client_error(
+        "create_access_point", "AccessPointAlreadyExists", http_status_code=409
+    )
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
+
+    with pytest.raises(ExecutorUnavailable):
+        rig.executor._access_point(D12)
+
+
+def test_an_access_point_in_error_is_replaced_under_another_token(rig: Rig) -> None:
+    rig.stubs["efs"].add_response(
+        "describe_access_points", {"AccessPoints": [_point("error", "fsap-broken")]}
+    )
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "available"}
+    )
+
+    assert rig.executor._access_point(D12) == AP_ID
+
+    (made,) = rig.params("CreateAccessPoint")
+    assert made["ClientToken"] != f"demo-{D12}"
+
+
+def test_a_deleting_access_point_is_not_used(rig: Rig) -> None:
+    rig.stubs["efs"].add_response(
+        "describe_access_points", {"AccessPoints": [_point("deleting", "fsap-old")]}
+    )
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "available"}
+    )
+
+    assert rig.executor._access_point(D12) == AP_ID
+
+
+def test_a_creating_access_point_is_polled_until_available(rig: Rig) -> None:
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": []})
+    rig.stubs["efs"].add_response(
+        "create_access_point", {"AccessPointId": AP_ID, "LifeCycleState": "creating"}
+    )
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": [_point("creating")]})
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": [_point("available")]})
+
+    assert rig.executor._access_point(D12) == AP_ID
+    assert rig.executor._access_point(D12) == AP_ID  # now cached
+
+
+def test_an_access_point_that_never_becomes_available_is_ExecutorUnavailable(rig: Rig) -> None:
+    rig.stubs["efs"].add_response("describe_access_points", {"AccessPoints": [_point("creating")]})
+    for _ in range(AP_POLLS):
+        rig.stubs["efs"].add_response(
+            "describe_access_points", {"AccessPoints": [_point("creating")]}
+        )
+
+    with pytest.raises(ExecutorUnavailable, match="available"):
+        rig.executor._access_point(D12)
+    assert D12 not in rig.executor._access_points  # not cached: the next call looks again
+
+
+def test_a_transport_error_looking_up_the_task_definition_is_ExecutorUnavailable(rig: Rig) -> None:
+    from botocore.exceptions import EndpointConnectionError
+
+    rig.executor._ecs = MagicMock()
+    rig.executor._ecs.describe_task_definition.side_effect = EndpointConnectionError(
+        endpoint_url="x"
+    )
+
+    with pytest.raises(ExecutorUnavailable):
+        rig.executor._existing_definition(FAMILY, AP_ID, str(IMAGE))
+
+
+def test_an_unexpected_client_error_looking_up_the_task_definition_is_not_a_missing_family(
+    rig: Rig,
+) -> None:
+    rig.stubs["ecs"].add_client_error("describe_task_definition", "AccessDeniedException")
+
+    with pytest.raises(RunFailed):
+        rig.executor._existing_definition(FAMILY, AP_ID, str(IMAGE))

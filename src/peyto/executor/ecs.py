@@ -20,6 +20,7 @@ import logging
 import re
 import shutil
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -61,7 +62,9 @@ CONTAINER_RUNS = "/runs"  # where the run directories of an image appear inside 
 RUNNER_UID = 10001
 DIGEST_CHARS = 12
 DEFAULT_RUNS_DIR = "/var/lib/peyto/runs"
-MAX_STARTED_BY = 36  # the ECS limit on startedBy
+MAX_STARTED_BY = 36  # the ECS limit on startedBy (letters, digits, - / and _ only)
+AP_POLLS = 5  # looks at a new access point before giving up (ExecutorUnavailable)
+AP_POLL_SECONDS = 2.0
 DESCRIBE_BATCH = 100  # DescribeTasks takes up to 100 tasks
 DEFAULT_DISK_GIB = 21
 # Fargate: task cpu units -> (smallest, largest) memory in MiB; memory moves in 1 GiB steps
@@ -105,6 +108,23 @@ _TRANSIENT_CODES = frozenset(
         "RequestTimeoutException",
     }
 )
+# Why a task that never started will never start: the image or the mount is wrong.
+_PERMANENT_START = ("CannotPullContainer", "ResourceInitializationError", "access denied by server")
+# ... unless the text also names a cause that comes and goes.
+_TRANSIENT_START = (
+    "timeout",
+    "timed out",
+    "deadline exceeded",
+    "connection reset",
+    "connection refused",
+    "temporary failure",
+    "temporarily",
+    "capacity",
+    "throttl",
+    "try again",
+    "service unavailable",
+    "internal error",
+)
 _ECR_HOST = re.compile(
     r"^(?P<account>\d{12})\.dkr\.ecr(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$"
 )
@@ -117,6 +137,17 @@ _ENV_NAMES = {
     "log_group": "PEYTO_ECS_LOG_GROUP",
     "region": "PEYTO_ECS_REGION",
 }
+
+
+_BAD_POINT_STATES = frozenset({"error", "deleting", "deleted"})
+
+
+@dataclass(frozen=True)
+class _Point:
+    """An EFS access point and its lifecycle state."""
+
+    id: str
+    state: str
 
 
 @dataclass(frozen=True)
@@ -301,7 +332,9 @@ class EcsExecutor:
         ecs: Any = None,
         efs: Any = None,
         ecr: Any = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._sleep = sleep
         self._s = settings
         if ecs is None or efs is None or ecr is None:
             import boto3  # the executor-ecs extra
@@ -325,7 +358,7 @@ class EcsExecutor:
 
     @property
     def _started_by(self) -> str:
-        return f"peyto:{self._s.deployment}"[:MAX_STARTED_BY]
+        return f"peyto-{self._s.deployment}"[:MAX_STARTED_BY]
 
     def image_subdir(self, image: ImageRef) -> str:
         """The directory under ``PEYTO_RUNS_DIR`` that holds the runs of ``image``."""
@@ -347,12 +380,22 @@ class EcsExecutor:
         with self._lock:
             if digest in self._access_points:
                 return self._access_points[digest]
-            found = self._find_access_point(digest) or self._create_access_point(digest)
-            self._access_points[digest] = found
-            return found
+            usable, unusable = self._find_access_point(digest)
+            if usable is None:
+                usable = self._create_access_point(digest, unusable)
+            self._await_available(usable)
+            self._access_points[digest] = usable.id
+            return usable.id
 
-    def _find_access_point(self, digest: str) -> str | None:
+    def _find_access_point(self, digest: str) -> tuple[_Point | None, int]:
+        """This deployment's access point of ``digest``, and how many unusable ones exist.
+
+        Points in ``error``, ``deleting`` or ``deleted`` are skipped (and counted, so a
+        replacement is made under another client token).
+        """
         token: str | None = None
+        unusable = 0
+        usable: _Point | None = None
         while True:
             args: dict[str, Any] = {"FileSystemId": self._s.efs_id}
             if token:
@@ -361,39 +404,81 @@ class EcsExecutor:
             for point in page.get("AccessPoints", []):
                 tags = {t["Key"]: t["Value"] for t in point.get("Tags", [])}
                 if (
-                    tags.get("peyto:image") == digest
-                    and tags.get("peyto:deployment") == self._s.deployment
-                    and point.get("LifeCycleState") in (None, "available", "creating")
+                    tags.get("peyto:image") != digest
+                    or tags.get("peyto:deployment") != self._s.deployment
                 ):
-                    return str(point["AccessPointId"])
+                    continue
+                state = str(point.get("LifeCycleState") or "available")
+                if state in _BAD_POINT_STATES:
+                    unusable += 1
+                elif usable is None:
+                    usable = _Point(str(point["AccessPointId"]), state)
             token = page.get("NextToken")
             if not token:
-                return None
+                return usable, unusable
 
-    def _create_access_point(self, digest: str) -> str:
-        made = self._call(
-            "create an EFS access point",
-            self._efs.create_access_point,
-            ClientToken=f"{self._s.deployment}-{digest}"[:64],
-            FileSystemId=self._s.efs_id,
-            PosixUser={"Uid": RUNNER_UID, "Gid": RUNNER_UID},
-            RootDirectory={
-                "Path": f"/runs/{digest}",
-                "CreationInfo": {
-                    "OwnerUid": RUNNER_UID,
-                    "OwnerGid": RUNNER_UID,
-                    "Permissions": "0750",
+    def _create_access_point(self, digest: str, replaced: int) -> _Point:
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        suffix = f"-{replaced}" if replaced else ""
+        try:
+            made = self._efs.create_access_point(
+                ClientToken=f"{self._s.deployment}-{digest}{suffix}"[:64],
+                FileSystemId=self._s.efs_id,
+                PosixUser={"Uid": RUNNER_UID, "Gid": RUNNER_UID},
+                RootDirectory={
+                    "Path": f"/runs/{digest}",
+                    "CreationInfo": {
+                        "OwnerUid": RUNNER_UID,
+                        "OwnerGid": RUNNER_UID,
+                        "Permissions": "0750",
+                    },
                 },
-            },
-            Tags=[
-                {"Key": "Name", "Value": f"{self._s.deployment}-model-{digest}"},
-                *(
-                    {"Key": t["key"], "Value": t["value"]}
-                    for t in _deployment_tags(self._s, digest)
-                ),
-            ],
-        )
-        return str(made["AccessPointId"])
+                Tags=[
+                    {"Key": "Name", "Value": f"{self._s.deployment}-model-{digest}"},
+                    *(
+                        {"Key": t["key"], "Value": t["value"]}
+                        for t in _deployment_tags(self._s, digest)
+                    ),
+                ],
+            )
+        except ClientError as exc:
+            if _error_code(exc) != "AccessPointAlreadyExists":
+                raise _fail(exc, "create an EFS access point") from exc
+            # Another worker (same client token) won the race: use what it made.
+            usable, _ = self._find_access_point(digest)
+            if usable is None:
+                raise ExecutorUnavailable(
+                    f"the EFS access point of {digest} exists but is not visible yet"
+                ) from exc
+            return usable
+        except (BotoCoreError, OSError) as exc:
+            raise ExecutorUnavailable(f"cannot create an EFS access point: {exc}") from exc
+        return _Point(str(made["AccessPointId"]), str(made.get("LifeCycleState") or "creating"))
+
+    def _await_available(self, point: _Point) -> None:
+        """Wait (bounded) until the access point can be mounted.
+
+        Raises:
+            ExecutorUnavailable: If it is not available after ``AP_POLLS`` looks.
+        """
+        state = point.state
+        for attempt in range(AP_POLLS + 1):
+            if state == "available":
+                return
+            if attempt == AP_POLLS:
+                break
+            self._sleep(AP_POLL_SECONDS)
+            page = self._call(
+                "look up the EFS access point",
+                self._efs.describe_access_points,
+                AccessPointId=point.id,
+            )
+            found = page.get("AccessPoints") or []
+            state = str(found[0].get("LifeCycleState")) if found else "missing"
+            if state in _BAD_POINT_STATES or state == "missing":
+                break
+        raise ExecutorUnavailable(f"EFS access point {point.id} is {state}, not available yet")
 
     def _task_definition(self, image: ImageRef) -> str:
         digest = digest12(image)
@@ -417,15 +502,16 @@ class EcsExecutor:
 
     def _existing_definition(self, family: str, access_point: str, image: str) -> str | None:
         """The family's active revision, when it still matches this template."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import BotoCoreError, ClientError
 
         try:
             found = self._ecs.describe_task_definition(taskDefinition=family)["taskDefinition"]
         except ClientError as exc:
-            if "Unable to describe task definition" in str(exc):
-                return None  # no such family
+            # ECS has no specific code for an unknown family: a ClientException that says so.
+            if _error_code(exc) == "ClientException" and "Unable to describe" in str(exc):
+                return None
             raise _fail(exc, "look up the model task definition") from exc
-        except OSError as exc:
+        except (BotoCoreError, OSError) as exc:
             raise ExecutorUnavailable(f"cannot look up the model task definition: {exc}") from exc
         points = [
             v.get("efsVolumeConfiguration", {}).get("authorizationConfig", {}).get("accessPointId")
@@ -627,7 +713,13 @@ class EcsExecutor:
         )
 
     def status(self, handle: RunHandle) -> RunStatus:
-        """Running, exited (with the exit code, and whether it ran out of memory) or gone."""
+        """Running, exited (with the exit code, and whether it ran out of memory) or gone.
+
+        Raises:
+            RunFailed: If the task could never start and a retry would fail the same way (a
+                missing or wrong-platform image, an EFS mount denial).
+            ExecutorUnavailable: If ECS cannot be reached.
+        """
         if not handle.ref:  # recorded before the start answered: look it up by its tags
             found = self.find(handle.run_key, handle.launch_id)
             if found is None:
@@ -681,7 +773,8 @@ class EcsExecutor:
         Raises:
             ImageUnavailable: If the repository or the digest does not exist (or the registry
                 is not ECR, which Fargate tasks without a task role cannot pull from).
-            ExecutorUnavailable: If ECR cannot be reached or refuses the lookup.
+            RunFailed: If ECR refuses the lookup for good (access denied, a bad request).
+            ExecutorUnavailable: If ECR cannot be reached, throttles or fails.
         """
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -697,7 +790,7 @@ class EcsExecutor:
         except ClientError as exc:
             if _error_code(exc) in ("ImageNotFoundException", "RepositoryNotFoundException"):
                 raise ImageUnavailable(f"image {image} was not found in ECR") from exc
-            raise ExecutorUnavailable(f"cannot look up image {image}: {exc}") from exc
+            raise _fail(exc, f"look up image {image}") from exc
         except (BotoCoreError, OSError) as exc:
             raise ExecutorUnavailable(f"cannot look up image {image}: {exc}") from exc
 
@@ -706,12 +799,31 @@ class EcsExecutor:
         return [h for t in self._tasks() if (h := self._safe_handle(t)) is not None]
 
 
+def _start_failure(task: Mapping[str, Any], containers: Sequence[Mapping[str, Any]]) -> None:
+    """Raise ``RunFailed`` when a task that never started cannot start on a retry either.
+
+    A manifest or platform mismatch, a missing image, or an EFS mount denial fails the same way
+    every time, so looping on ``gone`` would never end. Capacity and network causes pass.
+    """
+    reasons = " ".join(
+        [str(task.get("stoppedReason") or ""), *(str(c.get("reason") or "") for c in containers)]
+    )
+    lowered = reasons.lower()
+    permanent = any(marker in reasons for marker in _PERMANENT_START)
+    if permanent and not any(marker in lowered for marker in _TRANSIENT_START):
+        raise RunFailed(
+            f"the model task could not start: {reasons.strip()[:400]}", category="start"
+        )
+
+
 def _status_of(task: Mapping[str, Any]) -> RunStatus:
     if task.get("lastStatus") in _RUNNING:
         return RunStatus("running")
-    if task.get("stopCode") == "TaskFailedToStart":
-        return RunStatus("gone")  # never ran (image pull, EFS mount, capacity): transient
     containers = task.get("containers") or []
+    if task.get("stopCode") == "TaskFailedToStart":
+        _start_failure(task, containers)
+        return RunStatus("gone")  # never ran for a transient reason (capacity, a network blip)
+
     box = next((c for c in containers if c.get("name") == CONTAINER_NAME), None)
     code = (box or {}).get("exitCode")
     reasons = f"{task.get('stoppedReason', '')} {(box or {}).get('reason', '')}"
