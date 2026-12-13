@@ -17,7 +17,51 @@ unknown major exits with code 2.
 | subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child gets only `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, never the worker's connection strings. |
 
 Run directories live under `PEYTO_RUNS_DIR` (default `<PEYTO_WORKDIR>/runs`). Outputs larger
-than `PEYTO_RUN_MAX_OUTPUT_MB` (default 512) are refused.
+than `PEYTO_RUN_MAX_OUTPUT_MB` (default 512) are refused. A container placement on a worker whose
+executor is `inprocess` or `subprocess` fails the job with "needs model image X; this worker has
+no container executor (PEYTO_EXECUTOR)".
+
+## Where a model runs
+
+A fit (a train, and the candidate of a backtest) runs in a container only when it needs one:
+
+- its plugin is not installed in the platform image (at a version the spec accepts), or
+- the spec pins an image with `model.image`, or
+- `model.compute` names a profile with `isolated: true` (a profile with `gpu > 0` is isolated).
+
+Everything else runs in the worker's own environment and the version records no `model_image`.
+Built-in plugins, and the seasonal naive benchmark, therefore never pay for a container start
+unless a spec asks for it.
+
+A registered version runs where it was trained. With a `model_image` tag it runs in that image;
+without one it runs in-process, and a missing plugin fails the run with `PluginNotInstalled`. A
+spec can never move an existing version between the two. Online serving runs models in-process
+only, and a version follows its recorded image, so a champion with a `model_image` is refused
+with "needs model image X; online serving runs in-process (I-23)", shown in `/readyz` and in the
+503 body, even when its plugin is also installed in the serve image. Serving versions trained in
+an image comes later.
+
+The image is chosen once, when the job is created, and stored in the job payload as `fit_image`.
+It is the pinned `model.image`, else the newest active catalog image whose plugin version the
+spec accepts. When none exists, or the API's `PEYTO_EXECUTOR_BACKEND` is `inprocess` or
+`subprocess`, creating the chain or run is refused with 422. The backtest and the train of one
+chain carry the same `fit_image`, and the promotion gate only accepts a backtest whose run
+manifest records the same `executor.fit_image` as the train (none for in-process).
+
+### The model image catalog
+
+`core.model_images` holds one row per image, pinned by digest (`registry/repo@sha256:...`, with a
+registry host, so a bare Docker Hub name is refused). A row carries the plugin's name, version,
+capabilities, params JSON schema, retrain strategies, the runner contract it speaks, its Python
+version, the conformance result recorded at build time and the image's package list. Workers and
+readers can only read it; the API inserts rows and can retire them (`retired_at`). Retired
+images stay usable for jobs and versions already placed in them.
+
+A spec whose plugin lives only in the catalog validates against the row: capabilities are
+checked as for an installed plugin, and params against the JSON schema, which is weaker than the
+plugin's own pydantic model. Custom validators run only inside the runner, at fit time.
+`GET /v1/plugins` lists installed plugins and active images (with their `image` and
+`conformance`).
 
 ## Run directory
 

@@ -15,8 +15,17 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 
-from peyto.api.deps import MODELER, VIEWER, Principal, get_conn, require_role
+from peyto.api.deps import (
+    MODELER,
+    VIEWER,
+    Principal,
+    get_catalog,
+    get_conn,
+    get_profile_names,
+    require_role,
+)
 from peyto.api.schemas import Page
+from peyto.plugins.catalog import PluginCatalog
 from peyto.plugins.discovery import discover_plugins
 from peyto.retrain import window_text
 from peyto.schedules import RetrainRuleOut, Schedule, SchedulesOut
@@ -195,13 +204,21 @@ def validate_only(
     document: dict[str, Any] = Depends(spec_document),
     _: Principal = Depends(require_role(MODELER)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
+    catalog: PluginCatalog = Depends(get_catalog),
+    profiles: frozenset[str] = Depends(get_profile_names),
 ) -> ValidationOut:
     """Dry run of all validation layers; nothing is written."""
     try:
         spec = ForecastSpec.model_validate(document)
     except ValidationError as exc:
         return ValidationOut(valid=False, errors=_structure_issues(exc), warnings=[])
-    report = validate_spec(spec, plugins=discover_plugins(), calendars=PostgresCalendarSource(conn))
+    report = validate_spec(
+        spec,
+        plugins=discover_plugins(),
+        calendars=PostgresCalendarSource(conn),
+        catalog=catalog,
+        compute_profiles=profiles,
+    )
     conn.rollback()
     return _report_out(report)
 
@@ -211,6 +228,8 @@ def register(
     document: dict[str, Any] = Depends(spec_document),
     principal: Principal = Depends(require_role(MODELER)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
+    catalog: PluginCatalog = Depends(get_catalog),
+    profiles: frozenset[str] = Depends(get_profile_names),
 ) -> Registered | JSONResponse:
     """Register a spec: 201 for a new version, 200 when identical content already exists."""
     try:
@@ -220,11 +239,19 @@ def register(
     plugins = discover_plugins()
     calendars = PostgresCalendarSource(conn)
     try:
-        report = validate_spec(spec, plugins=plugins, calendars=calendars)
+        report = validate_spec(
+            spec, plugins=plugins, calendars=calendars, catalog=catalog, compute_profiles=profiles
+        )
         if not report.ok:
             raise SpecInvalid(report)
         result = _STORE.register(
-            conn, spec, submitted_by=principal.name, plugins=plugins, calendars=calendars
+            conn,
+            spec,
+            submitted_by=principal.name,
+            plugins=plugins,
+            calendars=calendars,
+            catalog=catalog,
+            compute_profiles=profiles,
         )
         conn.commit()
     except SpecInvalid as exc:

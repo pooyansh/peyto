@@ -303,3 +303,99 @@ def test_retrain_chains_only_backtest_and_train(
         "/v1/chains", json=_retrain_body(retrain_spec, steps=steps)
     )
     assert r.status_code == 422
+
+
+def _chain_payloads(db: Db, chain_id: str) -> dict[str, dict[str, Any]]:
+    rows = (
+        db["super"]
+        .execute("SELECT kind, payload FROM core.jobs WHERE chain_id = %s", (chain_id,))
+        .fetchall()
+    )
+    return {kind: payload for kind, payload in rows}
+
+
+def _client(api_settings: Any, db: Db, *, backend: bool) -> Any:
+    from api_fixtures import make_key
+    from fastapi.testclient import TestClient
+
+    from peyto.api.app import create_app
+    from peyto.registry import FilesystemRegistry
+
+    settings = api_settings.model_copy(update={"container_backend": backend})
+    app = create_app(settings, registry=FilesystemRegistry(settings.registry_root or ""))
+    key = make_key(db["api"], "svc", ["service"])
+    return TestClient(app, headers={"X-API-Key": key})
+
+
+@pytest.fixture
+def image_spec(db: Db, connect_as: Any) -> Any:
+    from api_job_support import image_only_spec, insert_model_image
+
+    db["super"].execute("DELETE FROM core.model_images")
+    insert_model_image(db["super"])
+    yield image_only_spec(db, lambda: connect_as("api_role"))
+    db["super"].execute("DELETE FROM core.model_images")
+
+
+def test_chain_steps_share_fit_image(api_settings: Any, db: Db, image_spec: str) -> None:
+    from api_job_support import IMAGE_REF
+
+    with _client(api_settings, db, backend=True) as client:
+        r = client.post(
+            "/v1/chains",
+            json={"spec": image_spec, "steps": ["backtest", "train"], "origin": ORIGIN.isoformat()},
+        )
+    assert r.status_code == 201, r.text
+    payloads = _chain_payloads(db, r.json()["chain_id"])
+    assert payloads["backtest"]["fit_image"] == payloads["train"]["fit_image"] == IMAGE_REF
+
+
+def test_inprocess_chain_carries_no_fit_image(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    r = api_client(roles=("service",)).post(
+        "/v1/chains",
+        json={"spec": spec, "steps": ["backtest", "train"], "origin": ORIGIN.isoformat()},
+    )
+    assert r.status_code == 201, r.text
+    assert all("fit_image" not in p for p in _chain_payloads(db, r.json()["chain_id"]).values())
+
+
+def test_a_container_spec_is_refused_without_a_container_backend(
+    api_settings: Any, db: Db, image_spec: str
+) -> None:
+    with _client(api_settings, db, backend=False) as client:
+        r = client.post(
+            "/v1/chains",
+            json={"spec": image_spec, "steps": ["backtest", "train"], "origin": ORIGIN.isoformat()},
+        )
+    assert r.status_code == 422
+    assert "no container executor" in r.json()["detail"]
+    row = db["super"].execute(
+        "SELECT count(*) FROM core.chains WHERE spec_name = %s", (image_spec,)
+    )
+    assert row.fetchone() == (0,)
+
+
+def test_a_chain_without_fit_steps_needs_no_image(
+    api_settings: Any, db: Db, image_spec: str
+) -> None:
+    with _client(api_settings, db, backend=False) as client:
+        r = client.post(
+            "/v1/chains",
+            json={"spec": image_spec, "steps": ["predict"], "origin": ORIGIN.isoformat()},
+        )
+    assert r.status_code == 201, r.text
+
+
+def test_reposting_a_chain_after_its_image_was_retired_collapses_onto_it(
+    api_settings: Any, db: Db, image_spec: str
+) -> None:
+    body = {"spec": image_spec, "steps": ["backtest", "train"], "origin": ORIGIN.isoformat()}
+    with _client(api_settings, db, backend=True) as client:
+        first = client.post("/v1/chains", json=body)
+        assert first.status_code == 201, first.text
+        db["super"].execute("UPDATE core.model_images SET retired_at = now()")
+        again = client.post("/v1/chains", json=body)
+    assert again.status_code == 200, again.text
+    assert again.json()["chain_id"] == first.json()["chain_id"]

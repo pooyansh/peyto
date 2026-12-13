@@ -346,7 +346,7 @@ def _finish_retrain(db: Db, version: int) -> None:
 def _stub_gate(monkeypatch: pytest.MonkeyPatch, *, passes: bool) -> list[str | None]:
     approvers: list[str | None] = []
 
-    def evidence(*_a: Any) -> tuple[None, None]:
+    def evidence(*_a: Any, **_kw: Any) -> tuple[None, None]:
         return None, None
 
     def gate(_config: Any, _evidence: Any, *, approver: str | None) -> GateResult:
@@ -476,7 +476,7 @@ def test_a_rule_no_longer_saying_auto_does_not_promote_what_it_trained(
 def _flaky_evidence(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[int]:
     calls: list[int] = []
 
-    def evidence(*_a: Any) -> tuple[None, None]:
+    def evidence(*_a: Any, **_kw: Any) -> tuple[None, None]:
         calls.append(1)
         if len(calls) <= failures:
             raise GateSetupError("spec registry unreachable")

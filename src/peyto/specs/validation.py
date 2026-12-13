@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from pydantic import TypeAdapter, ValidationError
 
 from peyto.contracts import Forecaster
+from peyto.plugins.catalog import PluginInfo
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import (
     CalendarSource,
@@ -31,6 +32,9 @@ from peyto.timegrid import (
     target_periods,
     to_utc,
 )
+
+if TYPE_CHECKING:
+    from peyto.plugins.catalog import PluginCatalog
 
 __all__ = [
     "DEFAULT_AT",
@@ -102,6 +106,8 @@ def validate_spec(
     calendars: CalendarSource | None = None,
     features: FeatureCatalog | None = None,
     at: datetime | None = None,
+    catalog: PluginCatalog | None = None,
+    compute_profiles: Collection[str] | None = None,
 ) -> ValidationReport:
     """Run all four layers and collect every issue; later layers run even if earlier fail.
 
@@ -111,6 +117,12 @@ def validate_spec(
     when a real catalog is provided. Grid-dependent checks are skipped when the grid
     cannot be built.
 
+    A plugin that is not installed validates against the model image catalog when ``catalog`` is
+    given (its params by JSON schema, which is weaker than the plugin's own pydantic model:
+    custom validators run only in the runner). A ``model.image`` pin must be an active catalog
+    image of the spec's plugin. ``compute_profiles``, when given, are the known
+    ``model.compute`` names.
+
     Raises:
         ValueError: If ``at`` is naive.
     """
@@ -119,7 +131,8 @@ def validate_spec(
     warnings: list[ValidationIssue] = []
     grid = _layer1_grid(spec, calendars, moment, issues)
     _layer1_crons(spec, issues)
-    plugin = _layer2_params(spec, plugins, issues)
+    _layer2_compute(spec, compute_profiles, issues)
+    plugin = _layer2_params(spec, plugins, catalog, issues)
     if plugin is not None:
         _layer3_capabilities(spec, plugin, grid, features, moment, issues)
         _retrain_warnings(spec, plugin, warnings)
@@ -141,12 +154,17 @@ def _layer1_crons(spec: ForecastSpec, issues: list[ValidationIssue]) -> None:
             issues.append(ValidationIssue(1, path, str(exc)))
 
 
+def _declares_incremental(plugin: PluginInfo) -> bool:
+    if plugin.cls is None:
+        return plugin.incremental
+    return "incremental" in getattr(plugin.cls, "retrain_strategies", ("full",))
+
+
 def _retrain_warnings(
-    spec: ForecastSpec, plugin: type[Forecaster], warnings: list[ValidationIssue]
+    spec: ForecastSpec, plugin: PluginInfo, warnings: list[ValidationIssue]
 ) -> None:
     """Incremental rules on a full-only plugin fall back to full retraining (a warning)."""
-    strategies = getattr(plugin, "retrain_strategies", ("full",))
-    if "incremental" in strategies:
+    if _declares_incremental(plugin):
         return
     for i, rule in enumerate(spec.retrain or []):
         if rule.strategy == "incremental":
@@ -247,64 +265,144 @@ def _format_lag(lag: Lag) -> str:
     return str(lag)
 
 
-def _layer2_params(
-    spec: ForecastSpec,
-    plugins: Mapping[str, type[Forecaster]],
-    issues: list[ValidationIssue],
-) -> type[Forecaster] | None:
-    plugin = plugins.get(spec.model.plugin)
-    if plugin is None:
+def _layer2_compute(
+    spec: ForecastSpec, profiles: Collection[str] | None, issues: list[ValidationIssue]
+) -> None:
+    if profiles is not None and spec.model.compute not in profiles:
         issues.append(
             ValidationIssue(
                 2,
-                "model.plugin",
-                f"unknown plugin {spec.model.plugin!r}; installed: {sorted(plugins)}",
+                "model.compute",
+                f"unknown compute profile {spec.model.compute!r}; known: {sorted(profiles)}",
             )
         )
+
+
+def _layer2_params(
+    spec: ForecastSpec,
+    plugins: Mapping[str, type[Forecaster]],
+    catalog: PluginCatalog | None,
+    issues: list[ValidationIssue],
+) -> PluginInfo | None:
+    plugin = _find_plugin(spec, plugins, catalog, issues)
+    if plugin is None:
         return None
-    _layer2_plugin_version(spec, plugin, issues)
-    try:
-        plugin.params_schema.model_validate(spec.model.params)
-    except ValidationError as exc:
-        issues.append(ValidationIssue(2, "model.params", str(exc)))
+    if plugin.cls is not None:
+        try:
+            plugin.cls.params_schema.model_validate(spec.model.params)
+        except ValidationError as exc:
+            issues.append(ValidationIssue(2, "model.params", str(exc)))
+    else:
+        _layer2_json_schema(spec, plugin, issues)
     return plugin
 
 
-def _layer2_plugin_version(
-    spec: ForecastSpec,
-    plugin: type[Forecaster],
-    issues: list[ValidationIssue],
+def _layer2_json_schema(
+    spec: ForecastSpec, plugin: PluginInfo, issues: list[ValidationIssue]
 ) -> None:
-    """Check that the plugin's version satisfies the spec's plugin_version range."""
-    specifier_str = spec.model.plugin_version
-    plugin_version = plugin.version
+    """Params of an image-provided plugin against the JSON schema its image reported."""
+    import jsonschema
 
+    validator = jsonschema.validators.validator_for(dict(plugin.params_schema))(
+        dict(plugin.params_schema)
+    )
+    for error in sorted(validator.iter_errors(spec.model.params), key=lambda e: list(e.path)):
+        where = ".".join(str(part) for part in error.path)
+        path = f"model.params.{where}" if where else "model.params"
+        issues.append(ValidationIssue(2, path, error.message))
+
+
+def _find_plugin(
+    spec: ForecastSpec,
+    plugins: Mapping[str, type[Forecaster]],
+    catalog: PluginCatalog | None,
+    issues: list[ValidationIssue],
+) -> PluginInfo | None:
+    """The plugin the spec runs: its pinned image, else the installed class, else a catalog image.
+
+    A problem found on the way is appended to ``issues``; None means nothing usable was found.
+    """
+    model = spec.model
     try:
-        specifier = SpecifierSet(specifier_str)
+        specifier = SpecifierSet(model.plugin_version)
     except InvalidSpecifier as exc:
         issues.append(
             ValidationIssue(
                 2,
                 "model.plugin_version",
-                f"invalid version specifier {specifier_str!r}: {exc}",
+                f"invalid version specifier {model.plugin_version!r}: {exc}",
             )
         )
-        return
-
-    if plugin_version not in specifier:
+        specifier = SpecifierSet()  # keep validating params and capabilities
+    if model.image is not None:
+        return _pinned_image(spec, specifier, catalog, issues)
+    cls = plugins.get(model.plugin)
+    if cls is not None and _satisfies(cls.version, specifier):
+        return PluginInfo.from_class(cls)
+    image = catalog.newest_image(model.plugin, str(specifier)) if catalog else None
+    if image is not None:
+        return image
+    if cls is not None:
         issues.append(
             ValidationIssue(
                 2,
                 "model.plugin_version",
-                f"plugin {plugin.name!r} version {plugin_version!r} does not satisfy "
-                f"required range {specifier_str!r}",
+                f"plugin {cls.name!r} version {cls.version!r} does not satisfy "
+                f"required range {model.plugin_version!r}",
             )
         )
+        return PluginInfo.from_class(cls)
+    known = sorted(set(plugins) | {i.name for i in catalog.images()} if catalog else plugins)
+    issues.append(
+        ValidationIssue(2, "model.plugin", f"unknown plugin {model.plugin!r}; installed: {known}")
+    )
+    return None
+
+
+def _satisfies(version: str, specifier: SpecifierSet) -> bool:
+    return version in specifier
+
+
+def _pinned_image(
+    spec: ForecastSpec,
+    specifier: SpecifierSet,
+    catalog: PluginCatalog | None,
+    issues: list[ValidationIssue],
+) -> PluginInfo | None:
+    """The catalog image ``model.image`` pins, when it is active and fits the spec."""
+    model = spec.model
+    info = catalog.image(model.image) if catalog is not None and model.image else None
+    if info is None:
+        issues.append(
+            ValidationIssue(
+                2, "model.image", f"model image {model.image} is not an active catalog image"
+            )
+        )
+        return None
+    if info.name != model.plugin:
+        issues.append(
+            ValidationIssue(
+                2,
+                "model.image",
+                f"image provides plugin {info.name!r}, the spec asks for {model.plugin!r}",
+            )
+        )
+        return None
+    if not _satisfies(info.version, specifier):
+        issues.append(
+            ValidationIssue(
+                2,
+                "model.plugin_version",
+                f"plugin {info.name!r} version {info.version!r} in image {model.image} does not "
+                f"satisfy required range {model.plugin_version!r}",
+            )
+        )
+    return info
 
 
 def _layer3_capabilities(
     spec: ForecastSpec,
-    plugin: type[Forecaster],
+    plugin: PluginInfo,
     grid: TimeGrid | None,
     features: FeatureCatalog | None,
     at: datetime,

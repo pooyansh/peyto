@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -12,6 +12,9 @@ import psycopg
 from fastapi import Depends, HTTPException, Request
 
 from peyto.api.settings import ApiSettings
+from peyto.executor.port import ResourceProfile
+from peyto.executor.profiles import parse as parse_profiles
+from peyto.plugins.catalog import PluginCatalog
 from peyto.registry import ModelRegistry
 
 __all__ = [
@@ -22,11 +25,15 @@ __all__ = [
     "PRINCIPAL_SQL",
     "SERVICE",
     "VIEWER",
+    "PlacementContext",
     "Principal",
     "connect",
     "connect_kwargs",
+    "get_catalog",
     "get_conn",
+    "get_placement_context",
     "get_principal",
+    "get_profile_names",
     "get_registry",
     "get_settings",
     "hash_key",
@@ -80,6 +87,43 @@ def get_settings(request: Request) -> ApiSettings:
     """The settings the app was created with."""
     settings: ApiSettings = request.app.state.settings
     return settings
+
+
+def get_catalog(request: Request) -> PluginCatalog:
+    """The plugin catalog (installed plugins and model images) built once per app."""
+    catalog: PluginCatalog = request.app.state.catalog
+    return catalog
+
+
+def get_profile_names(settings: ApiSettings = Depends(get_settings)) -> frozenset[str]:
+    """Names of the compute profiles this deployment defines (``default`` always)."""
+    return frozenset(parse_profiles(settings.executor_profiles))
+
+
+@dataclass(frozen=True)
+class PlacementContext:
+    """What routes need to judge where a model can run: the plugin catalog, whether the
+    workers have a container executor, and the compute profiles the deployment defines."""
+
+    catalog: PluginCatalog
+    container_backend: bool
+    profiles: Mapping[str, ResourceProfile]
+
+    @property
+    def profile_names(self) -> frozenset[str]:
+        """Names of the defined compute profiles."""
+        return frozenset(self.profiles)
+
+
+def get_placement_context(
+    request: Request, settings: ApiSettings = Depends(get_settings)
+) -> PlacementContext:
+    """The catalog, executor backend and compute profiles of this deployment."""
+    return PlacementContext(
+        catalog=get_catalog(request),
+        container_backend=settings.container_backend,
+        profiles=parse_profiles(settings.executor_profiles),
+    )
 
 
 def get_registry(request: Request) -> ModelRegistry:

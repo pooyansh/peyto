@@ -30,6 +30,7 @@ from peyto.api.routes import (
 from peyto.api.settings import ApiSettings
 from peyto.config.secrets import resolve_or_exit
 from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
+from peyto.plugins.catalog import PluginCatalog
 from peyto.promotion.service import reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
 
@@ -92,6 +93,7 @@ def create_app(
     app.state.settings = cfg
     app.state.registry = None
     app.state.lineage = NoopEmitter()
+    app.state.catalog = PluginCatalog(lambda: connect(cfg.dsn))
 
     @app.exception_handler(psycopg.OperationalError)
     async def _db_down(_: Request, exc: psycopg.OperationalError) -> JSONResponse:

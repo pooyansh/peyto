@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from importlib.metadata import entry_points
 from typing import Any
 
@@ -11,9 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from peyto.api.deps import VIEWER, Principal, connect, get_settings, require_role
+from peyto.api.deps import VIEWER, Principal, connect, get_catalog, get_settings, require_role
 from peyto.api.settings import ApiSettings
-from peyto.plugins.discovery import discover_plugins
+from peyto.plugins import catalog as plugin_catalog
 from peyto.registry import ALIAS_CHAMPION
 
 __all__ = ["public_router", "router"]
@@ -26,12 +25,18 @@ public_router = APIRouter()
 
 
 class PluginInfo(BaseModel):
-    """An installed model plugin."""
+    """A model plugin: installed in the platform image, or provided by a model image.
+
+    ``image`` is the digest reference of the model image for an image-provided plugin and null
+    for an installed one; ``conformance`` is the build-time result of an image.
+    """
 
     name: str
     version: str
     capabilities: dict[str, Any]
     params_schema: dict[str, Any]
+    image: str | None = None
+    conformance: str | None = None
 
 
 class GridInfo(BaseModel):
@@ -40,28 +45,39 @@ class GridInfo(BaseModel):
     kind: str
 
 
-def _info(name: str) -> PluginInfo:
-    plugin = discover_plugins()[name]
+def _info(plugin: plugin_catalog.PluginInfo) -> PluginInfo:
     return PluginInfo(
-        name=name,
+        name=plugin.name,
         version=plugin.version,
-        capabilities=dataclasses.asdict(plugin.capabilities),
-        params_schema=plugin.params_schema.model_json_schema(),
+        capabilities=plugin.capabilities.to_json(),
+        params_schema=dict(plugin.params_schema),
+        image=None if plugin.image is None else str(plugin.image),
+        conformance=plugin.conformance,
     )
 
 
 @router.get("/plugins", response_model=list[PluginInfo])
-def list_plugins(_: Principal = Depends(require_role(VIEWER))) -> list[PluginInfo]:
-    """Installed model plugins."""
-    return [_info(name) for name in sorted(discover_plugins())]
+def list_plugins(
+    _: Principal = Depends(require_role(VIEWER)),
+    catalog: plugin_catalog.PluginCatalog = Depends(get_catalog),
+) -> list[PluginInfo]:
+    """Installed model plugins, then the plugins provided by active model images."""
+    installed = catalog.installed()
+    images = sorted(catalog.images(), key=lambda p: (p.name, p.version))
+    return [_info(installed[name]) for name in sorted(installed)] + [_info(i) for i in images]
 
 
 @router.get("/plugins/{name}", response_model=PluginInfo)
-def get_plugin(name: str, _: Principal = Depends(require_role(VIEWER))) -> PluginInfo:
-    """One installed plugin; 404 if unknown."""
-    if name not in discover_plugins():
+def get_plugin(
+    name: str,
+    _: Principal = Depends(require_role(VIEWER)),
+    catalog: plugin_catalog.PluginCatalog = Depends(get_catalog),
+) -> PluginInfo:
+    """One plugin (the installed one, else the newest model image's); 404 if unknown."""
+    plugin = catalog.installed_info(name) or catalog.newest_image(name)
+    if plugin is None:
         raise HTTPException(status_code=404, detail=f"unknown plugin {name!r}")
-    return _info(name)
+    return _info(plugin)
 
 
 @router.get("/grids", response_model=list[GridInfo])

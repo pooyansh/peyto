@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from contract import make_manifest, save_model
 from psycopg.rows import dict_row
 from testcontainers.community.postgres import PostgresContainer
 
+from peyto.executor.port import ImageRef
+from peyto.executor.subprocess import SubprocessExecutor
 from peyto.features import FeatureSource
 from peyto.lineage.emitters import EVENTS_FILE
 from peyto.plugins.discovery import discover_plugins
@@ -29,6 +32,10 @@ from peyto.worker.context import WorkerContext
 __all__ = [
     "APP_DB",
     "AT",
+    "IMAGE_REF",
+    "FakeImageExecutor",
+    "image_only_spec",
+    "insert_model_image",
     "job_row",
     "lineage_events",
     "new_spec",
@@ -85,6 +92,56 @@ def spec_content(name: str) -> dict[str, Any]:
         "promotion": {"gate": {"metric": "skill_vs_snaive", "min": 0.05, "approval": "required"}},
         "monitoring": {"actuals": {"feature_service": "labels_daily_v1"}},
     }
+
+
+IMAGE_REF = f"registry.example.com/peyto/models@sha256:{'9' * 64}"
+_CAPS = (
+    '{"requires_fit": true, "global_model": true, "past_covariates": false,'
+    ' "future_covariates": false, "static_covariates": false, "output": "quantile"}'
+)
+
+
+def insert_model_image(
+    conn: psycopg.Connection[Any],
+    *,
+    plugin: str = "catalog_only",
+    version: str = "1.0.0",
+    ref: str = IMAGE_REF,
+) -> None:
+    """An active ``core.model_images`` row (needs the super connection)."""
+    conn.execute(
+        "INSERT INTO core.model_images (ref, repository, lock_hash, plugin, plugin_version,"
+        " capabilities, params_schema, contract, python, peyto_version, conformance,"
+        " requirements, created_by) VALUES (%s, 'peyto/models', 'l', %s, %s, %s, '{}', '1.0',"
+        " '3.12', '0.1', 'passed', '{}', 'tester')",
+        (ref, plugin, version, _CAPS),
+    )
+
+
+def image_only_spec(db: Db, connect: Callable[[], psycopg.Connection[Any]]) -> str:
+    """Register a spec whose plugin lives only in the catalog (insert its image row first).
+
+    ``connect`` opens a new connection each call (the catalog closes what it opens).
+    """
+    from peyto.plugins.catalog import PluginCatalog
+
+    name = f"s_{uuid4().hex[:10]}"
+    content = spec_content(name)
+    content["model"] = {
+        "plugin": "catalog_only",
+        "plugin_version": ">=1,<2",
+        "params": {},
+        "quantiles": [0.5],
+    }
+    SpecStore().register(
+        db["api"],
+        ForecastSpec.model_validate(content),
+        submitted_by="alice",
+        plugins=discover_plugins(),
+        at=AT,
+        catalog=PluginCatalog(connect),
+    )
+    return name
 
 
 def new_spec(db: Db) -> str:
@@ -206,3 +263,15 @@ def simulate_ticks(
         total.superseded += report.superseded
         total.unavailable |= report.unavailable
     return total
+
+
+class FakeImageExecutor(SubprocessExecutor):
+    """A subprocess executor that accepts model images: the child runs in this environment,
+    where the plugin is installed, standing in for the container that would hold it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checked: list[str] = []
+
+    def check_image(self, image: ImageRef) -> None:
+        self.checked.append(str(image))

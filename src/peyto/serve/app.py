@@ -167,7 +167,9 @@ def _serving(cache: ModelCache, spec: str, version: int | None) -> tuple[ServedS
         return cache.get_served(spec, version)
     except VersionNotServed as exc:
         if version is None:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            reason = cache.refusals().get(spec)
+            detail = f"{exc}; {reason}" if reason else str(exc)
+            raise HTTPException(status_code=503, detail=detail) from exc
         raise HTTPException(
             status_code=409, detail={"message": str(exc), "allowed": list(exc.allowed)}
         ) from exc
@@ -295,6 +297,7 @@ def readyz(request: Request) -> JSONResponse:
     cache: ModelCache = _state(request, "cache")
     online: OnlineFeatureSource = _state(request, "online")
     models = cache.ready()
+    refused = cache.refusals()
     try:
         online.ping()
         store = True
@@ -304,7 +307,12 @@ def readyz(request: Request) -> JSONResponse:
     ok = models and store
     return JSONResponse(
         status_code=200 if ok else 503,
-        content={"status": "ready" if ok else "not ready", "models": models, "online_store": store},
+        content={
+            "status": "ready" if ok else "not ready",
+            "models": models,
+            "online_store": store,
+            **({"refused": dict(refused)} if refused else {}),
+        },
     )
 
 

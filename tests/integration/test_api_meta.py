@@ -115,3 +115,28 @@ def test_main_exits_2_with_a_clean_message_when_registry_settings_are_incomplete
         main([])
     assert info.value.code == 2
     assert "PEYTO_REGISTRY_ROOT" in capsys.readouterr().err
+
+
+def test_plugins_list_includes_active_model_images(api_client: ApiClientFactory, db: Db) -> None:
+    ref = f"registry.example.com/peyto/models@sha256:{'e' * 64}"
+    db["super"].execute("DELETE FROM core.model_images")
+    caps = (
+        '{"requires_fit": true, "global_model": true, "past_covariates": false,'
+        ' "future_covariates": false, "static_covariates": false, "output": "point"}'
+    )
+    db["super"].execute(
+        "INSERT INTO core.model_images (ref, repository, lock_hash, plugin, plugin_version,"
+        " capabilities, params_schema, contract, python, peyto_version, conformance,"
+        " requirements, created_by) VALUES (%s, 'peyto/models', 'l', 'img_plugin', '2.0.0',"
+        " %s, '{}', '1.0', '3.12', '0.1', 'passed', '{}', 'tester')",
+        (ref, caps),
+    )
+    try:
+        client = api_client()
+        items = {p["name"]: p for p in client.get("/v1/plugins").json()}
+        assert items["img_plugin"]["image"] == ref
+        assert items["img_plugin"]["conformance"] == "passed"
+        assert items["seasonal_naive"]["image"] is None
+        assert client.get("/v1/plugins/img_plugin").json()["version"] == "2.0.0"
+    finally:
+        db["super"].execute("DELETE FROM core.model_images")

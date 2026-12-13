@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -59,6 +60,16 @@ class Capabilities:
     min_history: int = 1
     hardware: Literal["cpu", "gpu", "either"] = "cpu"
     deterministic: bool = True
+
+    def to_json(self) -> dict[str, Any]:
+        """JSON-ready form, as the model runner's ``describe`` prints it."""
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Self:
+        """Rebuild capabilities written by :meth:`to_json`; unknown keys are ignored."""
+        known = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{key: value for key, value in data.items() if key in known})
 
 
 @dataclass(frozen=True)

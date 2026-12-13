@@ -6,11 +6,13 @@ from collections.abc import Mapping
 
 from peyto.executor.port import Executor
 
-__all__ = ["BACKENDS", "build_executor", "executor_for"]
+__all__ = ["BACKENDS", "build_executor", "container_backend", "executor_for"]
 
 BACKENDS = ("inprocess", "subprocess")
 ENV_VAR = "PEYTO_EXECUTOR"
 _DEFAULT = "inprocess"
+BACKEND_ENV_VAR = "PEYTO_EXECUTOR_BACKEND"
+CONTAINER_BACKENDS = frozenset({"launcher", "docker", "ecs"})
 
 
 def executor_for(kind: str) -> Executor:
@@ -37,3 +39,12 @@ def build_executor(env: Mapping[str, str]) -> Executor:
         ValueError: If the value is not an available backend.
     """
     return executor_for(env.get(ENV_VAR) or _DEFAULT)
+
+
+def container_backend(env: Mapping[str, str]) -> bool:
+    """Whether the deployment's workers can run model containers.
+
+    The API and the monitor do not run models; they read ``PEYTO_EXECUTOR_BACKEND`` (the
+    workers' ``PEYTO_EXECUTOR``) to refuse work the workers could not place.
+    """
+    return env.get(BACKEND_ENV_VAR, _DEFAULT) in CONTAINER_BACKENDS

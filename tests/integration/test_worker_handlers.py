@@ -224,8 +224,8 @@ def spy_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Spy]:
     _Spy.fail_season = None
     plugins = {"seasonal_naive": _Spy}
     monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.plugins.catalog.discover_plugins", lambda: plugins)
     monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
-    monkeypatch.setattr("peyto.worker.handlers.backtest.discover_plugins", lambda: plugins)
     return _Spy
 
 
@@ -381,6 +381,13 @@ def test_train_version_passes_gate_backtest_exists_and_loadable(env: Env) -> Non
     assert status["loadable_here"] == "passed"
 
 
+def test_inprocess_train_records_no_model_image_or_python_tag(env: Env) -> None:
+    env.backtest()
+    env.train()
+    tags = _tags(env, 1)
+    assert "model_image" not in tags and "python" not in tags
+
+
 def test_train_ignores_a_backtest_from_another_plugin_version(env: Env) -> None:
     job_id = env.backtest()
     env.db["super"].execute(
@@ -446,6 +453,24 @@ def test_gate_rejects_a_backtest_run_on_another_window_than_the_trained_one(env:
     registry.set_tag(env.spec, 1, "train_window", str(WINDOW_PERIODS))
     _, mismatched = assemble_evidence(env.db["api"], registry, env.spec, 1)
     assert mismatched.backtest is None
+
+
+def test_evidence_requires_same_fit_image(env: Env) -> None:
+    job_id = env.backtest()  # in-process: no fit image
+    image = f"registry.example.com/peyto/models@sha256:{'1' * 64}"
+    env.db["super"].execute(
+        "UPDATE core.runs SET manifest = manifest || jsonb_build_object('executor',"
+        " jsonb_build_object('fit_image', %s::text)) WHERE job_id = %s",
+        (image, job_id),
+    )  # the backtest ran in a model image, this train runs in-process
+    env.train()
+    assert not _tags(env, 1).get("backtest_run_id")
+
+
+def test_evidence_without_an_executor_block_is_an_inprocess_backtest(env: Env) -> None:
+    env.backtest()
+    env.train()
+    assert _tags(env, 1).get("backtest_run_id")
 
 
 def test_train_attaches_the_succeeded_attempt_not_the_latest_written_row(env: Env) -> None:
@@ -555,6 +580,7 @@ def incremental_plugin(monkeypatch: pytest.MonkeyPatch) -> type[_Incremental]:
     _Incremental.fail = False
     plugins = {"seasonal_naive": _Incremental}
     monkeypatch.setattr("peyto.worker.specs.discover_plugins", lambda: plugins)
+    monkeypatch.setattr("peyto.plugins.catalog.discover_plugins", lambda: plugins)
     monkeypatch.setattr("peyto.registry.loader.discover_plugins", lambda: plugins)
     return _Incremental
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 from peyto.timegrid import format_duration
+
+if TYPE_CHECKING:
+    from peyto.plugins.catalog import PluginInfo
 
 __all__ = [
     "IncrementalFit",
@@ -44,20 +47,26 @@ class StrategyChoice:
     fallback_reason: str | None
 
 
-def supports_incremental(plugin_cls: type) -> bool:
-    """Whether the plugin declares ``incremental`` and implements ``fit_incremental``."""
+def supports_incremental(plugin_cls: type | PluginInfo) -> bool:
+    """Whether the plugin declares ``incremental`` and implements ``fit_incremental``.
+
+    A :class:`PluginInfo` carries the answer already (an image's strategies come from its
+    ``describe``).
+    """
+    if not isinstance(plugin_cls, type):
+        return plugin_cls.incremental
     declared = getattr(plugin_cls, "retrain_strategies", ("full",))
     return "incremental" in declared and callable(getattr(plugin_cls, "fit_incremental", None))
 
 
 def choose_strategy(
-    requested: Strategy, plugin_cls: type, parent_version: int | None
+    requested: Strategy, plugin_cls: type | PluginInfo, parent_version: int | None
 ) -> StrategyChoice:
     """Pick the retrain strategy, falling back to full when incremental is impossible.
 
     Args:
         requested: Strategy asked for by the retrain rule or job.
-        plugin_cls: The model plugin class.
+        plugin_cls: The model plugin class, or the info of an image-provided plugin.
         parent_version: Current champion version, if any.
 
     Returns:

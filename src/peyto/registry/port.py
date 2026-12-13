@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ALIAS_CHALLENGER",
     "ALIAS_CHAMPION",
+    "MODEL_IMAGE_TAG",
     "FetchedArtifact",
     "ModelRegistry",
     "ModelVersion",
@@ -33,6 +34,7 @@ __all__ = [
     "validate_model_name",
 ]
 
+MODEL_IMAGE_TAG = "model_image"  # the digest ref of the image a version was trained in
 ALIAS_CHALLENGER = "challenger"
 ALIAS_CHAMPION = "champion"
 _ALIAS_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -125,6 +127,8 @@ class RegistrationManifest:
     params: Mapping[str, Any] = field(default_factory=dict)
     backtest_run_id: str = ""
     requirements: tuple[str, ...] = ()
+    model_image: str = ""
+    python: str = ""
 
     def with_requirements(self) -> RegistrationManifest:
         """This manifest, with the registering process's environment if none was given."""
@@ -148,6 +152,10 @@ class RegistrationManifest:
         }
         if self.requirements:
             tags["deps_hash"] = compute_deps_hash(self.requirements)
+        if self.model_image:
+            tags[MODEL_IMAGE_TAG] = self.model_image
+        if self.python:
+            tags["python"] = self.python
         return tags
 
 

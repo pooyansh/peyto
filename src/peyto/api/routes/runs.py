@@ -30,13 +30,16 @@ from peyto.api.deps import (
     MODELER,
     SERVICE,
     VIEWER,
+    PlacementContext,
     Principal,
     get_conn,
+    get_placement_context,
     get_principal,
     get_registry,
     require_role,
 )
 from peyto.jobqueue import STEP_TARGETS, job_key, reset_dead_jobs
+from peyto.placement import PlacementError, pin_fit_image
 from peyto.plugins.discovery import discover_plugins
 from peyto.registry import (
     ALIAS_CHAMPION,
@@ -46,6 +49,8 @@ from peyto.registry import (
     VersionNotFound,
     runnable,
 )
+from peyto.registry.loader import tag_artifact
+from peyto.registry.port import MODEL_IMAGE_TAG
 from peyto.specs.model import ForecastSpec
 
 __all__ = ["insert_job", "router"]
@@ -54,6 +59,7 @@ router = APIRouter()
 
 OFFICIAL_ROLES = (SERVICE, ADMIN)
 NEEDS_MODEL = ("predict", "evaluate")
+FIT_KINDS = ("train", "backtest")
 RunKind = Literal["backtest", "train", "predict", "evaluate"]
 RunPurpose = Literal["official", "adhoc", "shadow", "dry_run"]
 
@@ -150,7 +156,11 @@ def _purpose(body: RunCreate) -> RunPurpose:
 
 
 def _resolve_model(
-    body: RunCreate, spec: ForecastSpec, purpose: str, registry: ModelRegistry
+    body: RunCreate,
+    spec: ForecastSpec,
+    purpose: str,
+    registry: ModelRegistry,
+    placement: PlacementContext,
 ) -> int | None:
     """Pick the model version and check it can run; None when the kind needs no model."""
     if body.kind not in NEEDS_MODEL:
@@ -164,7 +174,12 @@ def _resolve_model(
         return None
     try:
         info = registry.get_version(body.spec, version)
-        artifact = registry.load(body.spec, version).artifact
+        # A version trained in a model image runs in that image: it need not load here.
+        artifact = (
+            tag_artifact(info)
+            if info.tags.get(MODEL_IMAGE_TAG)
+            else registry.load(body.spec, version).artifact
+        )
     except VersionNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PluginNotInstalled as exc:
@@ -172,11 +187,38 @@ def _resolve_model(
     except RegistryError as exc:
         raise Conflict("model version cannot be loaded", [str(exc)]) from exc
     problems = runnable(
-        info, artifact, installed=discover_plugins(), horizon_requested=spec.horizon.steps
+        info,
+        artifact,
+        installed=discover_plugins(),
+        horizon_requested=spec.horizon.steps,
+        catalog=placement.catalog,
+        container_backend=placement.container_backend,
     )
     if problems:
         raise Conflict("model version is not runnable", problems)
     return version
+
+
+def _fit_payload(
+    body: RunCreate, spec: ForecastSpec, placement: PlacementContext
+) -> dict[str, Any]:
+    """The ``payload`` column of a train or backtest job: the image its fit runs in, pinned now.
+
+    Empty for in-process fits and for other kinds; a rerun copies the payload, so it keeps the
+    image. Raises ``HTTPException`` 422 when the spec needs a container and none can run it.
+    """
+    if body.kind not in FIT_KINDS:
+        return {}
+    try:
+        image = pin_fit_image(
+            spec,
+            placement.catalog,
+            placement.profiles,
+            container_backend=placement.container_backend,
+        )
+    except PlacementError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {} if image is None else {"payload": Jsonb({"fit_image": str(image)})}
 
 
 def _key(body: RunCreate, purpose: RunPurpose, origin: datetime) -> str:
@@ -203,6 +245,7 @@ def post_run(
     principal: Principal = Depends(get_principal),
     conn: psycopg.Connection[Any] = Depends(get_conn),
     registry: ModelRegistry = Depends(get_registry),
+    placement: PlacementContext = Depends(get_placement_context),
 ) -> JobAccepted | JSONResponse:
     """Submit one job. Official runs resolve the champion; an explicit version is ad hoc."""
     purpose = _purpose(body)
@@ -211,10 +254,13 @@ def post_run(
     grid = spec_grid(conn, spec)
     origin = resolve_origin(grid, spec.time.data_lag, body.origin, datetime.now(UTC))
     try:
-        model_version = _resolve_model(body, spec, purpose, registry)
+        model_version = _resolve_model(body, spec, purpose, registry, placement)
     except Conflict as exc:
         return JSONResponse(status_code=409, content={"detail": exc.detail, "reasons": exc.reasons})
     key = _key(body, purpose, origin)
+    replay = conn.execute("SELECT 1 FROM core.jobs WHERE idempotency_key = %s", (key,)).fetchone()
+    # An idempotent replay keeps its job and image: never place it again.
+    payload = {} if replay else _fit_payload(body, spec, placement)
     with conn.transaction():
         if purpose == "official" and body.kind == "predict":
             ensure_origin_partition(conn, body.spec, origin)
@@ -229,6 +275,7 @@ def post_run(
             model_version=model_version,
             idempotency_key=key,
             submitted_by=principal.name,
+            **payload,
         )
         reset = purpose == "official" and _reset_if_dead(conn, job_id)
     conn.commit()

@@ -13,7 +13,7 @@ never reused.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -27,12 +27,14 @@ from peyto.jobqueue.keys import Purpose, job_key
 from peyto.timegrid.period import TimeGrid, last_complete, to_utc
 
 __all__ = [
+    "FIT_STEPS",
     "STEP_TARGETS",
     "ChainResult",
     "InvalidOriginError",
     "create_chain",
     "derive_chain_status",
     "reset_dead_jobs",
+    "with_fit_image",
 ]
 
 # step -> (job kind, queue)
@@ -43,6 +45,9 @@ STEP_TARGETS: dict[str, tuple[str, str]] = {
     "evaluate": ("evaluate", "monitoring"),
     "materialize": ("materialize", "inference"),
 }
+
+# Steps that fit a model: they carry the chain's ``fit_image``.
+FIT_STEPS = frozenset({"backtest", "train"})
 
 # Chain purposes that map onto job keys with spec + origin. rerun/dry_run are
 # request-scoped (no chain); materialize is a step, not a chain purpose.
@@ -79,6 +84,7 @@ def create_chain(
     job_keys: Mapping[str, str] | None = None,
     spec_version: int | None = None,
     rule: str | None = None,
+    fit_image: str | Callable[[], str | None] | None = None,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -100,6 +106,11 @@ def create_chain(
     ``spec_version`` pins the spec version the jobs run against. ``rule`` (official chains) is
     the run rule that fires the chain: it is part of the chain and job keys, so two rules on one
     origin keep separate chains (I-28); without it the keys are the rule-less legacy ones.
+
+    ``fit_image`` (a model image digest reference, absent for an in-process fit) goes into the
+    payload of every ``backtest`` and ``train`` step, so the backtest that becomes a version's
+    evidence ran in the environment that is trained. It may be a callable, called only when the
+    chain is new: a resend of an existing chain keeps its jobs and never needs the placement.
 
     Raises:
         ValueError: If neither/both of scheduled_at/origin are given, steps are empty
@@ -175,6 +186,10 @@ def create_chain(
         else:
             chain_id = row["id"]
 
+        image = fit_image() if callable(fit_image) and created else fit_image
+        if callable(image):
+            image = None
+        payloads = with_fit_image(payloads, steps, image)
         job_ids: list[UUID] = []
         for step, key in zip(steps, keys, strict=True):
             kind, queue = STEP_TARGETS[step]
@@ -217,6 +232,20 @@ def create_chain(
             (list(steps), job_ids, chain_id),
         )
     return ChainResult(chain_id=chain_id, job_ids=tuple(job_ids), created=created)
+
+
+def with_fit_image(
+    payloads: Mapping[str, Mapping[str, Any]], steps: Sequence[str], fit_image: str | None
+) -> Mapping[str, Mapping[str, Any]]:
+    """``payloads`` with ``fit_image`` added to every fit step (unchanged when it is None)."""
+    if fit_image is None:
+        return payloads
+    pinned = {
+        step: {**payloads.get(step, {}), "fit_image": fit_image}
+        for step in steps
+        if step in FIT_STEPS
+    }
+    return {**payloads, **pinned}
 
 
 def reset_dead_jobs(cur: psycopg.Cursor[Any], job_ids: Sequence[UUID]) -> list[UUID]:

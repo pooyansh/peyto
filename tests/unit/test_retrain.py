@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from peyto.contracts import Capabilities
 from peyto.retrain import StrategyChoice, choose_strategy, supports_incremental
 
 
@@ -66,3 +67,30 @@ def test_declared_but_missing_method_falls_back() -> None:
     choice = choose_strategy("incremental", DeclaredWithoutMethod, parent_version=3)
     assert choice.strategy == "full"
     assert choice.fallback_reason == "plugin does not support incremental"
+
+
+_CAPS = Capabilities(
+    requires_fit=True,
+    global_model=True,
+    past_covariates=False,
+    future_covariates=False,
+    static_covariates=False,
+    output="point",
+)
+
+
+def test_supports_incremental_accepts_info() -> None:
+    from peyto.plugins.catalog import PluginInfo
+
+    def info(*, incremental: bool) -> PluginInfo:
+        return PluginInfo(
+            name="p",
+            version="1",
+            capabilities=_CAPS,
+            params_schema={},
+            incremental=incremental,
+        )
+
+    assert supports_incremental(info(incremental=True)) is True
+    assert choose_strategy("incremental", info(incremental=False), 3).strategy == "full"
+    assert choose_strategy("incremental", info(incremental=True), 3).strategy == "incremental"
