@@ -137,3 +137,57 @@ def test_the_listener_evicts_one_key_or_everything() -> None:
     cache.put(b"\x02", ann)
     listener.handle("not hex")  # unreadable: flush all rather than keep a possibly revoked key
     assert cache.get(b"\x02") is None
+
+
+class _CountingCache(PrincipalCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.clears = 0
+
+    def clear(self) -> None:
+        self.clears += 1
+        super().clear()
+
+
+class _RecordingStop:
+    """Stands in for the stop event: records each wait and stops after ``limit`` of them."""
+
+    def __init__(self, limit: int) -> None:
+        self.waits: list[float] = []
+        self._limit = limit
+
+    def is_set(self) -> bool:
+        return len(self.waits) >= self._limit
+
+    def wait(self, delay: float) -> bool:
+        self.waits.append(delay)
+        return self.is_set()
+
+
+def test_an_unreachable_database_backs_off_and_does_not_clear_the_cache_each_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    def refuse(*_: Any, **__: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    monkeypatch.setattr("peyto.serve.key_events.psycopg.connect", refuse)
+    cache = _CountingCache()
+    listener = KeyEventListener("postgresql://unused/db", cache, retry_s=1.0)
+    stop = _RecordingStop(limit=8)
+    listener._stop = stop  # type: ignore[assignment]
+    listener._run()
+    assert stop.waits == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+    assert cache.clears == 0  # never connected, so nothing was lost
+
+
+def test_a_lost_connection_clears_the_cache_once_and_the_listener_can_restart() -> None:
+    listener = KeyEventListener("postgresql://unused/db", PrincipalCache(), retry_s=0.01)
+    listener.start()
+    first = listener._thread
+    listener.stop()
+    assert listener._thread is None and first is not None and not first.is_alive()
+    listener.start()
+    assert listener._thread is not None and listener._thread.is_alive()
+    listener.stop()

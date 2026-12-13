@@ -85,3 +85,21 @@ def test_a_rotated_key_loses_its_cached_entry(client: TestClient, db: Db) -> Non
 
 def test_a_malformed_key_never_reaches_the_database(client: TestClient) -> None:
     assert client.get("/who", headers={"X-API-Key": "nope"}).status_code == 401
+
+
+def test_the_listener_works_again_after_a_stop_and_start(serve_dsn: str, db: Db) -> None:
+    cache = PrincipalCache(ttl=LONG_TTL_S)
+    listener = KeyEventListener(serve_dsn, cache, retry_s=0.2)
+    for _ in range(2):  # two lifespans of one app
+        listener.start()
+        time.sleep(0.5)
+        key = make_key(db["api"], "sk3", ["viewer"])
+        digest = hash_key(key)
+        cache.put(digest, Principal("sk3", frozenset({"viewer"})))
+        make_key(db["api"], "sk3", ["admin"])  # so revoking is not the last admin (none anyway)
+        db["api"].execute("SELECT core.revoke_api_key_at(%s, NULL, NULL, 't')", (digest.hex(),))
+        deadline = time.monotonic() + DEADLINE_S
+        while cache.get(digest) is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert cache.get(digest) is None
+        listener.stop()
