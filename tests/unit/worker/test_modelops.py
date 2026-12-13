@@ -604,7 +604,7 @@ T2 = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
 class ScriptedExecutor:
     """A detachable file-based executor that never runs anything: statuses are scripted."""
 
-    kind = "fake"
+    kind = "launcher"  # a container backend: the kinds that outlive a worker are adoptable
     detachable = True
     file_based = True
 
@@ -620,7 +620,7 @@ class ScriptedExecutor:
     def start(self, run: PreparedRun) -> RunHandle:
         self.starts.append(run)
         return RunHandle(
-            "fake", run.request.role, run.request.run_key, run.launch_id,
+            self.kind, run.request.role, run.request.run_key, run.launch_id,
             f"ref-{len(self.starts)}", str(run.run_dir), None, datetime.now(UTC), run.queue,
         )  # fmt: skip
 
@@ -918,3 +918,203 @@ def test_the_drain_is_told_when_a_run_starts_and_ends(
     )  # fmt: skip
     drain.run_started.assert_called_once()
     drain.run_finished.assert_called_once()
+
+
+# --- review fixes: transient errors, takeover, the pin, provisional records ---------------------
+
+
+def test_a_transient_executor_error_during_the_wait_keeps_the_container_and_its_files(
+    tmp_path: Path, fake_queue: type[FakeQueue]
+) -> None:
+    from peyto.executor.port import ExecutorUnavailable
+
+    executor = ScriptedExecutor()
+    ctx = _ctx(tmp_path, executor)
+
+    def unreachable(handle: RunHandle) -> Any:
+        raise ExecutorUnavailable("the launcher restarted")
+
+    executor.status = unreachable  # type: ignore[method-assign]
+    history = _history()
+    with pytest.raises(ExecutorUnavailable):
+        modelops.folds(
+            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+    assert executor.cleanups == [] and executor.kills == []  # a healthy run is not touched
+    (run,) = _runs(ctx)
+    assert (run / "in").is_dir()
+
+
+def test_the_run_is_recorded_before_the_start_so_a_timed_out_start_can_be_adopted(
+    tmp_path: Path, fake_queue: type[FakeQueue]
+) -> None:
+    from peyto.executor.port import ExecutorUnavailable
+
+    executor = ScriptedExecutor()
+
+    def times_out(run: PreparedRun) -> RunHandle:
+        raise ExecutorUnavailable("the launcher timed out")
+
+    executor.start = times_out  # type: ignore[method-assign]
+    ctx = _ctx(tmp_path, executor)
+    history = _history()
+    with pytest.raises(ExecutorUnavailable):
+        modelops.folds(
+            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+    ((key, entry),) = fake_queue.manifests[-1]["executor"]["runs"].items()
+    assert entry["ref"] == "" and entry["kind"] == "launcher" and entry["role"] == "candidate"
+    assert len(key) == 32 and len(entry["launch_id"]) == 16
+
+
+def test_a_provisional_entry_is_adopted_when_its_container_exists(
+    tmp_path: Path, fake_queue: type[FakeQueue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.executor.port import ExecutorUnavailable, RunStatus
+
+    executor = ScriptedExecutor()
+    real_start = executor.start
+
+    def times_out_after_creating(run: PreparedRun) -> RunHandle:
+        real_start(run)  # the container exists, but the answer never arrived
+        raise ExecutorUnavailable("timed out")
+
+    executor.start = times_out_after_creating  # type: ignore[method-assign]
+    ctx = _ctx(tmp_path, executor)
+    history = _history()
+    with pytest.raises(ExecutorUnavailable):
+        modelops.folds(
+            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            seed=1, quantiles=QUANTILES, role="candidate",
+        )  # fmt: skip
+    block = fake_queue.manifests[-1]["executor"]
+    modelops._ATTEMPT.set(None)
+    executor.start = real_start  # type: ignore[method-assign]
+    executor.statuses = [RunStatus("exited", exit_code=0)]
+    _second_attempt(ctx, monkeypatch, [_previous(1, block)], history)
+    assert len(executor.starts) == 1  # found and adopted, not started a second time
+
+
+def test_a_subprocess_run_is_never_adopted(
+    tmp_path: Path, fake_queue: type[FakeQueue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.executor.port import RunStatus
+
+    executor = ScriptedExecutor()
+    ctx = _ctx(tmp_path, executor)
+    history = _history()
+    block = _detach_first_attempt(ctx, history, fake_queue)
+    executor.kind = "subprocess"  # type: ignore[misc, assignment]
+    executor.statuses = [RunStatus("exited", exit_code=0)]
+    block = {**block, "runs": {k: {**v, "kind": "subprocess"} for k, v in block["runs"].items()}}
+    _second_attempt(ctx, monkeypatch, [_previous(1, block)], history)
+    assert len(executor.starts) == 2  # a child died with its worker: a new one starts
+    assert executor.kills == []
+
+
+def _two_runs_block(
+    ctx: WorkerContext, executor: ScriptedExecutor, fake_queue: type[FakeQueue], history: pa.Table
+) -> dict[str, Any]:
+    """Attempt 1 ran an incremental-like K1 (role train) and then a fallback full fit K2."""
+    first = _detach_first_attempt(ctx, history, fake_queue, role="train")
+    other = history.slice(0, history.num_rows - 2)
+    ctx.detaching.set()
+    keeper = MagicMock()
+    keeper.check.side_effect = LeaseLost("stopping")
+    from peyto.executor.port import Detached
+
+    with pytest.raises(Detached):
+        modelops.folds(
+            ctx, MagicMock(), _lease(1), keeper, SN, other, _folds(other),
+            seed=1, quantiles=QUANTILES, role="train",
+        )  # fmt: skip
+    ctx.detaching.clear()
+    modelops._ATTEMPT.set(None)
+    second: dict[str, Any] = fake_queue.manifests[-1]["executor"]
+    block = {**second, "runs": {**first["runs"], **second["runs"]}}  # one attempt's block
+    assert len(block["runs"]) == 2
+    return block
+
+
+def test_takeover_keeps_a_later_run_of_the_same_role_the_job_may_still_reach(
+    tmp_path: Path, fake_queue: type[FakeQueue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.executor.port import RunStatus
+
+    executor = ScriptedExecutor()
+    ctx = _ctx(tmp_path, executor)
+    history = _history()
+    block = _two_runs_block(ctx, executor, fake_queue, history)
+    first_key = min(block["runs"], key=lambda k: block["runs"][k]["started_at"])
+    second_key = max(block["runs"], key=lambda k: block["runs"][k]["started_at"])
+    executor.statuses = [RunStatus("exited", exit_code=0)]
+    # Attempt 2 retries the first run (K1): the later fallback run (K2) must survive.
+    _second_attempt(ctx, monkeypatch, [_previous(1, block)], history, role="train")
+    killed = {block["runs"][k]["launch_id"] for k in (first_key, second_key)}
+    assert block["runs"][second_key]["launch_id"] not in executor.kills
+    assert executor.kills == [] and killed
+
+
+def test_takeover_kills_runs_started_before_the_one_that_replaces_them(
+    tmp_path: Path, fake_queue: type[FakeQueue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peyto.executor.port import RunStatus
+
+    executor = ScriptedExecutor()
+    ctx = _ctx(tmp_path, executor)
+    history = _history()
+    block = _two_runs_block(ctx, executor, fake_queue, history)
+    first_key = min(block["runs"], key=lambda k: block["runs"][k]["started_at"])
+    second_key = max(block["runs"], key=lambda k: block["runs"][k]["started_at"])
+    other = history.slice(0, history.num_rows - 2)
+    executor.statuses = [RunStatus("exited", exit_code=0)]
+    monkeypatch.setattr(modelops, "_previous_blocks", lambda c, lz: [_previous(1, block)])
+    modelops.folds(  # attempt 2 goes straight to the full fit: K1 is superseded, K2 adopted
+        ctx, MagicMock(), _lease(2), MagicMock(), SN, other, _folds(other),
+        seed=1, quantiles=QUANTILES, role="train",
+    )  # fmt: skip
+    assert executor.kills == [block["runs"][first_key]["launch_id"]]
+    assert block["runs"][second_key]["launch_id"] not in executor.kills
+
+
+def test_a_new_key_supersedes_every_run_of_the_role() -> None:
+    runs = {
+        "k1": {"role": "train", "started_at": "2026-12-12T00:00:01Z"},
+        "k2": {"role": "train", "started_at": "2026-12-12T00:00:02Z"},
+        "kc": {"role": "candidate", "started_at": "2026-12-12T00:00:00Z"},
+    }
+    assert modelops._superseded_keys(runs, "k9", "train") == ["k1", "k2"]
+    assert modelops._superseded_keys(runs, "k1", "train") == []
+    assert modelops._superseded_keys(runs, "k2", "train") == ["k1"]
+
+
+def test_inputs_as_of_is_recorded_as_soon_as_it_is_computed(
+    tmp_path: Path, fake_queue: type[FakeQueue], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, ScriptedExecutor())
+    lease = Lease(_lease(1).job, "w1", 1, T1)
+    monkeypatch.setattr(modelops, "_previous_blocks", lambda c, lz: [])
+    modelops.inputs_as_of(ctx, MagicMock(), lease)
+    assert fake_queue.manifests[-1]["executor"]["inputs_as_of"] == modelops.format_ts(T1)
+
+
+def test_the_pin_survives_a_preemption_before_the_first_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, ScriptedExecutor())
+    pinned = {"inputs_as_of": modelops.format_ts(T0), "runs": {}}
+    lease3 = Lease(_lease(3).job, "w1", 3, T2)
+    # Attempt 2 was preempted before it recorded anything; attempt 1 holds the pin.
+    monkeypatch.setattr(
+        modelops, "_previous_blocks", lambda c, lz: [_previous(2, None), _previous(1, pinned)]
+    )
+    assert modelops.inputs_as_of(ctx, MagicMock(), lease3) == T0
+    # ... but a failed attempt in between ends the chain.
+    monkeypatch.setattr(
+        modelops,
+        "_previous_blocks",
+        lambda c, lz: [_previous(2, None, "FAILED"), _previous(1, pinned)],
+    )
+    assert modelops.inputs_as_of(ctx, MagicMock(), Lease(_lease(3).job, "w1", 3, T2)) == T2

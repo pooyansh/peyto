@@ -110,11 +110,19 @@ def make_ctx(
             image_tag=None,
             workdir=tmp_path / worker,
             worker_id=worker,
-            executor=executor or SubprocessExecutor(command, kill_grace_seconds=5.0),
+            executor=executor or DetachableSubprocess(command, kill_grace_seconds=5.0),
             runs_dir=tmp_path / "runs",  # one runs volume for every worker
         )
 
     return build
+
+
+class DetachableSubprocess(SubprocessExecutor):
+    """A child process that stands in for a container backend (a real subprocess child cannot
+    outlive its worker, so the worker never adopts one); the kind is the launcher's."""
+
+    kind = "launcher"
+    detachable = True
 
 
 def _claim(db: Db, worker: str) -> Lease:

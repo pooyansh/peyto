@@ -17,7 +17,7 @@ import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -26,11 +26,13 @@ import psycopg
 import pyarrow as pa
 
 from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, ForecastOutput
+from peyto.executor import is_detachable
 from peyto.executor.port import (
     DEFAULT_PROFILE,
     Detached,
     Executor,
     ExecutorError,
+    ExecutorUnavailable,
     ImageRef,
     PreparedRun,
     ResourceProfile,
@@ -298,11 +300,17 @@ def inputs_as_of(ctx: WorkerContext, conn: psycopg.Connection[Any], lease: Lease
     if not ctx.executor.file_based:
         return lease.as_of
     pinned = lease.as_of
-    previous = _previous_blocks(conn, lease)
-    if previous and previous[0].outcome == "preempted" and previous[0].block is not None:
-        recorded = previous[0].block.get("inputs_as_of")
-        pinned = datetime.fromisoformat(recorded) if recorded else previous[0].as_of
-    _attempt_runs(lease).inputs_as_of = format_ts(pinned)
+    for earlier in _previous_blocks(conn, lease):  # newest first
+        if earlier.outcome != "preempted":
+            break  # a failure or a lost lease: the inputs are fresh
+        if earlier.block is not None:  # preempted before it recorded anything: look further back
+            recorded = earlier.block.get("inputs_as_of")
+            pinned = datetime.fromisoformat(recorded) if recorded else earlier.as_of
+            break
+    attempt = _attempt_runs(lease)
+    attempt.inputs_as_of = format_ts(pinned)
+    # Recorded at once, so a stop before the first run still leaves the pin for the next attempt.
+    _record(conn, lease, attempt)
     return pinned
 
 
@@ -365,16 +373,32 @@ def _kill_quietly(executor: Executor, handle: RunHandle) -> None:
         log.warning("could not stop earlier run %s: %s", handle.run_key, exc)
 
 
+def _superseded_keys(runs: Mapping[str, Any], key: str, role: Role) -> list[str]:
+    """Keys of an attempt's runs of ``role`` that a run of ``key`` replaces.
+
+    One job can run several keys of one role in a row: an incremental fit that fails and the
+    full fit it falls back to. Retrying the first must not kill the later one, which the retry may
+    still reach. So when ``key`` is one of the attempt's runs, only the ones started before it are
+    superseded (the order is by ``started_at``, since JSON objects keep no order). When it is not
+    (the inputs changed), every run of the role is.
+    """
+    same = sorted(
+        (k for k, entry in runs.items() if entry.get("role") == role),
+        key=lambda k: str(runs[k].get("started_at", "")),
+    )
+    if key not in same:
+        return same
+    return same[: same.index(key)]
+
+
 def _takeover(
     executor: Executor, previous: Sequence[PreviousAttempt], key: str, role: Role, queue: str
 ) -> None:
-    """Kill and clean up earlier runs of the same role whose inputs have since changed."""
+    """Kill and clean up earlier runs of the same role that this run replaces."""
     for attempt in previous:
         runs = (attempt.block or {}).get("runs", {})
-        for other, entry in runs.items():
-            if other == key or entry.get("role") != role:
-                continue
-            handle = _entry_handle(executor, other, entry, queue)
+        for other in _superseded_keys(runs, key, role):
+            handle = _entry_handle(executor, other, runs[other], queue)
             if handle is not None:
                 _kill_quietly(executor, handle)
                 shutil.rmtree(handle.run_dir, ignore_errors=True)
@@ -456,7 +480,8 @@ def _run_files(
         lease.job.id, request.role, _fingerprint(request, staged.fingerprint, ref.image, profile)
     )
     try:
-        previous = _previous_blocks(conn, lease)
+        # Only a container that outlives its worker can be adopted: a child process cannot.
+        previous = _previous_blocks(conn, lease) if is_detachable(executor.kind) else []
         queue = lease.job.queue
         _takeover(executor, previous, key, request.role, queue)
         adopted = _try_adopt(executor, previous, key, queue)
@@ -484,6 +509,14 @@ def _run_files(
             handle = adopted.handle
             log.info("adopting run %s of attempt %s", key, adopted.from_attempt)
         else:
+            if is_detachable(executor.kind):
+                # Written before the start: a start that times out may still have made the
+                # container, and the next attempt then finds it by its labels and adopts it.
+                provisional = RunHandle(
+                    executor.kind, request.role, key, launch_id, "", str(run_dir),
+                    None if ref.image is None else str(ref.image), datetime.now(UTC), queue,
+                )  # fmt: skip
+                _record_run(conn, lease, request, ref, provisional, None)
             handle = executor.start(
                 PreparedRun(
                     request=request,
@@ -516,6 +549,11 @@ def _run_files(
         # adopted it, and its files must stay (the sweeper removes strays).
         if ended and ended[-1] is True:
             _release(executor, [h for h in (handle, *superseded) if h is not None], run_dir)
+        raise
+    except ExecutorUnavailable:
+        # Transient (the launcher restarting, a timeout): the container may be healthy and
+        # still running, so it and its files stay. The job is deferred, and the next attempt
+        # adopts the run (or starts it again when it is gone).
         raise
     except BaseException:
         _release(executor, [h for h in (handle, *superseded) if h is not None], run_dir)
