@@ -10,7 +10,24 @@ from peyto.executor.profiles import ENV_VAR as PROFILES_ENV_VAR
 from peyto.executor.profiles import parse as parse_profiles
 from peyto.registry.settings import FALSE_VALUES, RegistrySettings
 
-__all__ = ["ApiSettings"]
+__all__ = ["DEFAULT_MAX_BODY_BYTES", "ApiSettings"]
+
+DEFAULT_MAX_BODY_BYTES = 1024 * 1024
+
+
+MAX_BODY_ENV = "PEYTO_API_MAX_BODY_BYTES"
+
+
+def _positive_int(text: str, name: str, default: int) -> int:
+    if not text.strip():
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {text!r}") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
 
 
 class ApiSettings(RegistrySettings):
@@ -24,11 +41,13 @@ class ApiSettings(RegistrySettings):
     reconcile_on_startup: bool = True
     container_backend: bool = False
     executor_profiles: str = ""
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ApiSettings:
         """Read settings from ``PEYTO_API_DSN``, ``PEYTO_RECONCILE_ON_STARTUP`` (default on),
-        ``PEYTO_EXECUTOR_BACKEND`` (what the workers run models with), ``PEYTO_EXECUTOR_PROFILES``
+        ``PEYTO_EXECUTOR_BACKEND`` (what the workers run models with), ``PEYTO_EXECUTOR_PROFILES``,
+        ``PEYTO_API_MAX_BODY_BYTES`` (request body limit, default 1 MiB)
         and the shared registry variables (see ``RegistrySettings``).
 
         Raises:
@@ -40,6 +59,7 @@ class ApiSettings(RegistrySettings):
             raise ValueError("PEYTO_API_DSN is not set")
         profiles = source.get(PROFILES_ENV_VAR, "")
         parse_profiles(profiles)  # fail at start, not on the first spec
+        max_body = _positive_int(source.get(MAX_BODY_ENV, ""), MAX_BODY_ENV, DEFAULT_MAX_BODY_BYTES)
         reconcile = source.get("PEYTO_RECONCILE_ON_STARTUP", "1").strip().lower()
         return cls.model_validate(
             {
@@ -48,5 +68,6 @@ class ApiSettings(RegistrySettings):
                 "reconcile_on_startup": reconcile not in FALSE_VALUES,
                 "container_backend": container_backend(source),
                 "executor_profiles": profiles,
+                "max_body_bytes": max_body,
             }
         )

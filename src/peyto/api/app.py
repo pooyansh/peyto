@@ -14,6 +14,7 @@ import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from peyto.api.body_limit import BodyLimitMiddleware
 from peyto.api.deps import connect
 from peyto.api.instance import add_instance_header
 from peyto.api.keys_admin import bootstrap_key, list_keys, revoke_key, rotate_key
@@ -92,6 +93,7 @@ def create_app(
 
     app = FastAPI(title="peyto API", lifespan=lifespan)
     add_instance_header(app)
+    app.add_middleware(BodyLimitMiddleware, max_bytes=cfg.max_body_bytes)
     app.state.settings = cfg
     app.state.registry = None
     app.state.lineage = NoopEmitter()
