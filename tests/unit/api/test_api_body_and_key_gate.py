@@ -89,3 +89,10 @@ def test_body_limit_defaults_to_one_mebibyte_and_reads_the_environment() -> None
     for bad in ("0", "-1", "lots"):
         with pytest.raises(ValueError, match="PEYTO_API_MAX_BODY_BYTES"):
             ApiSettings.from_env({**base, "PEYTO_API_MAX_BODY_BYTES": bad})
+
+
+def test_readyz_does_not_leak_connection_details(client: TestClient) -> None:
+    response = client.get("/readyz")
+    assert response.status_code == 503
+    assert "postgres unreachable" in response.json()["reasons"]
+    assert "127.0.0.1" not in response.text and "nobody" not in response.text

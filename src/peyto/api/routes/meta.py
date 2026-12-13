@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from importlib.metadata import entry_points
 from typing import Any
 
@@ -17,6 +18,7 @@ from peyto.registry import ALIAS_CHAMPION
 
 __all__ = ["public_router", "router"]
 
+_LOG = logging.getLogger(__name__)
 GRID_GROUP = "peyto.grids"
 READYZ_PROBE_MODEL = "readyz-probe"
 
@@ -97,24 +99,30 @@ def _check_db(settings: ApiSettings) -> str | None:
         with connect(settings.dsn) as conn:
             conn.execute("SELECT 1")
     except psycopg.Error as exc:
-        return "postgres unreachable: " + (str(exc).strip().splitlines() or ["failed"])[0]
+        _LOG.warning("readyz: postgres unreachable: %s", exc)
+        return "postgres unreachable"
     return None
 
 
 def _check_registry(request: Request) -> str | None:
     registry = request.app.state.registry
     if registry is None:
+        _LOG.warning("readyz: registry not configured")
         return "registry not configured"
     try:
         registry.resolve(READYZ_PROBE_MODEL, ALIAS_CHAMPION)
     except Exception as exc:  # any adapter failure means not ready
-        return f"registry unreachable: {type(exc).__name__}: {exc}"
+        _LOG.warning("readyz: registry unreachable: %s: %s", type(exc).__name__, exc)
+        return "registry unreachable"
     return None
 
 
 @public_router.get("/readyz")
 def readyz(request: Request, settings: ApiSettings = Depends(get_settings)) -> JSONResponse:
-    """Readiness: Postgres reachable as api_role and the registry reachable."""
+    """Readiness: Postgres reachable as api_role and the registry reachable.
+
+    Public, so the answer names only the failing dependency; the cause goes to the log.
+    """
     reasons = [r for r in (_check_db(settings), _check_registry(request)) if r is not None]
     if reasons:
         return JSONResponse(status_code=503, content={"detail": "not ready", "reasons": reasons})
