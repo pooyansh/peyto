@@ -120,6 +120,7 @@ def _executor_services(config: DeployConfig) -> dict[str, dict[str, Any]]:
         "worker": worker,
         "model-launcher": launcher,
         "api": {"environment": {**shared, "PEYTO_EXECUTOR_BACKEND": "docker"}},
+        "monitor": {"environment": {**shared, "PEYTO_EXECUTOR_BACKEND": "docker"}},
     }
 
 
@@ -151,7 +152,10 @@ def _overlay(config: DeployConfig) -> str:
     if _docker_models(config):
         _add_executor(doc, config)
     # The monitor compares job durations with these windows (job_durations check).
-    doc["services"]["monitor"]["environment"] = config.drain_env()
+    monitor_env = config.drain_env()
+    if _docker_models(config):  # the monitor places the retrains it submits (decay -> fit image)
+        monitor_env = {**monitor_env, **_executor_services(config)["monitor"]["environment"]}
+    doc["services"]["monitor"]["environment"] = monitor_env
     if config.secrets.store == "keychain":
         doc["secrets"] = {
             name: _Override({"environment": env_var_for(name)})

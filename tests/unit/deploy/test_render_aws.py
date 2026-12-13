@@ -285,9 +285,16 @@ def test_ecs_api_knows_the_backend_and_the_profiles_and_other_units_nothing() ->
     api = services["api"]["environment"]
     assert api["PEYTO_EXECUTOR_BACKEND"] == "ecs"
     assert "PEYTO_EXECUTOR_PROFILES" in api
-    for name in ("serve", "console", "mlflow", "monitor", "scheduler"):
+    for name in ("serve", "console", "mlflow", "scheduler"):
         assert "PEYTO_EXECUTOR" not in services[name]["environment"]
         assert "PEYTO_EXECUTOR_BACKEND" not in services[name]["environment"]
+
+
+def test_ecs_monitor_knows_the_backend_and_the_profiles() -> None:
+    env = _vars(ECS_CONFIG)["services"]["monitor"]["environment"]
+    assert env["PEYTO_EXECUTOR_BACKEND"] == "ecs"
+    assert set(json.loads(env["PEYTO_EXECUTOR_PROFILES"])) == {"default", "large"}
+    assert "PEYTO_EXECUTOR" not in env  # the monitor runs no models itself
 
 
 def test_ecs_needs_no_new_secret() -> None:

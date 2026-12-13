@@ -253,7 +253,8 @@ def _add_models(units: dict[str, dict[str, Any]], c: DeployConfig, region: str) 
     env = _models_env(c, region)
     for name in MODEL_WORKERS:
         units[name]["environment"].update(env["worker"])
-    units["api"]["environment"].update(env["api"])
+    for name in ("api", "monitor"):  # they place work the workers run
+        units[name]["environment"].update(env["api"])
 
 
 def _role_passwords(roles: Sequence[str]) -> dict[str, str]:
