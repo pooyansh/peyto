@@ -285,8 +285,10 @@ aws ecs update-service --cluster "$cluster" --service api --force-new-deployment
    `PEYTO_API_DSN` of the `api` service). The revocation is audited in `core.api_key_events`, and
    the last active admin key is refused without `--force`.
 
-Keys bootstrapped before this behaviour existed carry no bootstrap mark, so the first
-rotation does not end them: revoke them once by hand as in step 5. See API keys in
+Keys bootstrapped before this behaviour existed carry no bootstrap mark, and a rotation does not
+end them. Run `bootstrap-admin-key` and `bootstrap-scheduler-key` once with the current secrets
+before the first `init --force`: registering the same key again marks it. Otherwise revoke the
+old keys once by hand as in step 5. See API keys in
 `docs/deploy.md`. The RDS administrator password rotates on its own and needs no step here.
 
 ## Offline checks

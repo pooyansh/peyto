@@ -841,17 +841,23 @@ key you hold, hash it without a trailing newline: `printf %s "$KEY" | sha256sum`
 `peyto-api revoke-key ID [--grace 24h | --at 2026-12-20T00:00:00Z] [--force] [--dsn DSN]` (DSN
 default `PEYTO_API_DSN`) ends a key. `ID` is the sha256 hex or a prefix of at least 8 digits; an
 unknown or ambiguous prefix and a key that already ended exit 2. Without `--grace` or `--at` the
-key gets 401 at once (`revoked_at`); with one it keeps working until then (`expires_at`, never
-later than an end it already had). The row stays, and `core.api_key_events` records the action,
-the key's sha256 and principal, the actor (`cli:<user>`, or `api` for `DELETE /v1/keys/ID`) and the
-time. The last active admin key is refused unless `--force`.
+key is revoked at once (`revoked_at`); with one it keeps working until then (`expires_at`; an
+earlier end it already had is never moved later). The API answers 401 for it at once, but `serve`
+caches a key's principal for up to `PRINCIPAL_TTL_S` (30 seconds), so it can keep accepting a
+revoked key for that long. The row stays, and `core.api_key_events` records the action,
+the key's sha256 and principal, the actor (`cli:<user>`, or `api:<principal>` for `DELETE /v1/keys/ID`) and the
+time. `revoke-key` refuses to end an admin key when no other admin key would stay active: another
+admin key counts only if it never ends, or ends later and has no end set by a revoke or a
+bootstrap, so scheduling one admin key and then revoking the other is refused too, unless
+`--force`. Admin revocations are serialised, so two at once cannot both pass.
 
 `bootstrap-key` marks the keys it stores. When it stores a new key for a principal, every other
 active bootstrap key of that principal ends after `--grace` (default `$PEYTO_BOOTSTRAP_GRACE`, else
-`24h`), each with a `bootstrap_supersede` event; a later end is never moved, and running the same
-secret again does nothing. Keys of other principals, and keys made with `create-key` or the API,
-are untouched. Keys bootstrapped before this feature carry no mark: after the first `init --force`
-end them by hand with `list-keys` and `revoke-key --grace`.
+`24h`), each with a `bootstrap_supersede` event; an earlier end already set is never moved later, and
+running the same secret again does nothing apart from marking it. Keys of other principals, and keys made with `create-key` or the API,
+are untouched. Keys bootstrapped before this feature carry no mark: run `bootstrap-key` once with
+the current secrets before the first `init --force`, which marks them (registering the same secret
+again marks it), or end them by hand with `list-keys` and `revoke-key --grace`.
 
 Rotation with the compose overlay: `peyto-secrets init --force`, run the `bootstrap-key` one-shot
 again, restart `scheduler` and any client of the admin key, then (optionally, to end the old keys
