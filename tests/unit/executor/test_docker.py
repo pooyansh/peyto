@@ -318,3 +318,14 @@ def test_list_runs_filters_by_deployment() -> None:
     (handle,) = _executor(client).list_runs()
     assert client.containers.list.call_args.kwargs["filters"] == {"label": "peyto.deployment=dep"}
     assert (handle.run_key, handle.launch_id, handle.ref) == (KEY, LAUNCH, "cid")
+
+
+def test_find_looks_up_one_launch_by_labels() -> None:
+    client = _client()
+    client.containers.list.return_value = [MagicMock(id="cid", labels=_labels())]
+    handle = _executor(client).find(KEY, LAUNCH)
+    assert handle is not None and handle.ref == "cid"
+    wanted = client.containers.list.call_args.kwargs["filters"]["label"]
+    assert f"peyto.run_key={KEY}" in wanted and f"peyto.launch_id={LAUNCH}" in wanted
+    client.containers.list.return_value = []
+    assert _executor(client).find(KEY, LAUNCH) is None

@@ -29,6 +29,7 @@ peyto-deploy = "peyto.deploy.cli:main"
 peyto-secrets = "peyto.secrets_cli.cli:main"
 peyto-model-runner = "peyto.runner.main:main"
 peyto-model = "peyto.images.cli:main"
+peyto-launcher = "peyto.executor.launcher:main"
 
 [project.entry-points."peyto.models"]
 seasonal_naive = "peyto.plugins.seasonal_naive:SeasonalNaive"

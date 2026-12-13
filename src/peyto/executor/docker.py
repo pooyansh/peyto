@@ -39,7 +39,7 @@ from peyto.executor.port import (
     RunOutcome,
     RunStatus,
 )
-from peyto.executor.rundir import launch_dir, read_outcome
+from peyto.executor.rundir import launch_dir, read_outcome, reuse_launch_ids
 from peyto.images.sandbox import RUNNER_USER
 from peyto.runner.contract import Role
 
@@ -206,16 +206,6 @@ def _api_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
-def _reuse_ids(request_reuse: tuple[str, ...]) -> tuple[str, ...]:
-    """Launch ids named by a request's relative ``launches/<id>/out/folds`` reuse entries."""
-    found: list[str] = []
-    for entry in request_reuse:
-        parts = Path(entry).parts
-        if len(parts) >= 3 and parts[0] == "launches" and parts[2] == "out":
-            found.append(parts[1])
-    return tuple(found)
-
-
 def _spawn(task: Callable[[], None]) -> None:
     threading.Thread(target=task, name="peyto-docker-stop", daemon=True).start()
 
@@ -314,7 +304,7 @@ class DockerExecutor:
             role=request.role,
             job_id=run.job_id,
             queue=run.queue,
-            reuse_launches=_reuse_ids(request.reuse),
+            reuse_launches=reuse_launch_ids(request.reuse),
         )
         return self.launch(spec)
 
@@ -401,6 +391,23 @@ class DockerExecutor:
         except (docker_errors.DockerException, OSError) as exc:
             raise ExecutorUnavailable(f"cannot list model containers: {exc}") from exc
         return [self._handle_of(container) for container in found]
+
+    def find(self, run_key: str, launch_id: str) -> RunHandle | None:
+        """The container of one launch of this deployment, or ``None``."""
+        try:
+            found = self._client.containers.list(
+                all=True,
+                filters={
+                    "label": [
+                        f"peyto.deployment={self._deployment}",
+                        f"peyto.run_key={run_key}",
+                        f"peyto.launch_id={launch_id}",
+                    ]
+                },
+            )
+        except (docker_errors.DockerException, OSError) as exc:
+            raise ExecutorUnavailable(f"cannot look up the model container: {exc}") from exc
+        return self._handle_of(found[0]) if found else None
 
     def _handle_of(self, container: Any) -> RunHandle:
         labels: Mapping[str, str] = container.labels

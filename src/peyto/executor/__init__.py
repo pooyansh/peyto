@@ -6,9 +6,10 @@ from collections.abc import Mapping
 
 from peyto.executor.port import Executor
 
-__all__ = ["BACKENDS", "build_executor", "container_backend", "executor_for"]
+__all__ = ["BACKENDS", "build_executor", "container_backend", "executor_for", "is_detachable"]
 
-BACKENDS = ("inprocess", "subprocess")
+BACKENDS = ("inprocess", "subprocess", "launcher", "docker")
+DETACHABLE_KINDS = frozenset({"subprocess", "launcher", "docker", "ecs"})
 ENV_VAR = "PEYTO_EXECUTOR"
 _DEFAULT = "inprocess"
 BACKEND_ENV_VAR = "PEYTO_EXECUTOR_BACKEND"
@@ -29,6 +30,8 @@ def executor_for(kind: str) -> Executor:
         from peyto.executor.subprocess import SubprocessExecutor
 
         return SubprocessExecutor()
+    if kind in ("launcher", "docker"):
+        raise ValueError(f"the {kind} executor needs its environment; use build_executor")
     raise ValueError(f"unknown executor {kind!r}; available: {', '.join(BACKENDS)}")
 
 
@@ -38,7 +41,35 @@ def build_executor(env: Mapping[str, str]) -> Executor:
     Raises:
         ValueError: If the value is not an available backend.
     """
-    return executor_for(env.get(ENV_VAR) or _DEFAULT)
+    kind = env.get(ENV_VAR) or _DEFAULT
+    if kind == "launcher":
+        from peyto.executor.launcher_client import LauncherExecutor
+
+        return LauncherExecutor.from_env(env)
+    if kind == "docker":
+        return _docker_executor(env)
+    return executor_for(kind)
+
+
+def _docker_executor(env: Mapping[str, str]) -> Executor:
+    """The Docker adapter used directly: bind mounts of ``PEYTO_RUNS_DIR`` on the Docker host.
+
+    The process then holds the Docker socket, which is a root-equivalent grant; deployments use
+    ``launcher`` instead.
+    """
+    from pathlib import Path
+
+    from peyto.executor.docker import DockerExecutor, bind
+
+    runs = env.get("PEYTO_RUNS_DIR")
+    if not runs:
+        raise ValueError("PEYTO_EXECUTOR=docker needs PEYTO_RUNS_DIR (a path on the Docker host)")
+    return DockerExecutor(bind(Path(runs)), deployment=env.get("PEYTO_DEPLOYMENT") or "peyto")
+
+
+def is_detachable(kind: str) -> bool:
+    """Whether runs of this executor kind outlive the worker process."""
+    return kind in DETACHABLE_KINDS
 
 
 def container_backend(env: Mapping[str, str]) -> bool:
