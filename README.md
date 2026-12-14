@@ -316,7 +316,6 @@ docs/                   design document, decisions log, architecture diagram
 ## Documentation
 
 - [Design document](docs/forecast_platform_v0.html): the full v0 design, requirements and rationale.
-- [Decisions log](docs/decisions.md): choices made on top of the design, with reasons.
 - [Deployment](docs/deploy.md): the compose stack, migrations, database roles, the scheduler key and production notes.
 - [Console](docs/console.md): the read-only web console, its pages and how to run it.
 - [Experiment SDK](docs/experiment.md): trying a model on production inputs from a notebook.
