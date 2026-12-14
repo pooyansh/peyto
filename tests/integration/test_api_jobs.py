@@ -119,3 +119,32 @@ def test_cancel_roles_and_unknown(
 def test_tampered_jobs_cursor_is_422(api_client: ApiClientFactory, parts: list[Any]) -> None:
     r = api_client().get("/v1/jobs", params={"cursor": encode_cursor(*parts)})
     assert r.status_code == 422
+
+
+def test_job_reports_the_run_of_its_latest_attempt(
+    api_client: ApiClientFactory, db: Db, insert_job: Callable[..., UUID]
+) -> None:
+    job = insert_job(db["api"], spec_name="r")
+    viewer = api_client()
+    assert viewer.get(f"/v1/jobs/{job}").json()["run_id"] is None
+
+    def add_run(attempt: int) -> str:
+        row = (
+            db["super"]
+            .execute(
+                "INSERT INTO core.runs (job_id, attempt, worker_id, as_of)"
+                " VALUES (%s, %s, 'w', now())"
+                " RETURNING id",
+                (job, attempt),
+            )
+            .fetchone()
+        )
+        assert row is not None
+        return str(row[0])
+
+    add_run(1)
+    second = add_run(2)
+    assert viewer.get(f"/v1/jobs/{job}").json()["run_id"] == second
+    without = insert_job(db["api"], spec_name="r")
+    listed = viewer.get("/v1/jobs", params={"spec": "r"}).json()["items"]
+    assert {j["id"]: j["run_id"] for j in listed} == {str(job): second, str(without): None}

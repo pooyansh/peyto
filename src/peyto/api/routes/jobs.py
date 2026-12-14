@@ -35,7 +35,12 @@ STATES = ("PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UPSTREAM_FA
 _COLUMNS = (
     "id, queue, kind, spec_name, spec_version, origin, as_of, pin_as_of, purpose,"
     " model_version, state, attempts, error, chain_id, submitted_by, created_at, started_at,"
-    " finished_at"
+    " finished_at,"
+    # The newest core.runs row of the job (UNIQUE (job_id, attempt) indexes this): what
+    # GET /v1/runs/{id}/metrics and /manifest take. NULL before the first claim. A job that
+    # was reset to PENDING still shows its earlier attempt's run; read `state` with it.
+    " (SELECT r.id FROM core.runs r WHERE r.job_id = core.jobs.id"
+    " ORDER BY r.attempt DESC LIMIT 1) AS run_id"
 )
 
 
@@ -60,6 +65,7 @@ class JobView(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    run_id: UUID | None = None
 
 
 class JobState(BaseModel):
