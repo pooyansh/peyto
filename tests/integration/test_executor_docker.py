@@ -2,8 +2,9 @@
 
 Opt in with ``PEYTO_TEST_DOCKER_BUILD=1 PEYTO_TEST_DOCKER_EXECUTOR=1`` and run it alone: it builds
 the base image and the ``needs_extra_dep`` model image, pushes both to a local registry, and runs
-containers from them. Volume mode (what the launcher uses) is covered by the compose rehearsal,
-because a host process cannot write into a named volume on macOS.
+containers from them. Volume mode (what the launcher uses) is covered by
+``scripts/compose_smoke.py --plugin needs_extra_dep`` on the dev-docker stack, because a host
+process cannot write into a named volume on macOS.
 """
 
 from __future__ import annotations

@@ -10,6 +10,13 @@ Bring the stack up first (see docs/deploy.md, "Live checks and the cloud smoke")
     PEYTO_SERVE_SPECS=smoke_10m docker compose -p peyto-smoke --profile serve up -d --build
     uv run python scripts/compose_smoke.py
 
+With ``--plugin NAME`` the spec uses that plugin instead of ``seasonal_naive``. For a model that
+only runs in its own image (the dev-docker deployment after ``peyto-model image build``, see
+docs/deploy.md), backtest, train and predict run in containers started by the
+``model-launcher``, and serve must refuse the champion, because online serving runs in-process::
+
+    uv run python scripts/compose_smoke.py --plugin needs_extra_dep
+
 With ``--cloud`` the same pipeline runs against the cloud overlay, which the script starts and
 removes itself (``scripts/cloud_smoke.py``)::
 
@@ -49,6 +56,8 @@ import httpx
 __all__ = ["main"]
 
 SPEC_NAME = "smoke_10m"
+DEFAULT_PLUGIN = "seasonal_naive"
+IN_PROCESS_ONLY = "online serving runs in-process"  # serve's refusal of an image-only champion
 SERIES = ("s0", "s1", "s2")
 HORIZON = 6
 QUANTILES = ("q10", "q50", "q90")
@@ -243,8 +252,11 @@ def create_key(project: str, principal: str, roles: str) -> str:
     return key
 
 
-def spec_document() -> dict[str, Any]:
-    """The smoke spec: 10-minute fixed grid, seasonal-naive model, Feast-backed target."""
+def spec_document(plugin: str = DEFAULT_PLUGIN) -> dict[str, Any]:
+    """The smoke spec: 10-minute fixed grid, Feast-backed target, seasonal-naive by default.
+
+    Another plugin runs with its default params, so it must not need any.
+    """
     return {
         "metadata": {"name": SPEC_NAME, "owner": "smoke-test"},
         "data": {
@@ -266,9 +278,9 @@ def spec_document() -> dict[str, Any]:
             "runs": [{"name": "tick", "on": "period", "steps": ["predict"], "deadline": "3650d"}],
         },
         "model": {
-            "plugin": "seasonal_naive",
+            "plugin": plugin,
             "plugin_version": ">=0.1,<1",
-            "params": {"season_length": 5},
+            "params": {"season_length": 5} if plugin == DEFAULT_PLUGIN else {},
             "quantiles": [0.1, 0.5, 0.9],
             "seed": 42,
         },
@@ -340,10 +352,10 @@ def load_observations(project: str, report: Report) -> str:
     return origin
 
 
-def register_spec(api: Api, modeler: str, report: Report) -> None:
+def register_spec(api: Api, modeler: str, report: Report, plugin: str = DEFAULT_PLUGIN) -> None:
     """Register the smoke spec (the modeler key)."""
-    registered = api.call("POST", "/v1/specs", modeler, (200, 201), json=spec_document())
-    report.record("api", True, f"spec {SPEC_NAME} v{registered['version']} registered")
+    registered = api.call("POST", "/v1/specs", modeler, (200, 201), json=spec_document(plugin))
+    report.record("api", True, f"spec {SPEC_NAME} v{registered['version']} ({plugin}) registered")
 
 
 def train_and_promote(
@@ -398,7 +410,12 @@ def official_chain(
 
 
 def run_flow(
-    project: str, report: Report, urls: dict[str, str], namespace: str, timeout: float
+    project: str,
+    report: Report,
+    urls: dict[str, str],
+    namespace: str,
+    timeout: float,
+    plugin: str = DEFAULT_PLUGIN,
 ) -> None:
     """Spec -> observations -> backtest -> train -> promote -> materialize -> predict -> reads."""
     api = Api(urls["api"])
@@ -411,11 +428,14 @@ def run_flow(
     }
     report.record("api", True, "bootstrapped admin/modeler/approver/viewer keys (peyto-api)")
 
-    register_spec(api, keys["modeler"], report)
+    register_spec(api, keys["modeler"], report, plugin)
     origin = load_observations(project, report)
     train_and_promote(api, keys, origin, report, timeout)
     published = official_chain(api, keys, origin, tag, report, timeout)
-    check_serve(report, urls["serve"], keys["viewer"], published, origin, timeout)
+    if plugin == DEFAULT_PLUGIN:
+        check_serve(report, urls["serve"], keys["viewer"], published, origin, timeout)
+    else:
+        check_serve_refuses(report, urls["serve"], timeout)
     check_console(report, urls["console"])
     # Before the scheduler fires its own chains: their refused (already published) predicts end
     # ABORTED and would replace the smoke chain's COMPLETED run as the job's latest run.
@@ -495,6 +515,19 @@ def check_serve(
     wait_for(ready, "serve /readyz", timeout)
     report.record("serve", True, "GET /readyz -> 200")
     check_online_forecast(report, httpx.Client(timeout=30), base, viewer, published, origin)
+
+
+def check_serve_refuses(report: Report, base: str, timeout: float) -> None:
+    """serve refuses an image-only champion by name instead of loading it."""
+    client = httpx.Client(base_url=base, timeout=30)
+
+    def refused() -> str | None:
+        code, body = http_status(client, "/readyz")
+        return None if code == 503 and IN_PROCESS_ONLY in body else f"{code} {body[:200]}"
+
+    # serve only looks at the champion on its next refresh (PEYTO_SERVE_REFRESH_SECONDS, 60s).
+    wait_for(refused, "serve to refuse the image-only champion", timeout)
+    report.record("serve", True, f"refuses the image-only champion ({IN_PROCESS_ONLY})")
 
 
 def check_online_forecast(
@@ -622,7 +655,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--cloud", action="store_true", help="run against the cloud overlay")
     parser.add_argument("--keep", action="store_true", help="with --cloud: leave the stack up")
+    parser.add_argument(
+        "--plugin", default=DEFAULT_PLUGIN, help="model plugin of the spec (not with --cloud)"
+    )
     args = parser.parse_args(argv)
+    if args.cloud and args.plugin != DEFAULT_PLUGIN:
+        parser.error("--plugin runs against the dev stack only")
     if args.cloud:
         from cloud_smoke import run_cloud
 
@@ -658,7 +696,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             wait_for(api_ready, f"api /{path}", timeout)
             report.record("api", True, f"GET /{path} -> 200")
-        run_flow(project, report, urls, namespace, timeout)
+        run_flow(project, report, urls, namespace, timeout, args.plugin)
     except (SmokeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
         print(f"\nsmoke test aborted: {exc}", file=sys.stderr)
         report.record("api", False, f"aborted: {exc}"[:300])

@@ -53,8 +53,10 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/01-mlflow.sql:ro
+    # TCP, not the socket: during first init the entrypoint runs a socket-only server, so a
+    # socket probe reports ready before Postgres accepts the connections other services make.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d forecast_app"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d forecast_app"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -70,7 +72,7 @@ services:
     volumes:
       - marquezdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U marquez -d marquez"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U marquez -d marquez"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -120,7 +122,7 @@ services:
     volumes:
       - feastdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d peyto_features"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d peyto_features"]
       interval: 5s
       timeout: 3s
       retries: 20
