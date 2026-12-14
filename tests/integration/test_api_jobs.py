@@ -145,5 +145,6 @@ def test_job_reports_the_run_of_its_latest_attempt(
     add_run(1)
     second = add_run(2)
     assert viewer.get(f"/v1/jobs/{job}").json()["run_id"] == second
+    without = insert_job(db["api"], spec_name="r")
     listed = viewer.get("/v1/jobs", params={"spec": "r"}).json()["items"]
-    assert [j["run_id"] for j in listed] == [second]
+    assert {j["id"]: j["run_id"] for j in listed} == {str(job): second, str(without): None}

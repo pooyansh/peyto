@@ -2,6 +2,12 @@
 
 All notable changes to peyto are listed here. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `GET /v1/jobs` and `GET /v1/jobs/{id}` include `run_id`, so a client can go from a job to its run's metrics and manifest.
+
 ## 0.1.0 (2026-12-14)
 
 The first release, v0 of the design in [docs/forecast_platform_v0.html](docs/forecast_platform_v0.html). Parts of the design that are not built yet carry a v1 tag there.

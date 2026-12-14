@@ -36,8 +36,9 @@ _COLUMNS = (
     "id, queue, kind, spec_name, spec_version, origin, as_of, pin_as_of, purpose,"
     " model_version, state, attempts, error, chain_id, submitted_by, created_at, started_at,"
     " finished_at,"
-    # The run of the latest attempt (UNIQUE (job_id, attempt) indexes this): what
-    # GET /v1/runs/{id}/metrics and /manifest take. NULL until a worker claims the job.
+    # The newest core.runs row of the job (UNIQUE (job_id, attempt) indexes this): what
+    # GET /v1/runs/{id}/metrics and /manifest take. NULL before the first claim. A job that
+    # was reset to PENDING still shows its earlier attempt's run; read `state` with it.
     " (SELECT r.id FROM core.runs r WHERE r.job_id = core.jobs.id"
     " ORDER BY r.attempt DESC LIMIT 1) AS run_id"
 )
