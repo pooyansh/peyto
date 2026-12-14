@@ -187,7 +187,7 @@ run "model_execution_role_has_no_inline_policy" {
   command = apply
 
   assert {
-    condition     = length(aws_iam_role.model_execution) == 1 && aws_iam_role.model_execution[0].assume_role_policy == local.ecs_tasks_trust
+    condition     = length(aws_iam_role.model_execution) == 1 && aws_iam_role.model_execution[0].assume_role_policy == local.ecs_tasks_trust_execution
     error_message = "only ECS tasks assume the model execution role"
   }
   assert {
@@ -312,7 +312,7 @@ run "endpoints_mode_no_default_route_and_s3_endpoint_on_models_rt_only" {
     error_message = "ECR (api, dkr) and logs endpoints with private DNS live in the models subnets"
   }
   assert {
-    condition     = length(aws_security_group.endpoints) == 1 && toset(keys(aws_vpc_security_group_ingress_rule.endpoints)) == toset(concat(["models", "one-shots"], keys(var.services))) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.endpoints : r.from_port == 443])
+    condition     = length(aws_security_group.endpoints) == 1 && toset(keys(aws_vpc_security_group_ingress_rule.endpoints)) == toset(concat(["models", "one-shots"], [for k in keys(var.services) : "unit-${k}"])) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.endpoints : r.from_port == 443])
     error_message = "the endpoint group admits HTTPS from the models, one-shot and service groups"
   }
   assert {
@@ -369,7 +369,7 @@ run "efs_policy_allows_via_mount_target_and_denies_insecure" {
     error_message = "one mount target per availability zone, in the models subnets"
   }
   assert {
-    condition     = toset(keys(aws_vpc_security_group_ingress_rule.efs)) == toset(concat(["models"], var.models.worker_units)) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.efs : r.from_port == 2049 && r.to_port == 2049])
+    condition     = toset(keys(aws_vpc_security_group_ingress_rule.efs)) == toset(concat(["models"], [for u in var.models.worker_units : "unit-${u}"])) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.efs : r.from_port == 2049 && r.to_port == 2049])
     error_message = "NFS is admitted from the model workers' groups and the models group only"
   }
 }
@@ -588,7 +588,7 @@ run "model_execution_role_trust_is_scoped" {
   command = apply
 
   assert {
-    condition     = jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" && strcontains(jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.ArnLike["aws:SourceArn"], "arn:aws:ecs:")
-    error_message = "the model execution role trusts ECS only for this account"
+    condition     = jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" && !can(jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.ArnLike)
+    error_message = "the model execution role trusts ECS for this account only (no source ARN)"
   }
 }

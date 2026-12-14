@@ -115,7 +115,7 @@ resource "aws_vpc_security_group_egress_rule" "unit_to_efs" {
 
 resource "aws_vpc_security_group_ingress_rule" "efs" {
   for_each = local.models_on ? merge(
-    { for u in local.model_workers : u => aws_security_group.unit[u].id },
+    { for u in local.model_workers : "unit-${u}" => aws_security_group.unit[u].id },
     { models = aws_security_group.models[0].id },
   ) : {}
   security_group_id            = aws_security_group.efs[0].id
@@ -166,7 +166,7 @@ resource "aws_vpc_endpoint" "models_interface" {
 resource "aws_vpc_security_group_ingress_rule" "endpoints" {
   for_each = local.models_endpoints ? merge(
     { models = aws_security_group.models[0].id, one-shots = aws_security_group.one_shots.id },
-    { for k, g in aws_security_group.unit : k => g.id },
+    { for k, g in aws_security_group.unit : "unit-${k}" => g.id },
   ) : {}
   security_group_id            = aws_security_group.endpoints[0].id
   ip_protocol                  = "tcp"
@@ -300,7 +300,7 @@ resource "aws_cloudwatch_log_group" "models" {
 resource "aws_iam_role" "model_execution" {
   count              = local.models_on ? 1 : 0
   name_prefix        = "${substr(var.name, 0, 20)}-model-x-"
-  assume_role_policy = local.ecs_tasks_trust
+  assume_role_policy = local.ecs_tasks_trust_execution
 }
 
 resource "aws_iam_role_policy_attachment" "model_execution" {

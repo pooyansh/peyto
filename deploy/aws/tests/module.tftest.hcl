@@ -615,11 +615,46 @@ run "role_trust_is_scoped_to_this_accounts_ecs_tasks" {
 
   assert {
     condition = alltrue([
-      for k, r in merge(aws_iam_role.execution, aws_iam_role.task) :
+      for k, r in aws_iam_role.task :
       jsondecode(r.assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" &&
       jsondecode(r.assume_role_policy).Statement[0].Condition.ArnLike["aws:SourceArn"] == "arn:aws:ecs:${var.region}:123456789012:*"
     ])
-    error_message = "every task and execution role trusts ECS only for this account and region (aws:SourceAccount, aws:SourceArn)"
+    error_message = "every task role trusts ECS only for this account (aws:SourceAccount) and region (aws:SourceArn)"
+  }
+  assert {
+    condition = alltrue([
+      for k, r in aws_iam_role.execution :
+      jsondecode(r.assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" &&
+      !can(jsondecode(r.assume_role_policy).Statement[0].Condition.ArnLike)
+    ])
+    error_message = "every execution role trusts ECS for this account only, with no source ARN"
+  }
+}
+
+run "a_postgres_url_in_the_environment_grants_db_access" {
+  command = plan
+
+  variables {
+    models = null
+    services = {
+      app = {
+        command         = ["x"], environment = { DB = "postgresql://u@db:5432/x" }, secrets = {}, image = "platform",
+        port            = null, health_path = null, route = null, sso = false, s3_artifacts = false, s3_ingest = false,
+        master_password = null, stop_timeout = null, minimum_healthy_percent = null, maximum_percent = null,
+        replicas        = 1, cpu = 256, memory = 512
+      }
+      quiet = {
+        command         = ["x"], environment = {}, secrets = {}, image = "platform",
+        port            = null, health_path = null, route = null, sso = false, s3_artifacts = false, s3_ingest = false,
+        master_password = null, stop_timeout = null, minimum_healthy_percent = null, maximum_percent = null,
+        replicas        = 1, cpu = 256, memory = 512
+      }
+    }
+  }
+
+  assert {
+    condition     = local.db_units == toset(["app"])
+    error_message = "a unit with a postgres URL in its environment reaches Postgres; one without does not"
   }
 }
 

@@ -25,13 +25,17 @@ locals {
     }
   ]...)
 
-  # Units that open a Postgres connection: a DSN or backend-store secret, or the feature store
-  # password. Everything else (the scheduler talks to the API) gets no route to the database.
+  # Units that open a Postgres connection: a DSN or backend-store secret, the feature store
+  # password, an admin password, or a postgres:// URL in the environment. Everything else (the
+  # scheduler talks to the API) gets no route to the database. The naming contract is in
+  # docs/deploy-aws.md.
   db_secret_names = ["FEAST_PG_PW", "MLFLOW_BACKEND_STORE_URI"]
   db_units = toset([
     for k, u in var.services : k
     if u.master_password != null || anytrue([
       for n in keys(u.secrets) : endswith(n, "_DSN") || contains(local.db_secret_names, n)
+      ]) || anytrue([
+      for v in values(u.environment) : strcontains(v, "postgresql://") || strcontains(v, "postgres://")
     ])
   ])
 }
