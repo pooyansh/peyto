@@ -29,8 +29,9 @@ through the Cognito sign-in first. `/mlflow/*` does too, but MLflow has no autho
 listener rule cannot check a Cognito group, so the rule also requires a source address from the
 `mlflow_allowed_cidrs` variable (`deploy/aws/variables_security.tf`). It is empty by default, which
 matches no real client: MLflow is then reachable only from inside the VPC. Set it to your admin
-network to open the UI. Cognito MFA is `ON` by default (`cognito_mfa`; people set up an
-authenticator app at their first sign-in). The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
+network to open the UI (at most 3 IPv4 blocks of /8 or longer, because an ALB rule allows 5 condition
+values). Cognito MFA is `OPTIONAL` by default. `cognito_mfa = "ON"` can only be chosen when the
+user pool is created (Cognito cannot switch an existing pool to ON), so set it before the first apply. The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
 the identity the load balancer signs, and a person whose Cognito group maps to no role is refused.
 
 ## Prerequisites
