@@ -411,3 +411,48 @@ def test_db_champion_follows_latest_done_row_and_ignores_pending(pdb: Db, connec
     )
     assert db_champion(serve, NAME) == 1  # PENDING does not count
     assert db_champion(serve, "other") is None
+
+
+def test_reconcile_reads_the_raw_alias_through_the_audit_wrapper(pdb: Db) -> None:
+    from peyto.promotion.champion import DbChampionRegistry, db_champion
+
+    reg = FakeRegistry()
+    wrapped = DbChampionRegistry(reg, lambda n: db_champion(pdb["api"], n))  # type: ignore[arg-type]
+    pdb["api"].execute(
+        "INSERT INTO core.promotions (model_name, from_version, to_version, kind, actor) "
+        "VALUES (%s, NULL, 2, 'promote', 'a')",
+        (NAME,),
+    )
+    reg.aliases["champion"] = 2  # the alias moved, the DONE never got written
+    closed = service.reconcile_pending(pdb["api"], wrapped)  # type: ignore[arg-type]
+    assert [r.state for r in closed] == ["DONE"]
+    assert db_champion(pdb["api"], NAME) == 2
+
+
+def test_backfill_gives_a_legacy_champion_a_done_row_once(pdb: Db) -> None:
+    from peyto.promotion.champion import db_champion
+
+    class ByName(FakeRegistry):
+        def resolve(self, name: str, alias: str) -> int | None:
+            return super().resolve(name, alias) if name == NAME else None
+
+    reg = ByName()
+    reg.aliases["champion"] = 3
+    assert service.backfill_champions(pdb["api"], reg, [NAME, "no_alias"]) == [NAME]
+    assert db_champion(pdb["api"], NAME) == 3
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []  # already audited
+    assert [(r.actor, r.state) for r in service.history(pdb["api"], NAME)] == [("backfill", "DONE")]
+    reg.aliases["champion"] = 9  # a tampered alias never overrides an audited champion
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []
+    assert db_champion(pdb["api"], NAME) == 3
+
+
+def test_backfill_leaves_a_pending_model_to_reconcile(pdb: Db) -> None:
+    reg = FakeRegistry()
+    reg.aliases["champion"] = 1
+    pdb["api"].execute(
+        "INSERT INTO core.promotions (model_name, to_version, kind, actor) "
+        "VALUES (%s, 1, 'promote', 'a')",
+        (NAME,),
+    )
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []

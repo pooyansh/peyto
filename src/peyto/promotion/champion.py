@@ -10,6 +10,7 @@ registry. When the alias disagrees with the database a warning is logged and the
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+COMPARE_EVERY_SECONDS = 60.0
 
 _LATEST_DONE_SQL = (
     "SELECT to_version FROM core.promotions WHERE model_name = %s AND state = 'DONE' "
@@ -67,10 +69,25 @@ def postgres_champion_lookup(
 class DbChampionRegistry:
     """A registry whose ``@champion`` is the database's champion; everything else is delegated."""
 
-    def __init__(self, inner: ModelRegistry, lookup: Callable[[str], int | None]) -> None:
+    def __init__(
+        self,
+        inner: ModelRegistry,
+        lookup: Callable[[str], int | None],
+        *,
+        compare_every: float = COMPARE_EVERY_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._inner = inner
         self._lookup = lookup
+        self._compare_every = compare_every
+        self._clock = clock
         self._warned: set[tuple[str, int | None, int | None]] = set()
+        self._compared: dict[str, float] = {}
+        self._unreadable: set[str] = set()
+
+    def mirror_champion(self, name: str) -> int | None:
+        """The registry's own ``@champion`` alias (a mirror; the audit decides)."""
+        return self._inner.resolve(name, ALIAS_CHAMPION)
 
     def resolve(self, name: str, alias: str) -> int | None:
         """The DB champion for ``@champion``; the wrapped registry's answer for other aliases."""
@@ -81,11 +98,20 @@ class DbChampionRegistry:
         return champion
 
     def _compare(self, name: str, champion: int | None) -> None:
-        try:
-            mirrored = self._inner.resolve(name, ALIAS_CHAMPION)
-        except Exception:
-            logger.warning("cannot read @%s of %r from the registry", ALIAS_CHAMPION, name)
+        """Warn when the alias differs; at most once per ``compare_every`` seconds per model."""
+        now = self._clock()
+        last = self._compared.get(name)
+        if last is not None and now - last < self._compare_every:
             return
+        self._compared[name] = now
+        try:
+            mirrored = self.mirror_champion(name)
+        except Exception:
+            if name not in self._unreadable:  # once per outage, not once per call
+                self._unreadable.add(name)
+                logger.warning("cannot read @%s of %r from the registry", ALIAS_CHAMPION, name)
+            return
+        self._unreadable.discard(name)
         key = (name, champion, mirrored)
         if mirrored != champion and key not in self._warned:
             self._warned.add(key)

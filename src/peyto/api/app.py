@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -33,7 +36,8 @@ from peyto.api.settings import ApiSettings
 from peyto.config.secrets import resolve_or_exit
 from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
 from peyto.plugins.catalog import PluginCatalog
-from peyto.promotion.service import reconcile_pending
+from peyto.promotion.champion import DbChampionRegistry, postgres_champion_lookup
+from peyto.promotion.service import backfill_champions, reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
 
 __all__ = ["create_app", "main"]
@@ -42,6 +46,7 @@ _LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 API_PREFIX = "/v1"
+RECONCILE_INTERVAL_SECONDS = 60.0  # PENDING promotions are closed again this often
 
 
 def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
@@ -49,11 +54,30 @@ def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
         with connect(settings.dsn) as conn:
             fixed = reconcile_pending(conn, registry)
             conn.commit()
-        _LOG.info("startup reconcile closed %d pending promotion(s)", len(fixed))
+            names = [r[0] for r in conn.execute("SELECT DISTINCT name FROM core.specs")]
+            conn.commit()
+            added = backfill_champions(conn, registry, sorted(names))
+        if fixed or added:
+            _LOG.info(
+                "reconcile closed %d pending promotion(s) and backfilled champion(s) of %s",
+                len(fixed),
+                added,
+            )
     except (psycopg.Error, OSError) as exc:
         _LOG.error("startup reconcile skipped: %s", exc)
     except Exception:
         _LOG.exception("startup reconcile skipped: registry error (see /readyz)")
+
+
+def _connector(settings: ApiSettings) -> Callable[[], psycopg.Connection[Any]]:
+    return lambda: connect(settings.dsn)
+
+
+async def _reconcile_forever(settings: ApiSettings, registry: ModelRegistry) -> None:
+    """Close PENDING promotions (a crash between the alias move and DONE) while the API runs."""
+    while True:
+        await asyncio.sleep(RECONCILE_INTERVAL_SECONDS)
+        await asyncio.to_thread(_reconcile, settings, registry)
 
 
 def _build_lineage() -> LineageEmitter:
@@ -77,14 +101,26 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        reg = registry if registry is not None else build_registry(cfg)
+        # The champion is the promotion audit's, not the registry alias (anyone who can reach
+        # MLflow can move the alias).
+        reg = (
+            registry
+            if registry is not None
+            else DbChampionRegistry(build_registry(cfg), postgres_champion_lookup(_connector(cfg)))
+        )
         app.state.registry = reg
         app.state.lineage = _build_lineage()
+        reconciler: asyncio.Task[None] | None = None
         if cfg.reconcile_on_startup:
             _reconcile(cfg, reg)
+            reconciler = asyncio.create_task(_reconcile_forever(cfg, reg))
         try:
             yield
         finally:
+            if reconciler is not None:
+                reconciler.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reconciler
             app.state.lineage.close()
             close = getattr(reg, "close", None)
             if registry is None and callable(close):

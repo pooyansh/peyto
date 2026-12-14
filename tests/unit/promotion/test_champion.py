@@ -30,8 +30,20 @@ class _Inner:
         return f"{name}:{version}"
 
 
-def _wrap(inner: _Inner, champion: int | None) -> DbChampionRegistry:
-    return DbChampionRegistry(inner, lambda name: champion)  # type: ignore[arg-type]
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _wrap(inner: _Inner, champion: int | None, clock: _Clock | None = None) -> DbChampionRegistry:
+    return DbChampionRegistry(
+        inner,  # type: ignore[arg-type]
+        lambda name: champion,
+        **({"clock": clock} if clock else {}),
+    )
 
 
 def test_champion_comes_from_db_even_when_alias_was_moved(
@@ -73,3 +85,34 @@ def test_read_only_wrapper_still_refuses_writes() -> None:
     assert registry.resolve("m", "champion") == 1
     with pytest.raises(ReadOnlyRegistryError):
         registry.set_alias("m", "champion", 2)
+
+
+def test_alias_is_compared_at_most_once_per_interval(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _Clock()
+    inner = _Inner({"champion": 9})
+    registry = _wrap(inner, 2, clock)
+    reads: list[int] = []
+    original = inner.resolve
+    inner.resolve = lambda n, a: (reads.append(1), original(n, a))[1]  # type: ignore[method-assign]
+    for _ in range(5):
+        registry.resolve("m", "champion")
+    assert len(reads) == 1
+    clock.now = 61.0
+    registry.resolve("m", "champion")
+    assert len(reads) == 2
+
+
+def test_unreadable_alias_warns_once_per_outage(caplog: pytest.LogCaptureFixture) -> None:
+    clock = _Clock()
+    registry = _wrap(_Inner({"champion": -1}), 4, clock)
+    with caplog.at_level(logging.WARNING):
+        for tick in (0.0, 100.0, 200.0):
+            clock.now = tick
+            assert registry.resolve("m", "champion") == 4
+    assert len([r for r in caplog.records if "cannot read" in r.getMessage()]) == 1
+
+
+def test_mirror_champion_is_the_raw_alias() -> None:
+    assert _wrap(_Inner({"champion": 9}), 2).mirror_champion("m") == 9

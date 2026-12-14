@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -40,7 +40,9 @@ __all__ = [
     "OnPromoted",
     "PromotionError",
     "PromotionRecord",
+    "backfill_champions",
     "history",
+    "mirror_champion",
     "promote",
     "reconcile_pending",
     "rollback",
@@ -413,6 +415,61 @@ def reconcile_pending(
     return updated
 
 
+def mirror_champion(registry: ModelRegistry, name: str) -> int | None:
+    """The registry's raw ``@champion`` alias, even through a wrapper that reads the audit."""
+    raw = getattr(registry, "mirror_champion", None)
+    if callable(raw):
+        found = raw(name)
+        return found if isinstance(found, int) else None
+    return registry.resolve(name, ALIAS_CHAMPION)
+
+
+def backfill_champions(
+    conn: psycopg.Connection[Any], registry: ModelRegistry, names: Sequence[str]
+) -> list[str]:
+    """Give each model that has a registry ``@champion`` but no audit row a DONE row for it.
+
+    The champion now comes from ``core.promotions``, so a deployment that promoted before this
+    change would otherwise have no champion. Models with any DONE or PENDING row are left alone
+    (reconcile closes PENDING ones first). The row's actor is ``backfill``.
+
+    Returns:
+        The names that got a row.
+    """
+    added: list[str] = []
+    for name in names:
+        lock = _ModelLock(conn, name)
+        if not lock.try_acquire():
+            continue
+        try:
+            if _has_audit(conn, name):
+                continue
+            version = mirror_champion(registry, name)
+            if version is None:
+                continue
+            conn.execute(
+                "INSERT INTO core.promotions (model_name, from_version, to_version, kind, actor, "
+                "reason, state, finished_at) VALUES (%s, NULL, %s, 'promote', 'backfill', %s, "
+                "'DONE', now())",
+                (name, version, "backfilled from the registry @champion alias"),
+            )
+            conn.commit()
+            added.append(name)
+        finally:
+            lock.release()
+    return added
+
+
+def _has_audit(conn: psycopg.Connection[Any], name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM core.promotions WHERE model_name = %s "
+        "AND state IN ('DONE', 'PENDING') LIMIT 1",
+        (name,),
+    ).fetchone()
+    conn.commit()
+    return row is not None
+
+
 def _reconcile_row(
     conn: psycopg.Connection[Any], registry: ModelRegistry, row_id: UUID
 ) -> PromotionRecord | None:
@@ -425,6 +482,6 @@ def _reconcile_row(
     if not current:
         return None
     row = current[0]
-    if registry.resolve(row.model_name, ALIAS_CHAMPION) == row.to_version:
+    if mirror_champion(registry, row.model_name) == row.to_version:
         return _finish(conn, row.id, "DONE")
     return _finish(conn, row.id, "FAILED", "reconciled: alias did not move")
