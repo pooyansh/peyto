@@ -451,6 +451,9 @@ def test_a_detached_run_is_left_alone(tmp_path: Path) -> None:
 
 
 IMAGE = ImageRef.parse(f"registry.example.com/peyto/models@sha256:{'a' * 64}")
+SN_IMG = ModelRef(
+    SN.plugin, SN.plugin_version, SN.params, image=IMAGE, cls=SeasonalNaive
+)  # a run a container backend takes
 
 
 def test_an_image_placement_on_an_inprocess_worker_is_refused_not_ignored(tmp_path: Path) -> None:
@@ -668,7 +671,7 @@ def _detach_first_attempt(
     keeper.check.side_effect = LeaseLost("stopping")
     with pytest.raises(Detached):
         modelops.folds(
-            ctx, MagicMock(), _lease(1), keeper, SN, history, _folds(history),
+            ctx, MagicMock(), _lease(1), keeper, SN_IMG, history, _folds(history),
             seed=1, quantiles=QUANTILES, role=role,
         )  # fmt: skip
     ctx.detaching.clear()
@@ -686,7 +689,7 @@ def _second_attempt(
 ) -> list[pa.Table]:
     monkeypatch.setattr(modelops, "_previous_blocks", lambda conn, lease: previous)
     return modelops.folds(
-        ctx, MagicMock(), _lease(2), MagicMock(), SN, history, _folds(history),
+        ctx, MagicMock(), _lease(2), MagicMock(), SN_IMG, history, _folds(history),
         seed=1, quantiles=QUANTILES, role=role,
     )  # fmt: skip
 
@@ -781,7 +784,7 @@ def test_takeover_kills_earlier_handle_of_same_role(
 
     executor.statuses = [RunStatus("exited", exit_code=0)]
     modelops.folds(
-        ctx, MagicMock(), _lease(2), keeper, SN, changed, _folds(changed),
+        ctx, MagicMock(), _lease(2), keeper, SN_IMG, changed, _folds(changed),
         seed=1, quantiles=QUANTILES, role="candidate",
     )  # fmt: skip
     assert old["launch_id"] in executor.kills and old["launch_id"] in executor.cleanups
@@ -913,7 +916,7 @@ def test_the_drain_is_told_when_a_run_starts_and_ends(
     ctx.attach_drain(drain)
     history = _history()
     modelops.folds(
-        ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+        ctx, MagicMock(), _lease(1), MagicMock(), SN_IMG, history, _folds(history),
         seed=1, quantiles=QUANTILES, role="candidate",
     )  # fmt: skip
     drain.run_started.assert_called_once()
@@ -938,7 +941,7 @@ def test_a_transient_executor_error_during_the_wait_keeps_the_container_and_its_
     history = _history()
     with pytest.raises(ExecutorUnavailable):
         modelops.folds(
-            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            ctx, MagicMock(), _lease(1), MagicMock(), SN_IMG, history, _folds(history),
             seed=1, quantiles=QUANTILES, role="candidate",
         )  # fmt: skip
     assert executor.cleanups == [] and executor.kills == []  # a healthy run is not touched
@@ -961,7 +964,7 @@ def test_the_run_is_recorded_before_the_start_so_a_timed_out_start_can_be_adopte
     history = _history()
     with pytest.raises(ExecutorUnavailable):
         modelops.folds(
-            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            ctx, MagicMock(), _lease(1), MagicMock(), SN_IMG, history, _folds(history),
             seed=1, quantiles=QUANTILES, role="candidate",
         )  # fmt: skip
     ((key, entry),) = fake_queue.manifests[-1]["executor"]["runs"].items()
@@ -986,7 +989,7 @@ def test_a_provisional_entry_is_adopted_when_its_container_exists(
     history = _history()
     with pytest.raises(ExecutorUnavailable):
         modelops.folds(
-            ctx, MagicMock(), _lease(1), MagicMock(), SN, history, _folds(history),
+            ctx, MagicMock(), _lease(1), MagicMock(), SN_IMG, history, _folds(history),
             seed=1, quantiles=QUANTILES, role="candidate",
         )  # fmt: skip
     block = fake_queue.manifests[-1]["executor"]
@@ -1027,7 +1030,7 @@ def _two_runs_block(
 
     with pytest.raises(Detached):
         modelops.folds(
-            ctx, MagicMock(), _lease(1), keeper, SN, other, _folds(other),
+            ctx, MagicMock(), _lease(1), keeper, SN_IMG, other, _folds(other),
             seed=1, quantiles=QUANTILES, role="train",
         )  # fmt: skip
     ctx.detaching.clear()
@@ -1072,7 +1075,7 @@ def test_takeover_kills_runs_started_before_the_one_that_replaces_them(
     executor.statuses = [RunStatus("exited", exit_code=0)]
     monkeypatch.setattr(modelops, "_previous_blocks", lambda c, lz: [_previous(1, block)])
     modelops.folds(  # attempt 2 goes straight to the full fit: K1 is superseded, K2 adopted
-        ctx, MagicMock(), _lease(2), MagicMock(), SN, other, _folds(other),
+        ctx, MagicMock(), _lease(2), MagicMock(), SN_IMG, other, _folds(other),
         seed=1, quantiles=QUANTILES, role="train",
     )  # fmt: skip
     assert executor.kills == [block["runs"][first_key]["launch_id"]]
@@ -1156,3 +1159,14 @@ def test_reusable_ignores_a_malformed_launch_id_in_the_manifest(tmp_path: Path) 
     (tmp_path / "launches" / "..").mkdir(exist_ok=True)
     block = {"runs": {key: _manifest_entry(tmp_path, launch_id="../..")}}
     assert modelops._reusable([_previous(1, block)], key, tmp_path) == ()
+
+
+def test_a_model_without_an_image_runs_in_the_worker_on_a_container_backend(
+    tmp_path: Path,
+) -> None:
+    executor = ScriptedExecutor()  # kind "launcher": it would only run images
+    history = _history()
+    tables = _folds_run(_ctx(tmp_path, executor), _lease(), "candidate", history)
+    inproc = _folds_run(_ctx(tmp_path / "b"), _lease(), "candidate", history)
+    assert executor.starts == []
+    assert all(a.equals(b) for a, b in zip(tables, inproc, strict=True))
