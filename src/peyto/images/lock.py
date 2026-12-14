@@ -213,9 +213,15 @@ def plugin_lock(plugin_cls: type[Any], target: TargetEnv | None = None) -> Lock:
     return Lock(tuple(lines), tuple(local))
 
 
+# Bump when the generated Dockerfile or the install steps change, so images built the old way are
+# rebuilt (the tag carries the hash, so an unchanged hash would skip the build).
+BUILD_FORMAT = 2
+
+
 def lock_hash(lock: Lock, python: str, base_digest: str) -> str:
-    """sha256 of the lock lines, the Python version and the base image digest (hex)."""
+    """sha256 of the build format, the lock lines, the Python version and the base digest (hex)."""
     digest = hashlib.sha256()
+    digest.update(f"format {BUILD_FORMAT}\n".encode())
     for line in sorted(lock.lines):
         digest.update(f"{line}\n".encode())
     digest.update(f"python {python}\nbase {base_digest}\n".encode())

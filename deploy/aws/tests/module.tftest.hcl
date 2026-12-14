@@ -626,7 +626,7 @@ run "routes_match_the_rehearsal" {
     error_message = "the interactive API docs are not public"
   }
   assert {
-    condition     = one(one(aws_lb_listener_rule.route["mlflow"].condition).path_pattern).values == toset(["/mlflow", "/mlflow/*"])
+    condition     = one([for c in aws_lb_listener_rule.route["mlflow"].condition : one(c.path_pattern).values if length(c.path_pattern) > 0]) == toset(["/mlflow", "/mlflow/*"])
     error_message = "mlflow answers under /mlflow"
   }
   assert {
@@ -690,6 +690,72 @@ run "people_sign_in_machines_use_keys" {
     condition     = toset(keys(aws_cognito_user_group.role)) == toset(["peyto-viewer", "peyto-approver", "peyto-admin"])
     error_message = "one Cognito group per console role"
   }
+}
+
+run "mlflow_is_limited_by_source_address_and_mfa_stays_optional" {
+  command = apply
+
+  assert {
+    condition     = one([for c in aws_lb_listener_rule.route["mlflow"].condition : c.source_ip if length(c.source_ip) > 0])[0].values == toset(["192.0.2.1/32"])
+    error_message = "by default no real client matches the MLflow rule"
+  }
+  assert {
+    condition     = alltrue([for k in ["console", "api", "serve"] : alltrue([for c in aws_lb_listener_rule.route[k].condition : length(c.source_ip) == 0])])
+    error_message = "only the MLflow rule has a source address condition"
+  }
+  assert {
+    condition     = aws_cognito_user_pool.main.mfa_configuration == "OPTIONAL"
+    error_message = "MFA stays OPTIONAL by default (Cognito cannot switch an existing pool to ON)"
+  }
+}
+
+run "mlflow_allowed_cidrs_replace_the_placeholder" {
+  command = apply
+  variables {
+    mlflow_allowed_cidrs = ["203.0.113.0/24"]
+    cognito_mfa          = "ON"
+  }
+
+  assert {
+    condition     = one([for c in aws_lb_listener_rule.route["mlflow"].condition : c.source_ip if length(c.source_ip) > 0])[0].values == toset(["203.0.113.0/24"])
+    error_message = "the allowed networks reach MLflow"
+  }
+  assert {
+    condition     = aws_cognito_user_pool.main.mfa_configuration == "ON"
+    error_message = "MFA is configurable"
+  }
+}
+
+run "mlflow_cidrs_refuse_the_whole_internet" {
+  command = plan
+  variables {
+    mlflow_allowed_cidrs = ["0.0.0.0/0"]
+  }
+  expect_failures = [var.mlflow_allowed_cidrs]
+}
+
+run "mlflow_cidrs_are_limited_in_number_size_and_family" {
+  command = plan
+  variables {
+    mlflow_allowed_cidrs = ["10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"]
+  }
+  expect_failures = [var.mlflow_allowed_cidrs]
+}
+
+run "mlflow_cidrs_refuse_wide_ipv4_and_any_ipv6" {
+  command = plan
+  variables {
+    mlflow_allowed_cidrs = ["8.0.0.0/7"]
+  }
+  expect_failures = [var.mlflow_allowed_cidrs]
+}
+
+run "mlflow_cidrs_refuse_ipv6" {
+  command = plan
+  variables {
+    mlflow_allowed_cidrs = ["::/0"]
+  }
+  expect_failures = [var.mlflow_allowed_cidrs]
 }
 
 run "the_console_gets_the_alb_and_the_user_pool" {

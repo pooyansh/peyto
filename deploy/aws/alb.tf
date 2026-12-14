@@ -107,6 +107,19 @@ resource "aws_lb_listener_rule" "route" {
       values = each.value.paths
     }
   }
+
+  # MLflow has no authorization and a listener rule cannot check a Cognito group, so the rule
+  # also requires a source address from mlflow_allowed_cidrs. With none, the address is in
+  # TEST-NET-1 (RFC 5737), which no real client has: /mlflow then falls through to the console
+  # rule, and MLflow stays reachable from inside the VPC only.
+  dynamic "condition" {
+    for_each = each.key == "mlflow" ? [1] : []
+    content {
+      source_ip {
+        values = length(var.mlflow_allowed_cidrs) > 0 ? var.mlflow_allowed_cidrs : ["192.0.2.1/32"]
+      }
+    }
+  }
 }
 
 # manage_dns: a Route 53 zone for the domain (delegate it from the parent zone using the

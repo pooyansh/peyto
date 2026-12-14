@@ -21,7 +21,8 @@ from peyto.executor.sweep import (
 )
 from peyto.features.factory import build_feature_source
 from peyto.monitor import PostgresSink
-from peyto.registry import ReadOnlyRegistry, RegistrySettings, build_registry
+from peyto.promotion.champion import DbChampionRegistry, postgres_champion_lookup
+from peyto.registry import ModelRegistry, ReadOnlyRegistry, RegistrySettings, build_registry
 from peyto.worker.bootstrap import ConfigError, build_context, connector, require
 from peyto.worker.context import WorkerContext
 from peyto.worker.drain import DEFAULT_DRAIN_SECONDS, Drain
@@ -36,7 +37,9 @@ def _build_context(queue: str, image_tag: str | None) -> WorkerContext:
     connect = connector(require("PEYTO_APP_DSN"))
     try:
         settings = RegistrySettings.from_env()
-        registry = build_registry(settings)
+        registry: ModelRegistry = DbChampionRegistry(
+            build_registry(settings), postgres_champion_lookup(connect)
+        )
         features = build_feature_source()  # probes the database: bad config exits 2
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc

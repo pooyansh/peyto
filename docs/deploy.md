@@ -36,7 +36,7 @@ Cloud rehearsal) or change a mapping yourself and accept that the service is the
 
 `mlflow` is built from `deploy/mlflow/Dockerfile` (the pinned `mlflow` server plus `psycopg2-binary`
 and `boto3`), so nothing is installed when the container starts, in either stack. Keep its
-`MLFLOW_VERSION` equal to the version in `uv.lock`. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
+`MLFLOW_VERSION` equal to the version in `uv.lock`. The image runs as uid 10001 and its base is pinned by digest. A dev `mlartifacts` volume created by an older, root-run image stays root-owned: remove it or `chown 10001` it once. `api`, `serve`, `console` and `mlflow` have health checks (`/healthz`;
 MLflow's `/health`) that use the image's own Python, and the services that need MLflow or the API
 wait for them to be healthy. `serve` restarts at most five times on failure, so a missing
 `PEYTO_SERVE_SPECS` does not loop forever. Nothing in the peyto apps checks the `Host` header; only
@@ -758,7 +758,11 @@ can read them (the directory is what protects them on the host), except the TLS 
 - a local CA (`ca.crt`, `ca.key`) and a server certificate and key for `postgres`, `feast-db`,
   `marquez-db` and `caddy` (the last also names `peyto.localhost`). The CA and every certificate
   carry key identifiers and the key usages a strict verifier expects; an older CA without them is
-  replaced, with a message, and all server certificates are reissued under it while passwords stay;
+  replaced, with a message, and all server certificates are reissued under it while passwords stay.
+  The CA also carries a critical name constraint (only `localhost`, `peyto.localhost`, `caddy`, the
+  database service names and 127.0.0.1), so if `ca.key` leaks it cannot impersonate other sites to
+  a browser or keychain that trusts `ca.crt`. A CA without the constraint is replaced the same way,
+  and you trust the new `ca.crt` again;
 - for single sign-on, `demo_password_<user>` and `demo_hash_<user>` for the demo users `viewer`,
   `approver` and `admin`, and `dex_config`, the complete Dex configuration (client secret, password
   hashes, issuer).
@@ -955,6 +959,11 @@ are untouched. Keys bootstrapped before this feature carry no mark: run `bootstr
 the current secrets before the first `init --force`, which marks them (registering the same secret
 again marks it), or end them by hand with `list-keys` and `revoke-key --grace`.
 
+**Upgrading to audit-based champions.** The champion is the latest DONE row of `core.promotions`, not
+MLflow's alias. After upgrading a deployment that already promoted models, run
+`peyto-api backfill-champions` once before relying on serve or the workers; a model without an
+audited champion has no champion until then (`docs/security-limits.md`).
+
 A bootstrap key has no expiry of its own (`list-keys` shows `ends=-` and the `bootstrap` flag), so
 its secret is as long-lived as the file or secret-store entry that holds it. A default lifetime
 would lock the platform out when it ran out, because the same secret cannot be registered again
@@ -1054,6 +1063,13 @@ request to them; on a 401 Caddy hands the request to `/oauth2/start` with the fu
 - **One login for the whole site:** MLflow is a path on the same name, so the one session
   cookie covers the console and `/mlflow/`. MLflow redirects to the login and comes back to the
   URL it asked for.
+- **`/mlflow/` is for admins only.** MLflow has no authorization of its own, so Caddy answers
+  403 unless the `X-Auth-Request-Groups` oauth2-proxy sets contains the group named by
+  `PEYTO_MLFLOW_ADMIN_GROUP` (default `peyto-admin`; it must match your console admin group). A
+  viewer or approver can use the console but not MLflow. Peyto reads the champion from the
+  promotion audit, not from MLflow's `@champion` alias, so moving the alias there changes
+  nothing (serve and the workers log a warning). Services on the `app` network still reach
+  MLflow without a login; the network is the boundary there.
 
 Demo users (written by `peyto-secrets`; the passwords are in `secrets/demo_password_<user>`
 and are for the rehearsal only):

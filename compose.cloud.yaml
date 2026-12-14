@@ -422,6 +422,7 @@ services:
     restart: unless-stopped
     environment:
       PEYTO_HTTPS_PORT: ${PEYTO_HTTPS_PORT:-8443}  # the site address in the Caddyfile
+      PEYTO_MLFLOW_ADMIN_GROUP: ${PEYTO_MLFLOW_ADMIN_GROUP:-peyto-admin}  # who may open /mlflow
     ports:
       # Same number inside and out: oauth2-proxy reaches Dex's issuer URL through the alias.
       # Loopback unless PEYTO_BIND_ADDR says otherwise (a deliberate choice, docs/deploy.md).

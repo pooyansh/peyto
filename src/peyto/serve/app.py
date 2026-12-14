@@ -25,6 +25,7 @@ from peyto.config.secrets import resolve_or_exit
 from peyto.features.errors import OnlineDataError, OnlineStoreUnavailable
 from peyto.features.factory import build_feast_store
 from peyto.features.online import FeastOnlineSource, OnlineFeatureSource
+from peyto.promotion.champion import DbChampionRegistry, champion_lookup_from_pool
 from peyto.registry import ReadOnlyRegistry, build_registry, check_registry_settings
 from peyto.serve.auth import PrincipalCache, get_principal
 from peyto.serve.forecast import (
@@ -359,7 +360,9 @@ def create_app(
         pool.open()
         key_events.start()
         if owned_cache:
-            registry = ReadOnlyRegistry(build_registry(cfg))
+            registry = ReadOnlyRegistry(
+                DbChampionRegistry(build_registry(cfg), champion_lookup_from_pool(pool))
+            )
             app.state.cache = ModelCache(
                 registry,
                 () if cfg.serve_all else cfg.specs,

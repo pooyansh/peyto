@@ -278,6 +278,19 @@ def _name(common_name: str) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
 
 
+def _ca_name_constraints() -> x509.NameConstraints:
+    """The CA may only vouch for the names this tool issues, so a leaked CA key cannot be used
+    to impersonate any other site to whoever trusted ``ca.crt``."""
+    names = ["localhost", PUBLIC_HOST, "caddy", *DB_SERVICES]
+    return x509.NameConstraints(
+        permitted_subtrees=[
+            *(x509.DNSName(name) for name in dict.fromkeys(names)),
+            x509.IPAddress(ipaddress.ip_network("127.0.0.1/32")),
+        ],
+        excluded_subtrees=None,
+    )
+
+
 def _make_ca() -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
     key = _new_key()
     now = dt.datetime.now(dt.UTC)
@@ -290,6 +303,7 @@ def _make_ca() -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
         .not_valid_before(now - dt.timedelta(minutes=5))
         .not_valid_after(now + dt.timedelta(days=CA_DAYS))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_ca_name_constraints(), critical=True)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
         .add_extension(
             x509.KeyUsage(
@@ -376,7 +390,8 @@ def _load_ca_key(pem: str | None) -> ec.EllipticCurvePrivateKey:
 
 
 def _ca_is_stale(gen: _Generator, ca_crt: str) -> bool:
-    """A CA without key identifiers is rejected by strict verifiers: it is reissued."""
+    """A CA without key identifiers (rejected by strict verifiers) or without name constraints
+    (it could vouch for any site) is reissued."""
     old = _load_cert(gen.store.get(ca_crt))
     try:
         old.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
@@ -384,6 +399,15 @@ def _ca_is_stale(gen: _Generator, ca_crt: str) -> bool:
         gen.report.append(
             f"regenerating {ca_crt}: the existing CA has no key identifiers (strict "
             "verifiers reject it); every server certificate is reissued under the new CA"
+        )
+        return True
+    try:
+        old.extensions.get_extension_for_class(x509.NameConstraints)
+    except x509.ExtensionNotFound:
+        gen.report.append(
+            f"regenerating {ca_crt}: the existing CA has no name constraints (it could vouch "
+            "for any site); every server certificate is reissued under the new CA, so trust "
+            "the new ca.crt again"
         )
         return True
     return False

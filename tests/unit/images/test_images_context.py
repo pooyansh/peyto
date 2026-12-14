@@ -46,6 +46,7 @@ def test_context_writes_the_lock_lines(tmp_path: Path) -> None:
     root = write_context(tmp_path / "ctx", base=BASE, plugin="p", lock=lock, run=_FakeBuilder())
 
     assert (root / "requirements.lock").read_text("utf-8") == "a==1\nb==2\n"
+    assert (root / "requirements.local").read_text("utf-8") == ""
     assert (root / "wheels").is_dir()
 
 
@@ -100,3 +101,18 @@ def test_wheel_version_must_equal_the_lock_pin(tmp_path: Path) -> None:
 
     with pytest.raises(ContextError, match=r"plug.*1\.0\.0.*9\.9\.9"):
         write_context(tmp_path / "ctx", base=BASE, plugin="p", lock=lock, run=_FakeBuilder())
+
+
+def test_local_distributions_are_installed_without_the_index(tmp_path: Path) -> None:
+    wheel = tmp_path / "My_Plug-1.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"w")
+    lock = Lock(("dep==2.0.0", "my-plug==1.0.0"), (LocalDist("my-plug", "1.0.0", wheel, False),))
+
+    root = write_context(tmp_path / "ctx", base=BASE, plugin="p", lock=lock, run=_FakeBuilder())
+
+    assert (root / "requirements.local").read_text("utf-8") == "my-plug==1.0.0\n"
+    assert (root / "requirements.lock").read_text("utf-8") == "dep==2.0.0\n"
+    dockerfile = (root / "Dockerfile").read_text("utf-8")
+    assert "--no-index --find-links /tmp/wheels -r /tmp/requirements.local" in dockerfile
+    public = [line for line in dockerfile.splitlines() if "-r /tmp/requirements.lock" in line]
+    assert public and "--find-links" not in public[0]

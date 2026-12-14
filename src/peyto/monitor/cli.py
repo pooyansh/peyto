@@ -50,6 +50,7 @@ from peyto.monitor.decay import DecayRetrain, auto_promotion_enabled
 from peyto.monitor.rules import ConfigError as MonitoringConfigError
 from peyto.monitor.rules import RuleEngine, load_monitoring_file
 from peyto.monitor.sink import MetricsSink, PostgresSink
+from peyto.promotion.champion import DbChampionRegistry, postgres_champion_lookup
 from peyto.registry import ModelRegistry, ReadOnlyRegistry, RegistrySettings, build_registry
 from peyto.worker.bootstrap import ConfigError, build_context, connector, require
 from peyto.worker.context import WorkerContext
@@ -161,6 +162,7 @@ def build(config_path: Path) -> tuple[MonitorLoop, WorkerContext]:
     except (MonitoringConfigError, ValueError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
     connect = connector(dsn)
+    registry = DbChampionRegistry(registry, postgres_champion_lookup(connect))  # audit decides
     sink = PostgresSink(connect)  # the claim loop's, on its own thread
     loop_sink = PostgresSink(connect, reuse_connection=True)  # checks and heartbeat: one connection
     alert_conn = connect()

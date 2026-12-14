@@ -16,13 +16,13 @@ from peyto.jobqueue.lease import LeaseKeeper
 from peyto.worker import handlers
 from peyto.worker.context import WorkerContext
 from peyto.worker.drain import Drain
+from peyto.worker.errors import clean_error
 from peyto.worker.lineage import emit_end, emit_start
 
 __all__ = ["run", "run_once"]
 
 log = logging.getLogger(__name__)
 
-MAX_ERROR_CHARS = 2000
 EXECUTOR_BACKOFF_SECONDS = 60
 EXECUTOR_BACKOFF_CAP_SECONDS = 900
 EXECUTOR_DEFER_WINDOW = timedelta(hours=24)
@@ -30,7 +30,7 @@ _MAX_BACKOFF_DOUBLINGS = 10
 
 
 def _fail(conn: psycopg.Connection[Any], lease: Lease, message: str) -> None:
-    if not QueueClient(conn).finish(lease, "FAILED", message[:MAX_ERROR_CHARS]):
+    if not QueueClient(conn).finish(lease, "FAILED", clean_error(message)):
         log.warning("finish(FAILED) refused, lease lost: job=%s", lease.job.id)
 
 
@@ -62,7 +62,7 @@ def _defer_for_executor(
         return QueueClient(client_conn).defer(
             lease,
             delay_seconds=_executor_backoff(lease.job),
-            reason=f"executor: {exc}"[:MAX_ERROR_CHARS],
+            reason=clean_error(f"executor: {exc}"),
             deadline=deadline,
         )
 

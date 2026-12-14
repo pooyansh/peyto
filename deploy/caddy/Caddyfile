@@ -4,7 +4,8 @@
 #   https://peyto.localhost:8443   console (SSO), api (/v1/*, /healthz, /docs) and serve
 #                                  (/v1/online/*), both with X-API-Key auth and no SSO,
 #                                  plus /oauth2/* (oauth2-proxy) and /dex/* (Dex)
-#   https://peyto.localhost:8443/mlflow/   MLflow (SSO), started with --static-prefix /mlflow
+#   https://peyto.localhost:8443/mlflow/   MLflow (SSO, admin group only), started with
+#                                  --static-prefix /mlflow
 #
 # The HTTPS port is PEYTO_HTTPS_PORT (compose publishes it on the same number, so the name
 # peyto.localhost:<port> also works from inside the `app` network, where oauth2-proxy reaches
@@ -98,8 +99,16 @@ peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 	# validates it against its --allowed-hosts list, which names the public host and port.
 	redir /mlflow /mlflow/ permanent
 
+	# MLflow has no authorization of its own and holds the model registry and artifacts, so only
+	# the admin group may reach it through the front door (a viewer could otherwise rewrite
+	# aliases, tags and artifacts). The group is PEYTO_MLFLOW_ADMIN_GROUP (default peyto-admin);
+	# oauth2-proxy sends the user's groups comma separated, and the sign-in gate first strips any
+	# client-supplied copy of that header. The champion itself is not read from MLflow (the
+	# promotion audit decides it), but the registry's artifacts and tags still are.
 	handle /mlflow/* {
 		import sso
+		@not_mlflow_admin not header_regexp X-Auth-Request-Groups (^|,)\Q{$PEYTO_MLFLOW_ADMIN_GROUP:peyto-admin}\E(,|$)
+		respond @not_mlflow_admin "MLflow is limited to the admin group" 403
 		reverse_proxy mlflow:5000
 	}
 
