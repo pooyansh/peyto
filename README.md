@@ -12,7 +12,7 @@
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-3776AB">
   <img alt="Typed: mypy strict" src="https://img.shields.io/badge/typed-mypy%20strict-2A6DB2">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
-  <img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-orange">
+  <img alt="Status: v0" src="https://img.shields.io/badge/status-v0-yellowgreen">
 </p>
 
 ---
@@ -29,6 +29,7 @@ peyto is a typed Python 3.12 package. Its building blocks (time grids, the model
 - 🛡️ **Runs you can rely on.** Workers hold fenced leases, retry patiently when data arrives late, and publish through a ledger that allows exactly one forecast per spec and origin. A crashed or stalled worker can never overwrite a newer result, and consumers never read a half-written batch, so downstream systems can trust whatever they find.
 - 🚦 **Safe promotion.** A new model version has to beat a seasonal-naive benchmark and the current champion on the same backtest origins, and then a person approves it. Rollback is a single call, and every change is audited. Production only moves on evidence, and a bad release costs minutes rather than a postmortem.
 - 📈 **Scales out, not up.** The API keeps no state, workers are added per queue, and each component connects with its own connection string. When load grows you add processes, split databases onto their own servers or shard forecasts by spec, all through configuration. Because the feature store has its own server, its heavy point-in-time joins never slow down the job queue.
+- 📦 **Models in their own image.** A model whose libraries clash with the platform's is built into its own image and trains, backtests and predicts in a container with no network, started by a small launcher (on Docker) or as an ECS task (on AWS). Workers never hold the Docker socket, and a worker restart doesn't kill a long training, because the next attempt picks up the running container.
 - 🧱 **Few moving parts.** State and queues live in Postgres; there is no message broker. A job and its forecast are committed in the same transaction, so "done" always means the forecast exists, and there is one system to back up, monitor and reason about.
 
 ## Quick start
@@ -236,15 +237,21 @@ The time playground works without a database. The console has no login of its ow
 | `peyto-feast-apply` | registers the Feast feature definitions |
 | `peyto-deploy` | renders and checks a deployment from one `peyto.deploy.yaml` |
 | `peyto-launcher` | starts model containers for the workers, the only service that holds the Docker socket |
+| `peyto-model` | builds and registers model images and the base image they start from |
+| `peyto-model-runner` | runs a model inside its container (fit, predict, describe, conformance) |
+| `peyto-secrets` | stores deployment secrets in the OS keychain or the cloud's secret manager |
 
 ## Roadmap
 
-The full pipeline runs today, from backtest and training through promotion, batch and online prediction, publishing, monitoring and scheduled runs with lineage. Work in progress and next:
+v0 is complete. The full pipeline runs on Docker Compose on a single machine, from backtest and training through promotion, batch and online prediction, publishing, monitoring and scheduled runs with lineage, and a smoke test drives one forecast through every service. Models with their own dependencies run in their own containers. The AWS deployment (ECS Fargate, RDS, S3 and Cognito) is built and tested offline. Next:
 
-- **Cloud deployment.** One deployment file renders a local Compose stack, a cloud rehearsal with single sign-on, or AWS (ECS Fargate, RDS, S3 and Cognito), with Kubernetes, Azure and GCP after that. Secrets stay in the OS keychain or the cloud's secret manager, never in files.
-- **Model containers.** A model whose dependencies conflict with the platform's can train, backtest and predict in its own image, started by a small launcher service on Docker today (ECS next). A worker deploy no longer kills a long training: the run keeps going and the next attempt picks it up.
+- **Model showcase.** A few real forecasting models on a public dataset, taken through the whole path from experiment to image, backtest, promotion and scheduled forecasts, with their accuracy reported. They show the deployment process end to end and become the test bed for v1.
+- **Live cloud.** The AWS deployment goes live and is checked against a real account, then Kubernetes, Azure and GCP.
+- **Known-future data.** Covariates and events known ahead of time (promotions, holidays, planned outages) as model inputs, with accuracy reported around those events.
 - **MCP server.** Assistants and agents query forecasts and request runs through the API's own keys and roles.
-- **Access and governance.** An SDK that reaches a running peyto with only its URL and a login, per-dataset access checks, and user, group and permission management.
+- **Access and governance.** An SDK that reaches a running peyto with only its URL and a login, per-team ownership and per-dataset access checks.
+
+The design document tags every part that is designed but not yet built as v1.
 
 ## Development
 
@@ -274,6 +281,10 @@ src/peyto/promotion/    promotion gate and promote/rollback service
 src/peyto/features/     feature source port and adapters
 src/peyto/feast_repo/   Feast entities, sources, views and services
 src/peyto/worker/       queue workers for backtest, train, predict and materialize
+src/peyto/executor/     where a model runs: in-process, subprocess, launcher, Docker or ECS
+src/peyto/runner/       the model runner that runs inside a model container
+src/peyto/images/       model image builds and the image catalog
+src/peyto/placement.py  chooses in-process or a container for each model
 src/peyto/experiment/   notebook SDK for inputs, local backtests and registration
 src/peyto/metrics.py    forecast scoring metrics
 src/peyto/monitor/      accuracy scoring, data checks, alerts and decay
@@ -285,12 +296,14 @@ src/peyto/api/          HTTP control-plane API
 src/peyto/serve/        online forecast serving
 src/peyto/console/      read-only web console
 src/peyto/config/       secret resolution for environment variables
+src/peyto/deploy/       peyto-deploy, renders compose and AWS from one deployment file
+src/peyto/secrets_cli/  peyto-secrets, keychain and cloud secret stores
 src/peyto/migrate.py    peyto-migrate, the SQL migration runner
 src/peyto/testing/      synthetic data and calendars for tests
 db/migrations/          Postgres schema, roles and fenced functions
 db/features/            feature-store Postgres schema and roles
 feature_repo/           Feast repository config for the feature store
-deploy/                 MLflow image, Marquez and monitoring config, Postgres init
+deploy/                 MLflow and model base images, Caddy, monitoring config, AWS module
 scripts/                compose smoke test and secrets generator
 notebooks/              example experiment notebook
 docs/                   design document, decisions log, architecture diagram
@@ -305,6 +318,9 @@ docs/                   design document, decisions log, architecture diagram
 - [Deployment](docs/deploy.md): the compose stack, migrations, database roles, the scheduler key and production notes.
 - [Console](docs/console.md): the read-only web console, its pages and how to run it.
 - [Experiment SDK](docs/experiment.md): trying a model on production inputs from a notebook.
+- [Model runner](docs/model-runner.md): model images, the run directory and where each model runs.
+- [AWS deployment](docs/deploy-aws.md): the OpenTofu module and how to deploy it.
+- [Security limits](docs/security-limits.md): what the platform protects against and what it doesn't.
 
 ## License
 
