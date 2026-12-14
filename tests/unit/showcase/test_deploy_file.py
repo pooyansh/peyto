@@ -19,7 +19,6 @@ def _document() -> dict[str, object]:
 
 def test_deployment_runs_models_in_docker_with_a_big_isolated_profile() -> None:
     document = _document()
-    document.pop("storage")  # needs the storage block of feat/compose-data-dir
     config = DeployConfig.model_validate(document)
     assert config.models.executor == "docker"
     assert config.models.allowed_repositories == ("localhost:5050/peyto/models",)

@@ -6,8 +6,7 @@
 #   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
 #     --profile registry --profile serve up -d --build
 # The local registry (profile registry) listens on 127.0.0.1:5050; the models are built into it
-# by showcase.run. storage.data_dir needs a peyto-deploy that has the storage block
-# (feat/compose-data-dir); an older one rejects the file at "storage".
+# by showcase.run.
 version: 1
 name: peyto
 target: compose

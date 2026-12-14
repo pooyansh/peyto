@@ -11,7 +11,6 @@ import io
 import json
 import shlex
 import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -73,8 +72,10 @@ def image_commands(venv: Path, base_ref: str | None, key_file: Path, api: str) -
     python = str(venv / "bin" / "python")
     peyto_model = str(venv / "bin" / "peyto-model")
     return [
-        ["uv", "venv", "-q", str(venv), "--python", "3.12"],
-        ["uv", "pip", "install", "-q", "-p", python, "-e", ".[images]", "-e", PLUGIN_PACKAGE],
+        ["uv", "venv", "-q", "--clear", str(venv), "--python", "3.12"],
+        # The plugin is not an editable install: the image lock finds a plugin's distribution
+        # through its installed files, which an editable (src layout) install does not list.
+        ["uv", "pip", "install", "-q", "-p", python, "-e", ".[images]", PLUGIN_PACKAGE],
         [peyto_model, "base", "build", "--repository", BASE_REPOSITORY],
         [
             peyto_model, "image", "build", "--plugin", PLUGIN, "--repository", MODEL_REPOSITORY,
@@ -134,8 +135,9 @@ class DockerOps:
             if base_ref is not None and "image" in command:
                 command[command.index("--base") + 1] = base_ref
             print("+ " + shlex.join(command), flush=True)
-            done = subprocess.run(command, capture_output=True, text=True, check=False)
-            sys.stderr.write(done.stderr[-2000:])
+            done = subprocess.run(
+                command, stdout=subprocess.PIPE, text=True, check=False
+            )  # stderr shows
             if done.returncode != 0:
                 raise OpsError(f"{shlex.join(command[:3])} failed (exit {done.returncode})")
             lines = done.stdout.strip().splitlines()

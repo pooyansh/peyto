@@ -71,13 +71,14 @@ swap in `mlf_gbm` (`showcase/plugins/peyto-mlforecast`) with `engine: lightgbm` 
 
 ### Run it on the stack
 
-The run needs Docker and uses the dev stack with model containers. Nothing here is built in CI;
-the code paths were tested with fakes only (`tests/unit/showcase`).
+The run needs Docker and uses the dev stack with model containers. The driver is unit-tested with
+fakes (`tests/unit/showcase`) and was run end to end on a laptop (`--project` is the deployment
+`name`, `peyto` unless you rename it).
 
 1. Edit `storage.data_dir` in `showcase/deploy.showcase.yaml` to an absolute path of your own
    (for example `/Users/you/peyto-showcase-data`; no `$` or `..`; on Docker Desktop it must be a
-   shared folder). It needs a `peyto-deploy` with the `storage` block (branch
-   `feat/compose-data-dir`); without it the deploy file is rejected at `storage`.
+   shared folder). Postgres, Feast, the registry and the model runs keep their data there, so it
+   survives `down -v`.
 2. Bring the stack up, with the registry that holds the model images:
 
    ```
@@ -131,3 +132,11 @@ uv venv showcase/out/mlfvenv
 uv pip install -p showcase/out/mlfvenv/bin/python -e . -e showcase/plugins/peyto-mlforecast pytest hypothesis
 showcase/out/mlfvenv/bin/python -m pytest showcase/plugins/peyto-mlforecast/tests -q
 ```
+
+## Results of a live run (M5, store CA_1, top 200 items)
+
+On a laptop (Docker Desktop, 4 CPU for the model container): about 16 minutes for the whole
+driver after the stack was up. The `mlf_gbm` image is 378 MiB. LightGBM and CatBoost both beat
+the seasonal naive benchmark by 12 to 13% in WAPE; LightGBM was promoted and CatBoost was refused
+by the gate, because its WAPE is not within 1% of the champion's. `showcase/out/m5/report.md` has
+the tables.
