@@ -14,7 +14,16 @@ unknown major exits with code 2.
 | Executor | Setting | What it does |
 |---|---|---|
 | in-process | `PEYTO_EXECUTOR=inprocess` (default) | Calls the plugin inside the worker. Nothing is written to disk, and a plugin's own exception reaches the handler unchanged. |
-| subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child gets only `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, never the worker's connection strings. |
+| subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child's environment is cut to `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, so a plugin does not receive the worker's connection strings by accident. This is not a security boundary (see below). |
+
+**The subprocess executor is not a security boundary.** The child runs under the same user, in the
+same container and on the same network as the worker. Anything the worker can read, a plugin can
+read too: the worker's environment through `/proc/<pid>/environ` (secrets read from `*_FILE` are
+loaded into it), the files under `/run/secrets` (mode 0644 by design), and the database and
+MLflow endpoints. Use it for plugins that you wrote or reviewed. For third-party or untrusted
+plugins run `PEYTO_EXECUTOR=docker` or `ecs`: the model runs in its own container with no
+network, no secrets, a read-only root filesystem, dropped capabilities and only its run directory
+mounted.
 
 Run directories live under `PEYTO_RUNS_DIR` (default `<PEYTO_WORKDIR>/runs`). Outputs larger
 than `PEYTO_RUN_MAX_OUTPUT_MB` (default 512) are refused. A container placement on a worker whose
