@@ -106,8 +106,8 @@ def test_get_lists_active(api_client: ApiClientFactory) -> None:
     only = viewer.get("/v1/model-images", params={"plugin": "other"})
 
     assert everything.status_code == 200
-    assert sorted(r["plugin"] for r in everything.json()) == ["needs_extra_dep", "other"]
-    assert [r["ref"] for r in only.json()] == [other]
+    assert sorted(r["plugin"] for r in everything.json()["items"]) == ["needs_extra_dep", "other"]
+    assert [r["ref"] for r in only.json()["items"]] == [other]
     assert api_client(roles=None).get("/v1/model-images").status_code == 401
 
 
@@ -120,7 +120,7 @@ def test_retire_hides_from_newest(api_client: ApiClientFactory) -> None:
 
     assert retired.status_code == 200, retired.text
     assert retired.json()["retired_at"] is not None
-    assert api_client(roles=("viewer",)).get("/v1/model-images").json() == []
+    assert api_client(roles=("viewer",)).get("/v1/model-images").json()["items"] == []
     assert admin.post(f"/v1/model-images/{REF}/retire").status_code == 404
 
 
@@ -155,7 +155,7 @@ def test_get_survives_a_row_of_an_unsupported_contract(
     reply = api_client(roles=("viewer",)).get("/v1/model-images")
 
     assert reply.status_code == 200
-    assert [r["contract"] for r in reply.json()] == ["9.0"]
+    assert [r["contract"] for r in reply.json()["items"]] == ["9.0"]
 
 
 def test_get_can_include_retired_images(api_client: ApiClientFactory) -> None:
@@ -165,5 +165,37 @@ def test_get_can_include_retired_images(api_client: ApiClientFactory) -> None:
 
     listed = admin.get("/v1/model-images", params={"include_retired": "true"})
 
-    assert [r["ref"] for r in listed.json()] == [REF]
-    assert listed.json()[0]["retired_at"] is not None
+    assert [r["ref"] for r in listed.json()["items"]] == [REF]
+    assert listed.json()["items"][0]["retired_at"] is not None
+
+
+def test_get_pages_newest_first_without_gaps(api_client: ApiClientFactory) -> None:
+    admin = api_client(roles=("admin",))
+    refs = [f"{REPOSITORY}@sha256:{c * 64}" for c in "abc"]
+    for ref in refs:
+        assert admin.post("/v1/model-images", json=_body(ref=ref)).status_code == 201
+    seen: list[str] = []
+    params: dict[str, Any] = {"limit": 2}
+    for _ in range(5):
+        body = admin.get("/v1/model-images", params=params).json()
+        assert len(body["items"]) <= 2
+        seen += [r["ref"] for r in body["items"]]
+        if body["next_cursor"] is None:
+            break
+        params["cursor"] = body["next_cursor"]
+    assert sorted(seen) == sorted(refs)
+    assert seen == list(reversed(refs))  # created in order, listed newest first
+    assert admin.get("/v1/model-images", params={"cursor": "x"}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "garbage",
+        # urlsafe-base64 JSON lists: a naive timestamp, and a non-timestamp string
+        "WyIyMDI2LTEyLTA3VDEyOjAwOjAwIiwgInIiXQ==",
+        "WyJub3QtYS1kYXRlIiwgInIiXQ==",
+    ],
+)
+def test_get_with_a_malformed_cursor_is_422(api_client: ApiClientFactory, cursor: str) -> None:
+    assert api_client().get("/v1/model-images", params={"cursor": cursor}).status_code == 422

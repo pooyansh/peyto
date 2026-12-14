@@ -13,7 +13,9 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from peyto.api._specs_access import decode_cursor, encode_cursor
 from peyto.api.deps import ADMIN, VIEWER, Principal, get_conn, require_role
+from peyto.api.schemas import Page
 from peyto.contracts import Capabilities
 from peyto.executor.port import ImageRef
 from peyto.runner.contract import ContractError, check_contract
@@ -21,6 +23,8 @@ from peyto.runner.contract import ContractError, check_contract
 __all__ = ["router"]
 
 router = APIRouter()
+DEFAULT_LIMIT = 100
+MAX_LIMIT = 500
 Conn = psycopg.Connection[Any]
 # The same grammar as the CHECK of core.model_images.ref (migration 150).
 _DB_REF = re.compile(
@@ -101,6 +105,13 @@ def _out(row: tuple[Any, ...]) -> ModelImageOut:
     return ModelImageOut.model_validate(dict(zip(keys, row, strict=True)))
 
 
+def _is_ts(value: str) -> bool:
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
 @router.post("/model-images", status_code=201, response_model=ModelImageOut)
 def record_image(
     body: ModelImageIn,
@@ -135,23 +146,43 @@ def record_image(
     return _out(row)
 
 
-@router.get("/model-images", response_model=list[ModelImageOut])
+@router.get("/model-images", response_model=Page[ModelImageOut])
 def list_images(
     plugin: Annotated[str | None, Query()] = None,
     include_retired: Annotated[bool, Query()] = False,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = DEFAULT_LIMIT,
+    cursor: str | None = None,
     _: Principal = Depends(require_role(VIEWER)),
     conn: Conn = Depends(get_conn),
-) -> list[ModelImageOut]:
-    """Active images (retired ones too with ``include_retired``), newest first."""
+) -> Page[ModelImageOut]:
+    """Active images (retired ones too with ``include_retired``), newest first, paged."""
+    after: tuple[str, str] | None = None
+    if cursor is not None:
+        created, last_ref = decode_cursor(cursor, 2)
+        if not (isinstance(created, str) and isinstance(last_ref, str) and _is_ts(created)):
+            raise HTTPException(status_code=422, detail="invalid cursor")
+        after = (created, last_ref)
     rows = conn.execute(
         f"SELECT {_COLUMNS} FROM core.model_images"
         " WHERE (%(all)s OR retired_at IS NULL)"
         " AND (%(plugin)s::text IS NULL OR plugin = %(plugin)s)"
-        " ORDER BY created_at DESC, ref",
-        {"plugin": plugin, "all": include_retired},
+        " AND (%(created)s::timestamptz IS NULL"
+        "      OR created_at < %(created)s::timestamptz"
+        "      OR (created_at = %(created)s::timestamptz AND ref > %(ref)s))"
+        " ORDER BY created_at DESC, ref LIMIT %(n)s",
+        {
+            "plugin": plugin,
+            "all": include_retired,
+            "created": None if after is None else after[0],
+            "ref": None if after is None else after[1],
+            "n": limit + 1,
+        },
     ).fetchall()
     conn.rollback()
-    return [_out(r) for r in rows]
+    items = [_out(r) for r in rows]
+    page, more = items[:limit], len(items) > limit
+    next_cursor = encode_cursor(page[-1].created_at.isoformat(), page[-1].ref) if more else None
+    return Page[ModelImageOut](items=page, next_cursor=next_cursor)
 
 
 @router.post("/model-images/{ref:path}/retire", response_model=ModelImageOut)

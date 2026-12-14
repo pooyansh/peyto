@@ -327,6 +327,7 @@ class RuleEngine:
             "webhook": self._config.url_for(rule),
             "open_posted": False,
             "resolve_posted": False,
+            "spec": obs.spec,  # "" for a cross-spec check; the API scopes alerts by it
             **patch,
         }
         record = AlertRecord(rule.name, obs.key, "open", now, now, None, details)

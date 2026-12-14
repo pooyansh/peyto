@@ -68,8 +68,15 @@ class CatalogClient:
         params: dict[str, str] = {} if plugin is None else {"plugin": plugin}
         if include_retired:
             params["include_retired"] = "true"
-        rows: list[dict[str, Any]] = self._send("GET", "/v1/model-images", params=params)
-        return rows
+        rows: list[dict[str, Any]] = []
+        while True:
+            page = self._send("GET", "/v1/model-images", params=params)
+            if isinstance(page, list):  # an API from before the catalog was paged
+                return [*rows, *page]
+            rows += page["items"]
+            if page.get("next_cursor") is None:
+                return rows
+            params = {**params, "cursor": page["next_cursor"]}
 
     def record(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Record an image; returns the stored row."""

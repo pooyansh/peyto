@@ -11,6 +11,7 @@ import psycopg
 import pytest
 from api_fixtures import ApiClientFactory, api_client, api_dsn, api_settings  # noqa: F401
 from api_job_support import new_spec, register_model
+from psycopg.types.json import Jsonb
 
 from peyto.api.settings import ApiSettings
 from peyto.jobqueue import QueueClient
@@ -280,6 +281,38 @@ def test_manifest_read(api_client: ApiClientFactory, db: Db, spec: str) -> None:
     assert datetime.fromisoformat(body["as_of"]) == as_of
     assert viewer.get(f"/v1/runs/{NO_SUCH_MODEL}/manifest").status_code == 404
     assert api_client(roles=None).get(f"/v1/runs/{run_id}/manifest").status_code == 401
+
+
+def test_run_metrics_read(api_client: ApiClientFactory, db: Db, spec: str) -> None:
+    job_id, run_id, _ = _seed_run(db, spec)
+    db["super"].execute(
+        "INSERT INTO forecast.backtests (job_id, attempt, spec, spec_version, config_hash, plugin,"
+        " plugin_version, origins, metrics, champion_version, champion_metrics)"
+        " VALUES (%s, 1, %s, 1, 'h', 'seasonal_naive', '1', %s, %s, 2, %s)",
+        (
+            job_id,
+            spec,
+            [datetime(2026, 12, 7, 12, tzinfo=UTC)],
+            Jsonb({"wape": 0.25, "skill": 0.1}),
+            Jsonb({"wape": 0.3}),
+        ),
+    )
+    viewer = api_client()
+    body = viewer.get(f"/v1/runs/{run_id}/metrics").json()
+    assert UUID(body["run_id"]) == UUID(run_id) and body["job_id"] == job_id
+    assert body["metrics"] == {"wape": 0.25, "skill": 0.1}
+    assert body["champion_version"] == 2 and body["champion_metrics"] == {"wape": 0.3}
+    assert len(body["origins"]) == 1 and body["spec"] == spec
+
+
+def test_run_metrics_404_for_unknown_run_and_run_without_backtest(
+    api_client: ApiClientFactory, db: Db, spec: str
+) -> None:
+    _, run_id, _ = _seed_run(db, spec)
+    viewer = api_client()
+    assert viewer.get(f"/v1/runs/{NO_SUCH_MODEL}/metrics").status_code == 404
+    assert viewer.get(f"/v1/runs/{run_id}/metrics").status_code == 404
+    assert api_client(roles=None).get(f"/v1/runs/{run_id}/metrics").status_code == 401
 
 
 def _official_predict(

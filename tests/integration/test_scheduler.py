@@ -196,3 +196,29 @@ def test_a_rejected_fire_is_logged_and_skipped_not_retried(make_scheduler: Any, 
     assert (report.created, report.rejected, report.unavailable) == (0, 3, False)
     assert _chains(db, spec) == []
     assert state.last_fired[(spec, "tick")] == END
+
+
+def test_a_materialize_then_predict_rule_fires_and_ticks_in_one_period_collapse(
+    make_scheduler: Any, db: Db
+) -> None:
+    client, spec = make_scheduler(
+        runs=[{"name": "tick", "on": "period", "steps": ["materialize", "predict"]}]
+    )
+    first = client.post_chain(spec, ["materialize", "predict"], scheduled_at=START, rule="tick")
+    again = client.post_chain(
+        spec,
+        ["materialize", "predict"],
+        scheduled_at=START + timedelta(minutes=1),
+        rule="tick",
+    )
+    assert first.created and not again.created and first.chain_id == again.chain_id
+    assert [c[1] for c in _chains(db, spec)] == [["materialize", "predict"]]
+    kinds = (
+        db["super"]
+        .execute(
+            "SELECT kind FROM core.jobs WHERE chain_id = %s",
+            (first.chain_id,),
+        )
+        .fetchall()
+    )
+    assert sorted(k[0] for k in kinds) == ["materialize", "predict"]
