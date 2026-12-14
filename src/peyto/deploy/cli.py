@@ -39,6 +39,7 @@ from peyto.deploy.config import (
 )
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
+from peyto.deploy.storage import data_dir_problems, ensure_data_dirs
 from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE, EXECUTOR_SECRETS
 from peyto.secrets_cli.cli import secret_env
 from peyto.secrets_cli.stores import SecretStore, StoreError, open_keychain
@@ -49,6 +50,7 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 DEFAULT_TIMEOUT = 10.0
 MIN_COMPOSE = (2, 24)  # several --env-file flags
 ALL_INTERFACES = ("0.0.0.0", "::")
+STARTING_COMMANDS = ("up", "create", "run", "start", "restart")
 
 
 def _out(config: DeployConfig, root: Path, given: Path | None) -> tuple[Path, str]:
@@ -100,12 +102,16 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     if config.target == "compose-cloud" and config.secrets.store == "keychain":
         keychain = open_keychain(config.secret_namespace)
         problems += [f"missing secret: {name}" for name in _missing_in(keychain, config)]
+    problems += data_dir_problems(config)
     for line in model_notes(config):
         print(line)
     for line in problems:
         print(line)
     if problems:
-        print("run `peyto-deploy render` (and create the secrets) first")
+        print(
+            "run `peyto-deploy render` (and create the secrets) first; "
+            "`peyto-deploy compose` creates missing data dirs"
+        )
         return EXIT_FAILED
     print(f"ok: {config.name} ({config.target}) is valid and rendered")
     return _live(config, root, timeout) if live else EXIT_OK
@@ -174,6 +180,11 @@ def _compose_version_problem() -> str | None:
     return None
 
 
+def _starts_containers(args: list[str]) -> bool:
+    """The compose subcommand creates volumes' mounts (so a bind volume's directory must exist)."""
+    return any(arg in STARTING_COMMANDS for arg in args[:1])
+
+
 def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]) -> int:
     if config.target not in COMPOSE_TARGETS:
         print(f"peyto-deploy: target {config.target!r} does not use compose", file=sys.stderr)
@@ -190,6 +201,9 @@ def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]
             file=sys.stderr,
         )
         return EXIT_FAILED
+    if _starts_containers(args):
+        for created in ensure_data_dirs(config):  # a bind volume fails on a missing directory
+            print(f"peyto-deploy: created {created}", file=sys.stderr)
     env = dict(os.environ)
     if config.secrets.store == "keychain":
         store = open_keychain(config.secret_namespace)
