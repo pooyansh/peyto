@@ -211,6 +211,27 @@ Also check whether ECS network condition keys exist by now and can tighten RunTa
 subnets and group, and that a task-level cpu/memory override in RunTask is accepted below the
 registered task size (the definitions are registered at 4 vCPU / 30 GiB).
 
+## Network rules between units
+
+Every service has its own security group, and the one-shots share another. Nothing admits a whole
+group: each ingress rule names one TCP port and one caller.
+
+- The load balancer reaches each routed service (api, serve, console, mlflow) on its port.
+- A service reaches another only when its command or environment names it by its Service
+  Connect address (`http://mlflow:5000`, `--api http://api:8000`). Today that is api, monitor,
+  serve and the workers calling MLflow, and the scheduler calling the API. The console, and a
+  worker calling the API, get no rule.
+- Postgres (5432) admits the services that hold a database secret (a `*_DSN`, the MLflow backend
+  store or the feature store password) and the one-shots; the scheduler has no route to it.
+- NFS (2049) is open to the model workers and the model tasks only. A model task has no ingress.
+
+Every service and one-shot still has HTTPS egress to `0.0.0.0/0` through the NAT gateway (also in
+`endpoints` mode, where only the model tasks lose it): the execution role fetches Secrets Manager
+values on that path, and the console fetches the load balancer's public keys. Closing it needs
+interface endpoints for Secrets Manager, and an answer for the load balancer key endpoint, which
+has none; it is left for later. `run_task_network` uses the one-shot group, and
+`service_security_group_ids` lists the others.
+
 ## Secrets
 
 The module creates one empty slot per secret under `peyto/<name>/`. `peyto-secrets` fills them

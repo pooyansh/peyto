@@ -75,6 +75,45 @@ mock_provider "aws" {
   }
 }
 
+# Every mocked security group would otherwise get the same random id, which hides a rule that
+# names the wrong group; the golden units get distinct ones.
+override_resource {
+  target = aws_security_group.unit["api"]
+  values = { id = "sg-api" }
+}
+override_resource {
+  target = aws_security_group.unit["console"]
+  values = { id = "sg-console" }
+}
+override_resource {
+  target = aws_security_group.unit["mlflow"]
+  values = { id = "sg-mlflow" }
+}
+override_resource {
+  target = aws_security_group.unit["monitor"]
+  values = { id = "sg-monitor" }
+}
+override_resource {
+  target = aws_security_group.unit["scheduler"]
+  values = { id = "sg-scheduler" }
+}
+override_resource {
+  target = aws_security_group.unit["serve"]
+  values = { id = "sg-serve" }
+}
+override_resource {
+  target = aws_security_group.unit["worker-exp"]
+  values = { id = "sg-worker-exp" }
+}
+override_resource {
+  target = aws_security_group.unit["worker-inf"]
+  values = { id = "sg-worker-inf" }
+}
+override_resource {
+  target = aws_security_group.one_shots
+  values = { id = "sg-one-shots" }
+}
+
 run "network_keeps_data_private" {
   command = apply # mocked: no AWS call, computed values are fakes
 
@@ -91,8 +130,8 @@ run "network_keeps_data_private" {
     error_message = "private subnets leave through the NAT gateway"
   }
   assert {
-    condition     = aws_vpc_security_group_ingress_rule.db_from_services.from_port == 5432 && aws_vpc_security_group_ingress_rule.db_from_services.referenced_security_group_id == aws_security_group.services.id
-    error_message = "only the services reach Postgres"
+    condition     = alltrue([for k, r in aws_vpc_security_group_ingress_rule.db_from_unit : r.from_port == 5432 && r.referenced_security_group_id == aws_security_group.unit[k].id && r.security_group_id == aws_security_group.db.id])
+    error_message = "Postgres admits the groups of the units that use it, on 5432 only"
   }
 }
 
@@ -108,20 +147,68 @@ run "egress_is_explicit_and_narrow" {
     error_message = "the ALB reaches each routed service, and nothing else"
   }
   assert {
-    condition     = alltrue([for k, r in aws_vpc_security_group_egress_rule.alb_to_services : r.from_port == var.services[k].port && r.referenced_security_group_id == aws_security_group.services.id])
-    error_message = "ALB egress goes to the service port in the services group"
+    condition     = alltrue([for k, r in aws_vpc_security_group_egress_rule.alb_to_services : r.from_port == var.services[k].port && r.referenced_security_group_id == aws_security_group.unit[k].id])
+    error_message = "ALB egress goes to the service port in the service's own group"
   }
   assert {
-    condition     = aws_vpc_security_group_egress_rule.services_https.from_port == 443 && aws_vpc_security_group_egress_rule.services_https.cidr_ipv4 == "0.0.0.0/0"
-    error_message = "services reach AWS APIs over HTTPS"
+    condition     = alltrue([for k, r in aws_vpc_security_group_egress_rule.unit_https : r.from_port == 443 && r.to_port == 443 && r.cidr_ipv4 == "0.0.0.0/0" && r.security_group_id == aws_security_group.unit[k].id]) && toset(keys(aws_vpc_security_group_egress_rule.unit_https)) == toset(keys(var.services))
+    error_message = "every service reaches AWS APIs over HTTPS"
   }
   assert {
-    condition     = aws_vpc_security_group_egress_rule.services_to_db.from_port == 5432 && aws_vpc_security_group_egress_rule.services_to_db.referenced_security_group_id == aws_security_group.db.id
-    error_message = "services reach Postgres in the db group only"
+    condition     = aws_vpc_security_group_egress_rule.one_shots_https.from_port == 443 && aws_vpc_security_group_egress_rule.one_shots_to_db.from_port == 5432 && aws_vpc_security_group_egress_rule.one_shots_to_db.referenced_security_group_id == aws_security_group.db.id
+    error_message = "one-shots reach AWS APIs and Postgres"
   }
   assert {
-    condition     = aws_vpc_security_group_egress_rule.services_to_self.ip_protocol == "-1" && aws_vpc_security_group_egress_rule.services_to_self.referenced_security_group_id == aws_security_group.services.id
-    error_message = "services reach each other (Service Connect)"
+    condition     = alltrue([for k, r in aws_vpc_security_group_egress_rule.unit_to_db : r.from_port == 5432 && r.to_port == 5432 && r.referenced_security_group_id == aws_security_group.db.id])
+    error_message = "units reach Postgres in the db group only"
+  }
+}
+
+run "services_are_isolated_from_each_other" {
+  command = apply
+
+  assert {
+    condition     = toset(keys(aws_security_group.unit)) == toset(keys(var.services)) && length(distinct([for k, g in aws_security_group.unit : g.id])) == length(var.services)
+    error_message = "one security group per service"
+  }
+  assert {
+    condition     = alltrue([for r in concat(values(aws_vpc_security_group_ingress_rule.unit_from_alb), values(aws_vpc_security_group_ingress_rule.unit_from_unit)) : r.ip_protocol == "tcp" && r.from_port == r.to_port && r.from_port > 0])
+    error_message = "no all-protocol or port-range ingress between services"
+  }
+  assert {
+    condition     = alltrue([for k, r in aws_vpc_security_group_ingress_rule.unit_from_unit : r.referenced_security_group_id != r.security_group_id])
+    error_message = "a group does not admit itself"
+  }
+  assert {
+    condition = alltrue([
+      for e in ["api->mlflow", "monitor->mlflow", "serve->mlflow", "worker-exp->mlflow", "worker-inf->mlflow", "scheduler->api"] :
+      contains(keys(aws_vpc_security_group_ingress_rule.unit_from_unit), e) && contains(keys(aws_vpc_security_group_egress_rule.unit_to_unit), e)
+    ])
+    error_message = "the real callers (MLflow clients, the scheduler's API) have a rule on both sides"
+  }
+  assert {
+    condition     = toset(keys(aws_vpc_security_group_ingress_rule.unit_from_unit)) == toset(["api->mlflow", "monitor->mlflow", "serve->mlflow", "worker-exp->mlflow", "worker-inf->mlflow", "scheduler->api"])
+    error_message = "nothing else may call another service (console, scheduler to MLflow, workers to the API, and so on)"
+  }
+  assert {
+    condition     = alltrue([for k, r in aws_vpc_security_group_ingress_rule.unit_from_unit : r.from_port == var.services[split("->", k)[1]].port])
+    error_message = "a caller reaches the port of the service it calls"
+  }
+  assert {
+    condition     = toset(keys(aws_vpc_security_group_ingress_rule.unit_from_alb)) == toset(keys(local.routed_services)) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.unit_from_alb : r.referenced_security_group_id == aws_security_group.alb.id && r.from_port == var.services[k].port])
+    error_message = "the ALB reaches each routed service on its port"
+  }
+  assert {
+    condition     = !contains(keys(aws_vpc_security_group_egress_rule.unit_to_db), "scheduler") && !contains(keys(aws_vpc_security_group_ingress_rule.db_from_unit), "scheduler")
+    error_message = "the scheduler talks to the API and has no route to Postgres"
+  }
+  assert {
+    condition     = toset(keys(aws_vpc_security_group_ingress_rule.db_from_unit)) == toset(["api", "console", "mlflow", "monitor", "serve", "worker-exp", "worker-inf"])
+    error_message = "Postgres admits the services that hold a database secret"
+  }
+  assert {
+    condition     = alltrue([for r in values(aws_vpc_security_group_egress_rule.unit_to_unit) : r.ip_protocol == "tcp"])
+    error_message = "service-to-service egress is TCP on the callee's port"
   }
 }
 
@@ -409,8 +496,8 @@ run "services_are_private_and_find_each_other_by_name" {
   command = apply
 
   assert {
-    condition     = alltrue([for k, s in aws_ecs_service.unit : !one(s.network_configuration).assign_public_ip && one(s.network_configuration).security_groups == toset([aws_security_group.services.id]) && !s.enable_execute_command])
-    error_message = "tasks have no public IP, sit in the services group and offer no exec shell"
+    condition     = alltrue([for k, s in aws_ecs_service.unit : !one(s.network_configuration).assign_public_ip && one(s.network_configuration).security_groups == toset([aws_security_group.unit[k].id]) && !s.enable_execute_command])
+    error_message = "tasks have no public IP, sit in their own service group and offer no exec shell"
   }
   assert {
     condition = alltrue([for k, u in var.services : u.port == null || (
@@ -719,7 +806,7 @@ run "generated_names_fit_their_aws_limits_with_the_longest_name" {
     error_message = "an RDS identifier is at most 63 characters"
   }
   assert {
-    condition     = alltrue([for g in [aws_security_group.alb, aws_security_group.services, aws_security_group.db] : length(g.name_prefix) <= 100])
+    condition     = alltrue([for g in concat([aws_security_group.alb, aws_security_group.one_shots, aws_security_group.db], values(aws_security_group.unit)) : length(g.name_prefix) <= 100])
     error_message = "a security group name_prefix fits its limit"
   }
 }

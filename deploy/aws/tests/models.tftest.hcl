@@ -107,8 +107,40 @@ override_resource {
   values = { id = "sg-endpoints" }
 }
 override_resource {
-  target = aws_security_group.services
-  values = { id = "sg-services" }
+  target = aws_security_group.unit["api"]
+  values = { id = "sg-api" }
+}
+override_resource {
+  target = aws_security_group.unit["console"]
+  values = { id = "sg-console" }
+}
+override_resource {
+  target = aws_security_group.unit["mlflow"]
+  values = { id = "sg-mlflow" }
+}
+override_resource {
+  target = aws_security_group.unit["monitor"]
+  values = { id = "sg-monitor" }
+}
+override_resource {
+  target = aws_security_group.unit["scheduler"]
+  values = { id = "sg-scheduler" }
+}
+override_resource {
+  target = aws_security_group.unit["serve"]
+  values = { id = "sg-serve" }
+}
+override_resource {
+  target = aws_security_group.unit["worker-exp"]
+  values = { id = "sg-worker-exp" }
+}
+override_resource {
+  target = aws_security_group.unit["worker-inf"]
+  values = { id = "sg-worker-inf" }
+}
+override_resource {
+  target = aws_security_group.one_shots
+  values = { id = "sg-one-shots" }
 }
 override_resource {
   target = aws_security_group.db
@@ -236,7 +268,8 @@ run "models_sg_no_ingress_no_5432" {
     condition = length([
       for r in concat(
         values(aws_vpc_security_group_ingress_rule.efs), values(aws_vpc_security_group_ingress_rule.endpoints),
-        values(aws_vpc_security_group_ingress_rule.services_from_alb), [aws_vpc_security_group_ingress_rule.services_from_self, aws_vpc_security_group_ingress_rule.db_from_services],
+        values(aws_vpc_security_group_ingress_rule.unit_from_alb), values(aws_vpc_security_group_ingress_rule.unit_from_unit),
+        values(aws_vpc_security_group_ingress_rule.db_from_unit), [aws_vpc_security_group_ingress_rule.db_from_one_shots],
       ) : r if r.security_group_id == aws_security_group.models[0].id
     ]) == 0
     error_message = "nothing may connect to a model task"
@@ -279,8 +312,8 @@ run "endpoints_mode_no_default_route_and_s3_endpoint_on_models_rt_only" {
     error_message = "ECR (api, dkr) and logs endpoints with private DNS live in the models subnets"
   }
   assert {
-    condition     = length(aws_security_group.endpoints) == 1 && length(aws_vpc_security_group_ingress_rule.endpoints) == 2 && alltrue([for k, r in aws_vpc_security_group_ingress_rule.endpoints : r.from_port == 443])
-    error_message = "the endpoint group admits HTTPS from the models and services groups"
+    condition     = length(aws_security_group.endpoints) == 1 && toset(keys(aws_vpc_security_group_ingress_rule.endpoints)) == toset(concat(["models", "one-shots"], keys(var.services))) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.endpoints : r.from_port == 443])
+    error_message = "the endpoint group admits HTTPS from the models, one-shot and service groups"
   }
   assert {
     condition     = aws_vpc_security_group_egress_rule.models["endpoints"].referenced_security_group_id == aws_security_group.endpoints[0].id && aws_vpc_security_group_egress_rule.models["s3"].prefix_list_id == aws_vpc_endpoint.models_s3[0].prefix_list_id && !contains(keys(aws_vpc_security_group_egress_rule.models), "internet")
@@ -336,8 +369,8 @@ run "efs_policy_allows_via_mount_target_and_denies_insecure" {
     error_message = "one mount target per availability zone, in the models subnets"
   }
   assert {
-    condition     = length(aws_vpc_security_group_ingress_rule.efs) == 2 && alltrue([for k, r in aws_vpc_security_group_ingress_rule.efs : r.from_port == 2049 && r.to_port == 2049])
-    error_message = "NFS is admitted from the services and models groups only"
+    condition     = toset(keys(aws_vpc_security_group_ingress_rule.efs)) == toset(concat(["models"], var.models.worker_units)) && alltrue([for k, r in aws_vpc_security_group_ingress_rule.efs : r.from_port == 2049 && r.to_port == 2049])
+    error_message = "NFS is admitted from the model workers' groups and the models group only"
   }
 }
 
@@ -398,8 +431,8 @@ run "worker_units_mount_runs_volume" {
     error_message = "no other unit mounts the file system"
   }
   assert {
-    condition     = aws_vpc_security_group_egress_rule.services_to_efs[0].from_port == 2049 && aws_vpc_security_group_egress_rule.services_to_efs[0].referenced_security_group_id == aws_security_group.efs[0].id
-    error_message = "the services group may open NFS to the file system group"
+    condition     = toset(keys(aws_vpc_security_group_egress_rule.unit_to_efs)) == toset(var.models.worker_units) && alltrue([for k, r in aws_vpc_security_group_egress_rule.unit_to_efs : r.from_port == 2049 && r.referenced_security_group_id == aws_security_group.efs[0].id && r.security_group_id == aws_security_group.unit[k].id])
+    error_message = "only the model workers' groups may open NFS to the file system group"
   }
 }
 
