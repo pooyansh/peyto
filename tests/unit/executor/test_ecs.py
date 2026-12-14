@@ -790,3 +790,18 @@ def test_an_unexpected_client_error_looking_up_the_task_definition_is_not_a_miss
 
     with pytest.raises(RunFailed):
         rig.executor._existing_definition(FAMILY, AP_ID, str(IMAGE))
+
+
+def test_registered_definitions_and_run_tasks_carry_the_deployment_tags_iam_requires(
+    rig: Rig,
+) -> None:
+    _ready_to_run_task(rig)
+    rig.stubs["ecs"].add_response("run_task", {"tasks": [{"taskArn": TASK_ARN}]})
+
+    rig.executor.launch(_spec())
+
+    (registered,) = rig.params("RegisterTaskDefinition")
+    assert {"key": "peyto:deployment", "value": "demo"} in registered["tags"]
+    (ran,) = rig.params("RunTask")
+    tags = {t["key"] for t in ran["tags"]}
+    assert {"peyto:deployment", "peyto:run_key"} <= tags  # what StopTask is conditioned on
