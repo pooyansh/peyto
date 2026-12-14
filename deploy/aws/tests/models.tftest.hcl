@@ -583,3 +583,12 @@ run "interface_endpoint_policies_keep_traffic_in_this_account" {
     error_message = "the logs endpoint only lets log events into this deployment's log groups"
   }
 }
+
+run "model_execution_role_trust_is_scoped" {
+  command = apply
+
+  assert {
+    condition     = jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" && strcontains(jsondecode(aws_iam_role.model_execution[0].assume_role_policy).Statement[0].Condition.ArnLike["aws:SourceArn"], "arn:aws:ecs:")
+    error_message = "the model execution role trusts ECS only for this account"
+  }
+}

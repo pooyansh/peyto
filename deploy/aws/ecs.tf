@@ -102,6 +102,8 @@ resource "aws_ecs_task_definition" "unit" {
       }
     },
     each.value.stop_timeout == null ? {} : { stopTimeout = each.value.stop_timeout },
+    # The platform image needs no Linux capability. The upstream MLflow image is left as it is.
+    each.value.image == "platform" ? { linuxParameters = { capabilities = { drop = ["ALL"] } } } : {},
     contains(local.model_workers, each.key) ? {
       mountPoints = [{ sourceVolume = "runs", containerPath = local.runs_mount_path, readOnly = false }]
     } : {},

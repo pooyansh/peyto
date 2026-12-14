@@ -610,6 +610,31 @@ run "roles_are_assumed_by_ecs_tasks_only" {
   }
 }
 
+run "role_trust_is_scoped_to_this_accounts_ecs_tasks" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, r in merge(aws_iam_role.execution, aws_iam_role.task) :
+      jsondecode(r.assume_role_policy).Statement[0].Condition.StringEquals["aws:SourceAccount"] == "123456789012" &&
+      jsondecode(r.assume_role_policy).Statement[0].Condition.ArnLike["aws:SourceArn"] == "arn:aws:ecs:${var.region}:123456789012:*"
+    ])
+    error_message = "every task and execution role trusts ECS only for this account and region (aws:SourceAccount, aws:SourceArn)"
+  }
+}
+
+run "platform_containers_drop_all_capabilities" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, td in aws_ecs_task_definition.unit :
+      local.units[k].image != "platform" || jsondecode(td.container_definitions)[0].linuxParameters.capabilities.drop == ["ALL"]
+    ])
+    error_message = "platform units drop every Linux capability"
+  }
+}
+
 run "routes_match_the_rehearsal" {
   command = apply
 
