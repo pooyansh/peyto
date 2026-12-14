@@ -15,7 +15,7 @@ The sections follow that order: the dev stack and its services, what the overlay
 database roles and TLS, API keys, the front door, single sign-on, artifacts, loading data, the
 checks that prove it all (a live check and a smoke test of the overlay), notes for production and
 troubleshooting. Deploying to AWS has its own runbook, [deploy-aws.md](deploy-aws.md). The design is
-in [forecast_platform_v0.html](forecast_platform_v0.html) (Components, Deployment) and the decisions behind it in [decisions.md](decisions.md).
+in [forecast_platform_v0.html](forecast_platform_v0.html) (Components, Deployment).
 
 ## Local dev stack
 

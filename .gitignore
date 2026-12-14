@@ -27,3 +27,6 @@ secrets/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+# Decision log is private (kept in notes/decisions.md, local only)
+docs/decisions.md
