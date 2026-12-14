@@ -51,13 +51,13 @@ DEFAULT_TOP = 200
 _DAY_PREFIX = "d_"
 _EVENT_COLUMNS = ("event_name_1", "event_type_1", "event_name_2", "event_type_2")
 _SNAP_COLUMNS = ("snap_CA", "snap_TX", "snap_WI")
-_US = pa.timestamp("us", tz="UTC")
+_US: pa.DataType = pa.timestamp("us", tz="UTC")
 _OBSERVATIONS = pa.schema(
     [
-        pa.field("series_id", pa.string()),
-        pa.field("ds", _US),
-        pa.field("y", pa.float64()),
-        pa.field("event_timestamp", _US),
+        ("series_id", pa.string()),
+        ("ds", _US),
+        ("y", pa.float64()),
+        ("event_timestamp", _US),
     ]
 )
 
@@ -120,7 +120,7 @@ def build_observations(
     dates = {row["d"]: date.fromisoformat(row["date"]) for row in _read_calendar(calendar_csv)}
     sales = pacsv.read_csv(sales_csv)
     if store is not None:
-        sales = sales.filter(pc.equal(sales["store_id"], store))
+        sales = sales.filter(pc.equal(sales["store_id"], pa.scalar(store)))
     if sales.num_rows == 0:
         raise ValueError(f"no rows for store {store!r}")
     day_columns = [c for c in sales.column_names if c.startswith(_DAY_PREFIX)]

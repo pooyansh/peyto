@@ -69,16 +69,58 @@ The first version uses the built-in `seasonal_naive` (season 7) as the benchmark
 swap in `mlf_gbm` (`showcase/plugins/peyto-mlforecast`) with `engine: lightgbm` and then
 `engine: catboost`. It is checked by `tests/unit/showcase/test_m5_spec.py`.
 
-### Next (not built yet)
+### Run it on the stack
 
-These steps arrive with `showcase/run.py` and `showcase/report.py`:
+The run needs Docker and uses the dev stack with model containers. Nothing here is built in CI;
+the code paths were tested with fakes only (`tests/unit/showcase`).
 
-1. Bring up the compose stack and load `showcase/out/m5.parquet` with `peyto-load` inside the api
-   container.
-2. Build the model image of `peyto-mlforecast` (`peyto-model image build`).
-3. Register the spec, run the backtest, train and promote the benchmark, then register each
-   `mlf_gbm` version and let the gate decide against the champion.
-4. Backfill forecasts at origins in 2016 with `POST /v1/runs`, and write the report by horizon.
+1. Edit `storage.data_dir` in `showcase/deploy.showcase.yaml` to an absolute path of your own
+   (for example `/Users/you/peyto-showcase-data`; no `$` or `..`; on Docker Desktop it must be a
+   shared folder). It needs a `peyto-deploy` with the `storage` block (branch
+   `feat/compose-data-dir`); without it the deploy file is rejected at `storage`.
+2. Bring the stack up, with the registry that holds the model images:
+
+   ```
+   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
+     --profile registry --profile serve up -d --build
+   ```
+
+3. Load the data (above), then run the showcase. The compose project is the deployment name
+   (`peyto`); pass `--project` for another one:
+
+   ```
+   uv run python -m showcase.run m5 --engines lightgbm,catboost
+   ```
+
+   It creates admin, modeler, approver and viewer keys with `peyto-api create-key`, then:
+
+   1. loads `showcase/out/m5.parquet` with `peyto-load --target feast` inside the api container
+      (copied in with `docker compose cp`);
+   2. registers `m5_ca1_units` with `seasonal_naive`, backtests it, trains it and promotes it as
+      the first champion (the approver key signs);
+   3. builds the base image and the `mlf_gbm` image into `localhost:5050` (a venv under
+      `showcase/out/m5/imgvenv`; the commands are printed);
+   4. for each engine, registers a new spec version (`mlf_gbm`, `engine`, `clip_min: 0`,
+      `compute: big`), backtests, trains and asks for promotion. The gate's verdict and reasons are
+      recorded, whether it promotes or refuses;
+   5. backfills official forecasts at four weekly origins (2016-04-03 to 2016-04-24, so all 28
+      days are known), one `POST /v1/runs` each, with the last promoted model.
+
+   Progress is written to `showcase/out/m5/results.json` after every step. Run the same command
+   again to resume: finished steps and recorded jobs are skipped (`--fresh` starts over).
+4. Render the report:
+
+   ```
+   uv run python -m showcase.report m5
+   ```
+
+   It writes `showcase/out/m5/report.md`: overall metrics per model, WAPE and MAE by step ahead,
+   the gate verdicts with reasons, the champion history, wall times, image size and the backfills.
+
+Two things come from the database rather than the API, through `docker compose exec postgres
+psql`: the run id of a backtest job (the API has no job-to-run route, and `GET
+/v1/runs/{id}/metrics` takes a run id) and the backtest accuracy by `h` (the metrics route returns
+only the overall numbers, so the driver aggregates `forecast.backtest_cells`).
 
 ## Plugin tests
 
