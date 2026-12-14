@@ -252,6 +252,7 @@ def post_chain(
                 origin=body.origin,
                 submitted_by=principal.name,
                 trigger=body.materialize_trigger,
+                derive_trigger=True,
                 fit_image=fit_image,
                 **_chain_kwargs(body, spec, stored.version),
             )

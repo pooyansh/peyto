@@ -71,7 +71,6 @@ def test_origin_that_is_not_a_period_start_is_422(api_client: ApiClientFactory, 
             "origin": "2026-12-07T12:00:00Z",
             "scheduled_at": "2026-12-07T13:00:00Z",
         },
-        {"steps": ["materialize"], "origin": "2026-12-07T12:00:00Z"},
     ],
 )
 def test_bad_chain_requests_are_422(

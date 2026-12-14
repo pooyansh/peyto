@@ -85,6 +85,7 @@ def create_chain(
     spec_version: int | None = None,
     rule: str | None = None,
     fit_image: str | Callable[[], str | None] | None = None,
+    derive_trigger: bool = False,
 ) -> ChainResult:
     """Create (or resume) the chain for one spec and origin, one job per step.
 
@@ -106,6 +107,9 @@ def create_chain(
     ``spec_version`` pins the spec version the jobs run against. ``rule`` (official chains) is
     the run rule that fires the chain: it is part of the chain and job keys, so two rules on one
     origin keep separate chains (I-28); without it the keys are the rule-less legacy ones.
+
+    ``derive_trigger`` lets a ``materialize`` step without ``trigger`` use the chain's resolved
+    origin as its trigger, so every tick of one period maps to one materialize job.
 
     ``fit_image`` (a model image digest reference, absent for an in-process fit) goes into the
     payload of every ``backtest`` and ``train`` step, so the backtest that becomes a version's
@@ -132,7 +136,7 @@ def create_chain(
         raise ValueError(f"unknown chain purpose {purpose!r}; expected one of {_CHAIN_PURPOSES}")
     if purpose in ("adhoc", "shadow") and model_version is None and chain_key is None:
         raise ValueError(f"purpose {purpose!r} requires model_version")
-    if "materialize" in steps and trigger is None:
+    if "materialize" in steps and trigger is None and not derive_trigger:
         raise ValueError("a materialize step requires trigger")
     if job_keys is not None and set(job_keys) != set(steps):
         raise ValueError(
@@ -148,6 +152,8 @@ def create_chain(
         if not hit or hit[0].start != resolved:
             raise InvalidOriginError(f"{resolved.isoformat()} is not a period start of the grid")
 
+    if "materialize" in steps and trigger is None:
+        trigger = resolved.isoformat()
     scope = spec_name if rule is None else f"{spec_name}:{rule}"
     chain_key = chain_key or f"{purpose}:{scope}:{resolved.isoformat()}"
     keys = [
