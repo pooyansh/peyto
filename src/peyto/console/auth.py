@@ -6,7 +6,8 @@ role. The headers are trusted only in that mode, and only from a request that ca
 secret in ``X-Peyto-Proxy-Secret`` (``PEYTO_CONSOLE_PROXY_TOKEN``, normally read from a file):
 the proxy sets it, and any other container that can reach the console's port does not know it.
 The proxy also overwrites whatever identity headers the client sent (docs/console.md). With the
-default ``none`` the headers are ignored and no one is signed in.
+``none`` the headers are ignored and no one is signed in; that mode serves every page to anyone
+who can reach the port, so it must be chosen explicitly (``PEYTO_CONSOLE_AUTH`` has no default).
 """
 
 from __future__ import annotations
@@ -91,16 +92,23 @@ class Principal:
 
 
 def auth_mode_from_env(env: Mapping[str, str]) -> AuthMode:
-    """Read ``PEYTO_CONSOLE_AUTH`` (``none`` by default).
+    """Read ``PEYTO_CONSOLE_AUTH``, which has no default (the console fails closed).
+
+    ``none`` is accepted but serves everything to anyone who can reach the port: dev only.
 
     Raises:
-        ValueError: If the value is not a known mode.
+        ValueError: If the variable is unset or empty, or is not a known mode.
     """
-    raw = env.get(AUTH_ENV, "").strip().lower() or AuthMode.NONE.value
+    raw = env.get(AUTH_ENV, "").strip().lower()
+    allowed = ", ".join(m.value for m in AuthMode)
+    if not raw:
+        raise ValueError(
+            f"{AUTH_ENV} is not set; choose one of {allowed} "
+            f"('{AuthMode.NONE.value}' serves every page to anyone: local development only)"
+        )
     try:
         return AuthMode(raw)
     except ValueError:
-        allowed = ", ".join(m.value for m in AuthMode)
         raise ValueError(f"{AUTH_ENV} must be one of {allowed}, got {raw!r}") from None
 
 

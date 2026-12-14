@@ -930,9 +930,11 @@ key you hold, hash it without a trailing newline: `printf %s "$KEY" | sha256sum`
 default `PEYTO_API_DSN`) ends a key. `ID` is the sha256 hex or a prefix of at least 8 digits; an
 unknown or ambiguous prefix and a key that already ended exit 2. Without `--grace` or `--at` the
 key is revoked at once (`revoked_at`); with one it keeps working until then (`expires_at`; an
-earlier end it already had is never moved later). The API answers 401 for it at once, but `serve`
-caches a key's principal for up to `PRINCIPAL_TTL_S` (30 seconds), so it can keep accepting a
-revoked key for that long. The row stays, and `core.api_key_events` records the action,
+earlier end it already had is never moved later). The API answers 401 for it at once. `serve`
+caches a key's principal (`PRINCIPAL_TTL_S`, 5 seconds), but every revoke, timed end, rotation and
+bootstrap supersede sends a Postgres notification on `peyto_api_keys` and each serve replica evicts
+the key at once (within about a second); the 5 seconds only cover a notification that was missed
+while the replica's listener connection was down (it clears its cache when it reconnects). The row stays, and `core.api_key_events` records the action,
 the key's sha256 and principal, the actor (`cli:<user>`, or `api:<principal>` for `DELETE /v1/keys/ID`) and the
 time. `revoke-key` refuses to end an admin key when no other admin key would stay active: another
 admin key counts only if it never ends, or ends later and has no end set by a revoke or a
@@ -946,6 +948,19 @@ running the same secret again does nothing apart from marking it. Keys of other 
 are untouched. Keys bootstrapped before this feature carry no mark: run `bootstrap-key` once with
 the current secrets before the first `init --force`, which marks them (registering the same secret
 again marks it), or end them by hand with `list-keys` and `revoke-key --grace`.
+
+A bootstrap key has no expiry of its own (`list-keys` shows `ends=-` and the `bootstrap` flag), so
+its secret is as long-lived as the file or secret-store entry that holds it. A default lifetime
+would lock the platform out when it ran out, because the same secret cannot be registered again
+once it has expired. Treat it as a bootstrap credential: after the first sign-in, create named
+keys (`create-key` or `POST /v1/keys`, with `--expires-in` where it fits), hand the humans SSO, and
+rotate the bootstrap secret on a schedule as described next. The API refuses a key that is not
+`pk_` plus 64 lowercase hex digits, so a weak or short bootstrap value is rejected at registration.
+
+Request bodies to the API are limited to `PEYTO_API_MAX_BODY_BYTES` (default 1048576, 413 above
+it) and the interactive docs can be switched off with `PEYTO_API_DOCS=off` (default `on`; hides
+`/docs`, `/redoc` and `/openapi.json`). Set the Caddy and load balancer limits at or below the same
+size.
 
 Rotation with the compose overlay: `peyto-secrets init --force`, run the `bootstrap-key` one-shot
 again, restart `scheduler` and any client of the admin key, then (optionally, to end the old keys

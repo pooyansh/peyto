@@ -203,11 +203,10 @@ class ARRecursive(RecursiveForecaster):
     @classmethod
     def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
         """Restore parameters and coefficients written by :meth:`save`."""
-        path = Path(directory)
         params = ARRecursiveParams.model_validate_json(
-            (path / manifest.files["params"]).read_text("utf-8")
+            manifest.file_path(directory, "params").read_text("utf-8")
         )
-        state = json.loads((path / manifest.files["coefficients"]).read_text("utf-8"))
+        state = json.loads(manifest.file_path(directory, "coefficients").read_text("utf-8"))
         model = cls(params)
         coef = np.asarray(state["coef"], dtype=np.float64)
         if coef.shape != (params.lags,):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -41,6 +42,7 @@ from peyto.console.alb import (
     HEADER as ALB_HEADER,
 )
 from peyto.console.auth import (
+    AUTH_ENV,
     PROXY_SECRET_ENV,
     AuthMode,
     AuthRejectedError,
@@ -56,6 +58,17 @@ from peyto.timegrid import GridError, parse_duration, validate_tz
 __all__ = ["connection_kwargs", "create_app", "main"]
 
 DSN_ENV = "PEYTO_CONSOLE_DSN"
+_LOG = logging.getLogger(__name__)
+# The pages are server-rendered with one inline <style> block and no script, image or font.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8002
 HEALTHZ_PATH = "/healthz"
@@ -200,7 +213,7 @@ def create_app(
     Args:
         dsn: Postgres DSN; falls back to ``PEYTO_CONSOLE_DSN``; None means no database.
         auth_mode: ``proxy`` trusts the oauth2-proxy headers and requires a role; ``none``
-            ignores them. Falls back to ``PEYTO_CONSOLE_AUTH`` (default ``none``).
+            ignores them. Falls back to ``PEYTO_CONSOLE_AUTH``, which has no default.
         role_groups: Group names that grant each role; falls back to the
             ``PEYTO_CONSOLE_*_GROUPS`` variables.
         proxy_secret: The secret the proxy sends in ``X-Peyto-Proxy-Secret``; required in proxy
@@ -210,7 +223,8 @@ def create_app(
             from ``PEYTO_CONSOLE_ALB_ARN`` and ``PEYTO_CONSOLE_ALB_REGION`` when not given.
 
     Raises:
-        ValueError: If the auth environment variables hold invalid values, proxy mode has
+        ValueError: If ``PEYTO_CONSOLE_AUTH`` is unset (and ``auth_mode`` not given), the auth
+            environment variables hold invalid values, proxy mode has
             no proxy secret, or alb mode has no load balancer ARN and region.
     """
     app = FastAPI(title="peyto console", docs_url=None, redoc_url=None, openapi_url=None)
@@ -219,6 +233,12 @@ def create_app(
     mode = auth_mode if auth_mode is not None else auth_mode_from_env(os.environ)
     groups_map = role_groups if role_groups is not None else RoleGroups.from_env(os.environ)
     secret = (proxy_secret if proxy_secret is not None else os.environ.get(PROXY_SECRET_ENV)) or ""
+    if mode is AuthMode.NONE:
+        _LOG.warning(
+            "%s=none: the console shows every page to anyone who can reach it; "
+            "use it for local development only",
+            AUTH_ENV,
+        )
     if mode is AuthMode.PROXY and not secret:
         raise ValueError(
             f"{PROXY_SECRET_ENV} (or {PROXY_SECRET_ENV}_FILE) is required in proxy mode"
@@ -276,6 +296,15 @@ def create_app(
 
     if mode is not AuthMode.NONE:  # in the default mode the headers are never read
         app.middleware("http")(sign_in)
+
+    @app.middleware("http")  # added last, so it wraps sign-in: refusals carry the headers too
+    async def security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
 
     def render(
         request: Request,

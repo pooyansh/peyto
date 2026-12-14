@@ -78,14 +78,25 @@ def revoke_key(
     caller: Principal = Depends(require_role(ADMIN)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> Response:
-    """Revoke a key by the hex sha256 of its plaintext; 404 if unknown or already revoked."""
+    """Revoke a key now, by the hex sha256 of its plaintext.
+
+    Goes through ``core.revoke_api_key_at``, so revoking the last active admin key is refused
+    (409). 404 if the key is unknown or already ended.
+    """
     if not _KEY_ID.fullmatch(key_sha256_hex):
         raise HTTPException(status_code=422, detail="key id must be 64 hex characters")
-    digest = bytes.fromhex(key_sha256_hex)
-    row = conn.execute(
-        "SELECT core.revoke_api_key(%s, %s)", (digest, f"api:{caller.name}")
-    ).fetchone()
-    conn.commit()
-    if row is None or not row[0]:
-        raise HTTPException(status_code=404, detail="unknown or already revoked key")
+    try:
+        conn.execute(
+            "SELECT core.revoke_api_key_at(%s, NULL, NULL, %s, false)",
+            (key_sha256_hex.lower(), f"api:{caller.name}"),
+        )
+        conn.commit()
+    except (psycopg.errors.NoDataFound, psycopg.errors.ObjectNotInPrerequisiteState) as exc:
+        conn.rollback()
+        raise HTTPException(status_code=404, detail="unknown or already revoked key") from exc
+    except psycopg.errors.RestrictViolation as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=409, detail="refusing to revoke the last active admin key"
+        ) from exc
     return Response(status_code=204)

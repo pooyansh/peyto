@@ -16,7 +16,7 @@ from typing import Any
 
 import psycopg
 
-from peyto.api.deps import connect, hash_key
+from peyto.api.deps import KEY_FORMAT, connect, hash_key, valid_key
 from peyto.timegrid import parse_duration
 
 __all__ = [
@@ -37,12 +37,6 @@ GRACE_ENV = "PEYTO_BOOTSTRAP_GRACE"
 DEFAULT_BOOTSTRAP_GRACE = "24h"
 KEY_ID_FORMAT = re.compile(r"[0-9a-f]{8,64}")
 KEY_ID_SHOWN = 12
-KEY_FORMAT = re.compile(r"pk_[0-9a-f]{64}")  # what core.create_api_key issues
-
-
-def valid_key(key: str) -> bool:
-    """True when ``key`` has the shape of an issued key: ``pk_`` plus 64 lowercase hex digits."""
-    return KEY_FORMAT.fullmatch(key) is not None
 
 
 def _fail(message: str) -> SystemExit:
