@@ -348,3 +348,44 @@ def get_manifest(
     if row is None:
         raise HTTPException(status_code=404, detail=f"run {run_id} not found")
     return RunManifest(**row)
+
+
+class RunMetrics(BaseModel):
+    """Backtest scorecard of one run: aggregate metrics of the attempt, and the champion's."""
+
+    run_id: UUID
+    job_id: UUID
+    attempt: int
+    spec: str
+    spec_version: int
+    model_version: int | None
+    origins: list[datetime]
+    metrics: dict[str, Any]
+    champion_version: int | None
+    champion_metrics: dict[str, Any] | None
+    created_at: datetime
+
+
+@router.get("/runs/{run_id}/metrics", response_model=RunMetrics)
+def get_run_metrics(
+    run_id: UUID,
+    _: Principal = Depends(require_role(VIEWER)),
+    conn: psycopg.Connection[Any] = Depends(get_conn),
+) -> RunMetrics:
+    """Backtest metrics of one run (404 if the run is unknown or is not a backtest)."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT job_id, attempt FROM core.runs WHERE id = %s", (run_id,))
+        run = cur.fetchone()
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"run {run_id} not found")
+        cur.execute(
+            "SELECT job_id, attempt, spec, spec_version, model_version, origins, metrics,"
+            " champion_version, champion_metrics, created_at FROM forecast.backtests"
+            " WHERE job_id = %s AND attempt = %s",
+            (run["job_id"], run["attempt"]),
+        )
+        row = cur.fetchone()
+    conn.rollback()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"run {run_id} has no backtest metrics")
+    return RunMetrics(run_id=run_id, **row)

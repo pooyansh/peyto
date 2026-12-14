@@ -18,7 +18,7 @@ AccuracyBy = Literal["h", "origin", "model_version"]
 # rows, so that grain aggregates the cells directly, with the same latest-as_of rule.
 _SUMMARY_SQL = (
     "SELECT model_version, h, origin, n, wape, mae, bias FROM monitoring.accuracy_summary"
-    " WHERE spec = %s AND grain = %s ORDER BY {order}{limit}"
+    " WHERE spec = %s AND grain = %s{after} ORDER BY {order}{limit}"
 )
 _BY_VERSION_SQL = """
 WITH latest AS (
@@ -28,9 +28,15 @@ WITH latest AS (
 )
 SELECT model_version, NULL::int AS h, NULL::timestamptz AS origin, count(*) AS n,
        sum(abs_err) / NULLIF(sum(abs(y)), 0) AS wape, avg(abs_err) AS mae, avg(yhat - y) AS bias
-  FROM latest GROUP BY model_version ORDER BY model_version
+  FROM latest GROUP BY model_version{after} ORDER BY model_version{limit}
 """
 _ORDER = {"h": "model_version, h", "origin": "model_version, origin"}
+# Keyset predicate resuming after the last row of a page, in the default (ascending) order.
+_AFTER = {
+    "h": " AND (model_version, h) > (%s, %s)",
+    "origin": " AND (model_version, origin) > (%s, %s::timestamptz)",
+    "model_version": " HAVING model_version > %s",
+}
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ def accuracy_rows(
     *,
     limit: int | None = None,
     newest_first: bool = False,
+    after: tuple[Any, ...] | None = None,
 ) -> list[AccuracyRow]:
     """Accuracy of ``spec``'s scored forecasts by horizon, origin or model version.
 
@@ -66,16 +73,22 @@ def accuracy_rows(
         by: The grouping.
         limit: At most this many rows (``h`` and ``origin`` groupings).
         newest_first: Order the ``origin`` grouping by origin descending instead of ascending.
+        after: Keyset of the last row of the previous page: ``(model_version, h)``,
+            ``(model_version, origin)`` or ``(model_version,)`` by grouping. Only valid with the
+            default (ascending) order.
     """
-    params: tuple[Any, ...]
+    suffix = "" if limit is None else f" LIMIT {int(limit)}"
+    cond = "" if after is None else _AFTER[by]
+    extra: tuple[Any, ...] = () if after is None else after
     if by == "model_version":
-        sql, params = _BY_VERSION_SQL, (spec,)
+        sql = _BY_VERSION_SQL.format(after=cond, limit=suffix)
+        params: tuple[Any, ...] = (spec, *extra)
     else:
         order = _ORDER[by]
-        if by == "origin":
-            order = "origin DESC, model_version" if newest_first else order
-        suffix = "" if limit is None else f" LIMIT {int(limit)}"
-        sql, params = _SUMMARY_SQL.format(order=order, limit=suffix), (spec, by)
+        if by == "origin" and newest_first:
+            order = "origin DESC, model_version"
+        sql = _SUMMARY_SQL.format(order=order, limit=suffix, after=cond)
+        params = (spec, by, *extra)
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(sql, params)
         return [AccuracyRow(**row) for row in cur.fetchall()]
