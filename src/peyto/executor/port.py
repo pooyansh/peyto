@@ -26,7 +26,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_PROFILE",
+    "LAUNCH_ID_PATTERN",
     "PROFILE_NAME_PATTERN",
+    "RUN_KEY_PATTERN",
     "WALL_GRACE_SECONDS",
     "Detached",
     "Executor",
@@ -34,6 +36,7 @@ __all__ = [
     "ExecutorUnavailable",
     "ImageRef",
     "ImageUnavailable",
+    "InvalidRunHandle",
     "LaunchSpec",
     "PreparedRun",
     "ResourceProfile",
@@ -42,11 +45,16 @@ __all__ = [
     "RunOutcome",
     "RunStatus",
     "RunTimedOut",
+    "check_run_ids",
     "wait_for",
 ]
 
 PROFILE_NAME_PATTERN = r"^[a-z][a-z0-9-]{0,31}$"  # also what ``model.compute`` accepts
 WALL_GRACE_SECONDS = 60  # past the runner's own wall time, the executor kills
+RUN_KEY_PATTERN = r"^[0-9a-f]{32}$"  # compute_run_key: sha256 truncated to 32 hex characters
+LAUNCH_ID_PATTERN = r"^[0-9a-f]{16}$"  # new_launch_id: 8 random bytes in hex
+_RUN_KEY = re.compile(r"[0-9a-f]{32}")
+_LAUNCH_ID = re.compile(r"[0-9a-f]{16}")
 DEFAULT_WALL_SECONDS = 21600
 DEFAULT_DISK_GIB = 21
 _DIGEST = re.compile(r"^(?P<name>[^@\s]+)@sha256:(?P<digest>[0-9a-f]{64})$")
@@ -56,6 +64,22 @@ _POLL_SECONDS = 5.0
 
 class ExecutorError(Exception):
     """Base class of executor failures."""
+
+
+class InvalidRunHandle(ExecutorError, ValueError):
+    """A run handle (from the database, a container label or the launcher) is not well formed.
+
+    The run key and launch id become directory names that may be deleted, so only the exact
+    formats the platform generates are accepted.
+    """
+
+
+def check_run_ids(run_key: str, launch_id: str) -> None:
+    """Raise :class:`InvalidRunHandle` unless both ids have the format the platform generates."""
+    if not isinstance(run_key, str) or not _RUN_KEY.fullmatch(run_key):
+        raise InvalidRunHandle(f"malformed run key {str(run_key)[:40]!r}")
+    if not isinstance(launch_id, str) or not _LAUNCH_ID.fullmatch(launch_id):
+        raise InvalidRunHandle(f"malformed launch id {str(launch_id)[:40]!r}")
 
 
 class RunFailed(ExecutorError):
@@ -156,6 +180,9 @@ class RunHandle:
     started_at: datetime
     queue: str | None = None
 
+    def __post_init__(self) -> None:
+        check_run_ids(self.run_key, self.launch_id)
+
     def to_json(self) -> dict[str, Any]:
         """The handle as JSON-ready data."""
         return {
@@ -172,7 +199,11 @@ class RunHandle:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> RunHandle:
-        """Rebuild a handle written by :meth:`to_json`."""
+        """Rebuild a handle written by :meth:`to_json`.
+
+        Raises:
+            InvalidRunHandle: If the run key or the launch id is not in the platform's format.
+        """
         return cls(
             kind=data["kind"],
             role=data["role"],

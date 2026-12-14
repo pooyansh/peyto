@@ -33,6 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from peyto.config.secrets import resolve_or_exit
 from peyto.executor.docker import DockerExecutor, EngineTooOld, LaunchSpec, volume
 from peyto.executor.port import (
+    LAUNCH_ID_PATTERN,
+    RUN_KEY_PATTERN,
     ExecutorUnavailable,
     ImageRef,
     ImageUnavailable,
@@ -58,8 +60,6 @@ QUEUES = ("experiment", "inference", "monitoring")
 KILL_WORKERS = 4
 EXIT_BAD_CONFIG = 2
 DEFAULT_PORT = 8090
-RUN_KEY_PATTERN = r"^[0-9a-f]{32}$"
-LAUNCH_ID_PATTERN = r"^[0-9a-f]{16}$"
 _PLACEHOLDER_DIGEST = "0" * 64
 MAX_REUSE = 32
 
@@ -284,6 +284,35 @@ def _kill(backend: LauncherBackend, handle: RunHandle, reason: str) -> None:
         log.exception("kill of run %s failed", handle.run_key)
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+INTERNAL_NETWORK_ENV = "PEYTO_LAUNCHER_INSECURE_NETWORK"
+
+
+def insecure_bind_problem(
+    settings: LauncherSettings, host: str, env: Mapping[str, str]
+) -> str | None:
+    """Why an unauthenticated launcher may not listen on ``host``, or ``None`` if it may.
+
+    Without a token every caller on the network can start containers, so the dev mode needs a
+    loopback bind or an explicit statement (``PEYTO_LAUNCHER_INSECURE_NETWORK=internal``) that
+    the network the launcher listens on is an internal one that only trusted callers join.
+    """
+    if settings.token is not None or not settings.insecure_dev:
+        return None
+    if host in LOOPBACK_HOSTS or env.get(INTERNAL_NETWORK_ENV) == "internal":
+        return None
+    return (
+        f"PEYTO_LAUNCHER_INSECURE_DEV=1 without a token on {host}: bind 127.0.0.1, set "
+        f"PEYTO_LAUNCHER_TOKEN, or set {INTERNAL_NETWORK_ENV}=internal if the network is internal"
+    )
+
+
+_SOCKET_HINT = (
+    "\n  If the Docker socket is not readable, set DOCKER_GID to its group id"
+    " (stat -c %g /var/run/docker.sock; Docker Desktop: DOCKER_GID=0 in .env)."
+)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="peyto-launcher", description=__doc__)
     parser.add_argument("--host", default=os.environ.get("PEYTO_LAUNCHER_HOST", "127.0.0.1"))
@@ -307,7 +336,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             spawn=lambda task: task(),
         )
     except (ValueError, EngineTooOld, ExecutorUnavailable) as exc:
-        print(f"peyto-launcher: bad config: {exc}", file=sys.stderr)
+        hint = _SOCKET_HINT if isinstance(exc, ExecutorUnavailable) else ""
+        print(f"peyto-launcher: bad config: {exc}{hint}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    problem = insecure_bind_problem(settings, args.host, os.environ)
+    if problem is not None:
+        print(f"peyto-launcher: {problem}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     if settings.insecure_dev and settings.token is None:
         log.warning("PEYTO_LAUNCHER_INSECURE_DEV=1: the launcher accepts unauthenticated requests")

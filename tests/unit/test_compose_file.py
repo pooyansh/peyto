@@ -356,6 +356,16 @@ def test_only_the_launcher_has_the_docker_socket(services: dict[str, dict[str, A
     assert launcher["user"].startswith("10001:")
 
 
+def test_the_launcher_is_hardened(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    launcher = services["model-launcher"]
+    assert launcher["read_only"] is True
+    assert launcher["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in launcher["security_opt"]
+    assert "/tmp" in " ".join(launcher["tmpfs"])
+
+
 def test_workers_share_the_runs_volume_and_the_launcher_network_is_internal(
     services: dict[str, dict[str, Any]],
 ) -> None:

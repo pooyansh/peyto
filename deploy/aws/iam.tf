@@ -13,12 +13,31 @@ locals {
     for k, u in local.units : k => "${substr("${var.name}-${k}", 0, 26)}-${substr(sha1(k), 0, 4)}"
   }
   # jsonencode, not a data source: a mocked data source returns no valid JSON.
-  ecs_tasks_trust = jsonencode({
+  # Confused-deputy guard on both documents. The execution role is assumed by the ECS agent when
+  # it starts a task, the task role by the task itself; only the task role also names the ARN
+  # (the agent's source ARN is not one that is verified here, so the execution roles keep the
+  # account condition alone). Both conditions need the live verification of docs/deploy-aws.md.
+  ecs_tasks_trust_execution = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Action    = "sts:AssumeRole"
       Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+      }
+    }]
+  })
+  ecs_tasks_trust_task = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        ArnLike      = { "aws:SourceArn" = "arn:aws:ecs:${var.region}:${data.aws_caller_identity.current.account_id}:*" }
+      }
     }]
   })
 }
@@ -26,7 +45,7 @@ locals {
 resource "aws_iam_role" "execution" {
   for_each           = local.units
   name_prefix        = "${local.iam_prefix[each.key]}-x-"
-  assume_role_policy = local.ecs_tasks_trust
+  assume_role_policy = local.ecs_tasks_trust_execution
 }
 
 resource "aws_iam_role_policy_attachment" "execution" {
@@ -55,7 +74,7 @@ resource "aws_iam_role_policy" "secrets" {
 resource "aws_iam_role" "task" {
   for_each           = local.units
   name_prefix        = "${local.iam_prefix[each.key]}-t-"
-  assume_role_policy = local.ecs_tasks_trust
+  assume_role_policy = local.ecs_tasks_trust_task
 }
 
 resource "aws_iam_role_policy" "artifacts" {

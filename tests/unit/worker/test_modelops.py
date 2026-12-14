@@ -1118,3 +1118,41 @@ def test_the_pin_survives_a_preemption_before_the_first_run(
         lambda c, lz: [_previous(2, None, "FAILED"), _previous(1, pinned)],
     )
     assert modelops.inputs_as_of(ctx, MagicMock(), Lease(_lease(3).job, "w1", 3, T2)) == T2
+
+
+def _manifest_entry(run_dir: Path, launch_id: str = "0123456789abcdef") -> dict[str, Any]:
+    return {
+        "kind": "launcher", "role": "train", "ref": "r", "run_dir": str(run_dir),
+        "launch_id": launch_id, "image": None, "started_at": T0.isoformat(),
+        "adopted_from": None,
+    }  # fmt: skip
+
+
+def test_takeover_never_deletes_a_run_dir_outside_the_runs_root(tmp_path: Path) -> None:
+    old_key = "d" * 32
+    victim = tmp_path / "elsewhere" / old_key
+    victim.mkdir(parents=True)
+    (victim / "keep.txt").write_text("precious")
+    block = {"runs": {old_key: _manifest_entry(victim)}}
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    modelops._takeover(
+        ScriptedExecutor(), [_previous(1, block)], "e" * 32, "train", "experiment", runs_root
+    )
+    assert (victim / "keep.txt").read_text() == "precious"
+
+
+def test_takeover_skips_a_manifest_entry_with_a_malformed_launch_id(tmp_path: Path) -> None:
+    old_key = "d" * 32
+    executor = ScriptedExecutor()
+    block = {"runs": {old_key: _manifest_entry(tmp_path / old_key, launch_id="../../x")}}
+    modelops._takeover(executor, [_previous(1, block)], "e" * 32, "train", "experiment", tmp_path)
+    assert executor.kills == [] and executor.cleanups == []
+
+
+def test_reusable_ignores_a_malformed_launch_id_in_the_manifest(tmp_path: Path) -> None:
+    key = "d" * 32
+    (tmp_path / "launches").mkdir()
+    (tmp_path / "launches" / "..").mkdir(exist_ok=True)
+    block = {"runs": {key: _manifest_entry(tmp_path, launch_id="../..")}}
+    assert modelops._reusable([_previous(1, block)], key, tmp_path) == ()

@@ -14,12 +14,48 @@ unknown major exits with code 2.
 | Executor | Setting | What it does |
 |---|---|---|
 | in-process | `PEYTO_EXECUTOR=inprocess` (default) | Calls the plugin inside the worker. Nothing is written to disk, and a plugin's own exception reaches the handler unchanged. |
-| subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child gets only `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, never the worker's connection strings. |
+| subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child's environment is cut to `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, so a plugin does not receive the worker's connection strings by accident. This is not a security boundary (see below). |
+
+**The subprocess executor is not a security boundary.** The child runs under the same user, in the
+same container and on the same network as the worker. Anything the worker can read, a plugin can
+read too: the worker's environment through `/proc/<pid>/environ` (secrets read from `*_FILE` are
+loaded into it), the files under `/run/secrets` (mode 0644 by design), and the database and
+MLflow endpoints. Use it for plugins that you wrote or reviewed. For third-party or untrusted
+plugins run `PEYTO_EXECUTOR=docker` or `ecs`: the model runs in its own container with no
+network, no secrets, a read-only root filesystem, dropped capabilities and only its run directory
+mounted.
 
 Run directories live under `PEYTO_RUNS_DIR` (default `<PEYTO_WORKDIR>/runs`). Outputs larger
 than `PEYTO_RUN_MAX_OUTPUT_MB` (default 512) are refused. A container placement on a worker whose
 executor is `inprocess` or `subprocess` fails the job with "needs model image X; this worker has
 no container executor (PEYTO_EXECUTOR)".
+
+## Disk limits
+
+A launch writes only to `out/` of its run directory, which lives on the shared runs volume
+(compose: the `peyto-runs` volume; AWS: EFS). What bounds it:
+
+- **Artifact budget.** `read_outcome` walks `out/` before it trusts anything. Files of
+  `out/artifact/` count against `PEYTO_RUN_MAX_ARTIFACT_MB` (default 4096) and
+  `PEYTO_RUN_MAX_ARTIFACT_FILES` (default 10000); going over fails the run permanently with
+  "model output invalid: artifact is too large" (or "too many files"). Forecast and fold files keep
+  their own `PEYTO_RUN_MAX_OUTPUT_MB` cap.
+- **Entry budget.** The whole of `out/` may hold at most `PEYTO_RUN_MAX_OUTPUT_ENTRIES` files and
+  directories (default 20000) nested at most 16 levels deep; the walk stops as soon as one is
+  exceeded and the output is invalid.
+- **Profile `disk_gib`, ECS.** Sets the task's Fargate ephemeral storage, 21 GiB at least; a
+  profile above Fargate's 200 GiB fails the launch with a permanent error.
+- **Profile `disk_gib`, Docker.** Not enforced by default. The model container's root filesystem is
+  read-only and `/tmp` is a size-limited tmpfs, so the limit would only cover Docker's container
+  layer, never `out/`. On a host with overlay2 on XFS mounted with `pquota`, set
+  `PEYTO_DOCKER_STORAGE_OPT=on` on the launcher (or on workers that start containers) to pass
+  `storage_opt size=<disk_gib>G`; the daemon refuses the container on other storage drivers.
+  Without it the executor logs once at start that `disk_gib` is not enforced.
+
+The budget is checked after a launch ends, so a model can still write up to the free space of the
+runs volume while it runs. The volume (and EFS, which grows without a hard limit) is bounded only
+by the wall-time of the profile and by monitoring it; put the Docker runs volume on its own
+filesystem if the host also runs Postgres or object storage.
 
 ## Where a model runs
 

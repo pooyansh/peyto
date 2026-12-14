@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,9 @@ from fakes import make_request
 from peyto.executor.port import ExecutorUnavailable, RunFailed, RunStatus
 from peyto.executor.rundir import (
     materialize,
+    max_artifact_bytes,
+    max_artifact_files,
+    max_output_entries,
     new_launch_id,
     out_dir,
     read_outcome,
@@ -217,3 +223,160 @@ def test_predict_accepts_the_quantiles_the_plugin_answered_with(
     assert forecast is not None
     assert forecast.quantiles == (0.1, 0.5, 0.9, 0.99)
     assert forecast.table.column_names[-4:] == ["q10", "q50", "q90", "q99"]
+
+
+_HANG_GUARD_SECONDS = 5.0
+
+
+def _fails_fast(call: Callable[[], object], fifo: Path) -> BaseException:
+    """Run ``call`` in a thread; a hang is released and reported as a test failure."""
+    caught: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            call()
+        except BaseException as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(_HANG_GUARD_SECONDS)
+    if thread.is_alive():
+        release = os.open(fifo, os.O_RDWR)  # unblocks the reader so the thread can end
+        os.close(release)
+        thread.join(_HANG_GUARD_SECONDS)
+        pytest.fail(f"read_outcome blocked on the FIFO {fifo.name}")
+    assert caught, "expected a failure"
+    return caught[0]
+
+
+def _replace_with_fifo(path: Path) -> None:
+    path.unlink()
+    os.mkfifo(path)
+
+
+def test_read_outcome_refuses_fifo_result(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    result = out_dir(directory, LAUNCH) / "result.json"
+    _replace_with_fifo(result)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), result)
+    assert isinstance(error, RunFailed) and "not a regular file" in str(error)
+
+
+def test_read_outcome_refuses_fifo_in_the_artifact(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    fifo = out_dir(directory, LAUNCH) / "artifact" / "pipe"
+    os.mkfifo(fifo)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), fifo)
+    assert isinstance(error, RunFailed) and "not a regular file" in str(error)
+
+
+def test_read_outcome_refuses_fifo_fold_file(tmp_path: Path) -> None:
+    inputs = make_inputs(n_series=2, n_periods=40)
+    directory = _prepare(tmp_path, "folds", folds=_folds(inputs))
+    _run(directory)
+    fold = next((out_dir(directory, LAUNCH) / "folds").glob("*.arrow"))
+    _replace_with_fifo(fold)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), fold)
+    assert isinstance(error, RunFailed)
+
+
+def test_read_outcome_refuses_a_socket_in_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    directory = _prepare(tmp_path)
+    _run(directory)
+    out = out_dir(directory, LAUNCH)
+    with socket.socket(socket.AF_UNIX) as sock:
+        monkeypatch.chdir(out / "artifact")  # a short relative name: AF_UNIX paths are short
+        sock.bind("s")
+        with pytest.raises(RunFailed, match="not a regular file"):
+            read_outcome(directory, LAUNCH, OK)
+
+
+def test_read_outcome_refuses_an_artifact_over_the_byte_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    (out_dir(directory, LAUNCH) / "artifact" / "big.bin").write_bytes(b"x" * 4096)
+    with pytest.raises(RunFailed, match="artifact is too large") as raised:
+        read_outcome(directory, LAUNCH, OK, max_artifact_bytes=1024)
+    assert raised.value.category == "output"
+
+
+def test_read_outcome_refuses_an_artifact_over_the_file_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    artifact = out_dir(directory, LAUNCH) / "artifact"
+    for index in range(10):
+        (artifact / f"f{index}").write_text("x")
+    with pytest.raises(RunFailed, match="too many files"):
+        read_outcome(directory, LAUNCH, OK, max_artifact_files=5)
+
+
+def test_read_outcome_accepts_an_artifact_within_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    outcome = read_outcome(directory, LAUNCH, OK, max_artifact_bytes=1 << 20, max_artifact_files=50)
+    assert outcome.artifact is not None
+
+
+def test_artifact_budgets_come_from_the_environment() -> None:
+    assert max_artifact_bytes({"PEYTO_RUN_MAX_ARTIFACT_MB": "3"}) == 3 << 20
+    assert max_artifact_files({"PEYTO_RUN_MAX_ARTIFACT_FILES": "7"}) == 7
+    assert max_output_entries({"PEYTO_RUN_MAX_OUTPUT_ENTRIES": "9"}) == 9
+    assert max_artifact_bytes({}) > 0 and max_artifact_files({}) > 0
+
+
+def test_read_outcome_refuses_a_flood_of_entries_outside_the_artifact(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    junk = out_dir(directory, LAUNCH) / "junk"
+    junk.mkdir()
+    for index in range(30):
+        (junk / f"d{index}").mkdir()
+        (junk / f"f{index}").write_text("")
+    with pytest.raises(RunFailed, match="too many entries") as raised:
+        read_outcome(directory, LAUNCH, OK, max_entries=40)
+    assert raised.value.category == "output"
+
+
+def test_read_outcome_refuses_deeply_nested_output(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    deep = out_dir(directory, LAUNCH) / "junk"
+    for _ in range(20):
+        deep = deep / "d"
+    deep.mkdir(parents=True)
+    with pytest.raises(RunFailed, match="nested too deeply"):
+        read_outcome(directory, LAUNCH, OK)
+
+
+def test_read_outcome_reports_an_unreadable_directory_as_invalid_output(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    locked = out_dir(directory, LAUNCH) / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("permissions are not enforced (running as root)")
+        with pytest.raises(RunFailed, match="cannot be inspected") as raised:
+            read_outcome(directory, LAUNCH, OK)
+        assert raised.value.category == "output"
+    finally:
+        locked.chmod(0o700)
+
+
+def test_read_outcome_reports_an_out_that_is_a_file_as_invalid_output(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    out = out_dir(directory, LAUNCH)
+    for child in sorted(out.rglob("*"), reverse=True):
+        child.rmdir() if child.is_dir() else child.unlink()
+    out.rmdir()
+    out.write_text("not a directory")
+    with pytest.raises(RunFailed, match="cannot be inspected"):
+        read_outcome(directory, LAUNCH, OK)

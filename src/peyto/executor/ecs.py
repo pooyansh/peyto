@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import re
-import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -42,8 +41,8 @@ from peyto.executor.port import (
 from peyto.executor.rundir import (
     OOM_EXIT_CODE,
     SIGTERM_EXIT_CODE,
-    launch_dir,
     read_outcome,
+    remove_launch_dir,
 )
 
 __all__ = [
@@ -67,6 +66,7 @@ AP_POLLS = 5  # looks at a new access point before giving up (ExecutorUnavailabl
 AP_POLL_SECONDS = 2.0
 DESCRIBE_BATCH = 100  # DescribeTasks takes up to 100 tasks
 DEFAULT_DISK_GIB = 21
+MAX_EPHEMERAL_GIB = 200  # the Fargate ceiling
 # Fargate: task cpu units -> (smallest, largest) memory in MiB; memory moves in 1 GiB steps
 # (a 256-unit task also takes 512 MiB). deploy/config.py keeps the same table (a test checks).
 FARGATE_MEMORY: dict[int, tuple[int, int]] = {
@@ -318,6 +318,21 @@ def _chunks(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
         yield items[start : start + size]
 
 
+def _ephemeral_gib(disk_gib: int) -> int:
+    """Fargate ephemeral storage for a profile: at least the 21 GiB default.
+
+    Raises:
+        RunFailed: If the profile asks for more than Fargate's 200 GiB (a permanent error).
+    """
+    if disk_gib > MAX_EPHEMERAL_GIB:
+        raise RunFailed(
+            f"profile disk_gib {disk_gib} exceeds the Fargate ephemeral storage limit of "
+            f"{MAX_EPHEMERAL_GIB} GiB",
+            category="config",
+        )
+    return max(disk_gib, DEFAULT_DISK_GIB)
+
+
 class EcsExecutor:
     """Runs model runs as ECS Fargate tasks, one task definition per image digest."""
 
@@ -539,6 +554,7 @@ class EcsExecutor:
         if existing is not None:
             return existing
         units, memory = fargate_size(spec.profile)
+        disk = _ephemeral_gib(spec.profile.disk_gib)
         self._stop_siblings(spec.run_key)
         self.check_image(spec.image)
         started_at = datetime.now(UTC)
@@ -562,7 +578,7 @@ class EcsExecutor:
             overrides={
                 "cpu": str(units),
                 "memory": str(memory),
-                "ephemeralStorage": {"sizeInGiB": max(spec.profile.disk_gib, DEFAULT_DISK_GIB)},
+                "ephemeralStorage": {"sizeInGiB": disk},
                 "containerOverrides": [
                     {
                         "name": CONTAINER_NAME,
@@ -761,7 +777,9 @@ class EcsExecutor:
                 self._stop(handle.ref, "cleanup")
             except RunFailed as exc:  # a task ECS no longer knows is already gone
                 log.info("task of run %s needs no stop: %s", handle.run_key, exc)
-        shutil.rmtree(launch_dir(Path(handle.run_dir), handle.launch_id), ignore_errors=True)
+        remove_launch_dir(
+            handle.run_dir, handle.run_key, handle.launch_id, runs_root=self._s.runs_dir
+        )
 
     def attach(self, data: Mapping[str, Any]) -> RunHandle:
         """Rebuild a persisted handle; ``status`` reports ``gone`` if the task is not there."""

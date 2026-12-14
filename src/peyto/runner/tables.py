@@ -7,7 +7,11 @@ no decode step.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import mmap
+import os
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +31,7 @@ __all__ = [
     "InputTables",
     "fold_fingerprint",
     "input_fingerprint",
+    "open_regular",
     "read_inputs",
     "read_table",
     "read_tables",
@@ -64,16 +69,47 @@ def write_table(path: Path, table: pa.Table) -> None:
         writer.write_table(table)
 
 
+def open_regular(path: Path) -> int:
+    """Open ``path`` read-only and return the descriptor, only if it is a regular file.
+
+    The open never follows a symlink and never blocks (a FIFO with no writer would block a plain
+    ``open``); the type is checked on the descriptor itself, so nothing can be swapped in
+    between the check and the read.
+
+    Raises:
+        ContractError: If ``path`` is a symlink, is not a regular file, or cannot be opened.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ContractError(f"refusing symlink {path.name}") from exc
+        raise ContractError(f"cannot read {path.name}: {exc}") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ContractError(f"refusing {path.name}: not a regular file")
+    return fd
+
+
 def read_table(path: Path) -> pa.Table:
     """Read an Arrow IPC file written by :func:`write_table` (memory-mapped).
 
     Raises:
-        ContractError: If ``path`` is a symlink or is not a readable IPC file.
+        ContractError: If ``path`` is a symlink or other non-regular file, or is not a readable
+            IPC file.
     """
-    _refuse_symlink(path)
+    fd = open_regular(path)
     try:
+        if os.fstat(fd).st_size == 0:
+            raise ContractError(f"cannot read table {path.name}: empty file")
         # Not closed on purpose: uncompressed buffers may still point into the mapping.
-        return ipc.open_file(pa.memory_map(str(path), "r")).read_all()
+        mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"cannot read table {path.name}: {exc}") from exc
+    finally:
+        os.close(fd)
+    try:
+        return ipc.open_file(pa.BufferReader(pa.py_buffer(mapping))).read_all()
     except (pa.ArrowInvalid, OSError) as exc:
         raise ContractError(f"cannot read table {path.name}: {exc}") from exc
 

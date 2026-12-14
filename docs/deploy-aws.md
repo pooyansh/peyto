@@ -217,6 +217,57 @@ Also check whether ECS network condition keys exist by now and can tighten RunTa
 subnets and group, and that a task-level cpu/memory override in RunTask is accepted below the
 registered task size (the definitions are registered at 4 vCPU / 30 GiB).
 
+## Network rules between units
+
+Every service has its own security group, and the one-shots share another. Nothing admits a whole
+group: each ingress rule names one TCP port and one caller.
+
+- The load balancer reaches each routed service (api, serve, console, mlflow) on its port.
+- A service reaches another only when its command or environment names it by its Service
+  Connect address (`http://mlflow:5000`, `--api http://api:8000`). Today that is api, monitor,
+  serve and the workers calling MLflow, and the scheduler calling the API. The console, and a
+  worker calling the API, get no rule.
+- Postgres (5432) admits the services that hold a database secret (a `*_DSN`, the MLflow backend
+  store or the feature store password) and the one-shots; the scheduler has no route to it.
+- NFS (2049) is open to the model workers and the model tasks only. A model task has no ingress.
+
+Every service and one-shot still has HTTPS egress to `0.0.0.0/0` through the NAT gateway (also in
+`endpoints` mode, where only the model tasks lose it): the execution role fetches Secrets Manager
+values on that path, and the console fetches the load balancer's public keys. Closing it needs
+interface endpoints for Secrets Manager, and an answer for the load balancer key endpoint, which
+has none; it is left for later. `run_task_network` uses the one-shot group, and
+`service_security_group_ids` lists the others.
+
+### How a unit gets its rules
+
+The rules follow names, so a unit has to use them:
+
+- A unit reaches Postgres when `master_password` is set, or a secret name ends in `_DSN` or is
+  `FEAST_PG_PW` or `MLFLOW_BACKEND_STORE_URI`, or an environment value holds a `postgresql://` or
+  `postgres://` URL. A unit that gets its connection some other way gets no rule.
+- A unit calls a service when its command or environment contains `//<service>:<port>` (the Service
+  Connect address, for example `http://mlflow:5000`).
+
+There is no per-unit override yet; a unit that needs another route has to follow these names.
+
+### Upgrading a stack that has the shared group
+
+Moving an existing stack from the one shared services group to the per-unit groups replaces the
+group on every service, and the old group's rules go while the new ones are created. In one apply
+the tasks can lose Postgres or east-west connectivity for a while. Either accept a short outage, or
+apply in two steps: first `tofu apply -target` the new groups and their rules
+(`aws_security_group.unit`, `aws_security_group.one_shots`, the `aws_vpc_security_group_*` rules),
+then the rest, so the services move to their new groups once the rules exist. No deployment exists
+yet that needs this.
+
+### Role trust conditions
+
+The task roles trust ECS only with `aws:SourceAccount` and an `aws:SourceArn` of
+`arn:aws:ecs:<region>:<account>:*`; the execution roles (also the model execution role) carry only
+`aws:SourceAccount`, because the source ARN of the agent that assumes them is not verified. Both
+conditions are checked offline only. Verify them in the gated live launch: start a service, a
+one-shot and a model task, and confirm they assume their roles and pull secrets and images.
+
 ## Secrets
 
 The module creates one empty slot per secret under `peyto/<name>/`. `peyto-secrets` fills them

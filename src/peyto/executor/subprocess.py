@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -26,7 +25,7 @@ from peyto.executor.port import (
     RunOutcome,
     RunStatus,
 )
-from peyto.executor.rundir import launch_dir, out_dir, read_outcome
+from peyto.executor.rundir import launch_dir, out_dir, read_outcome, remove_launch_dir
 
 __all__ = ["SubprocessExecutor"]
 
@@ -130,7 +129,7 @@ class SubprocessExecutor:
         if proc is not None:
             proc.poll()
         self._handles.pop(key, None)
-        shutil.rmtree(launch_dir(Path(handle.run_dir), handle.launch_id), ignore_errors=True)
+        remove_launch_dir(handle.run_dir, handle.run_key, handle.launch_id)
 
     def attach(self, data: Mapping[str, Any]) -> RunHandle:
         """Rebuild a handle; the child is found again by its pid or its ``exit_code`` file."""

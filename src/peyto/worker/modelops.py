@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import hashlib
 import logging
+import re
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -29,11 +30,13 @@ from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, Foreca
 from peyto.executor import is_detachable
 from peyto.executor.port import (
     DEFAULT_PROFILE,
+    LAUNCH_ID_PATTERN,
     Detached,
     Executor,
     ExecutorError,
     ExecutorUnavailable,
     ImageRef,
+    InvalidRunHandle,
     PreparedRun,
     ResourceProfile,
     RunFailed,
@@ -76,6 +79,7 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 RUN_KEY_CHARS = 32
+_LAUNCH_ID = re.compile(LAUNCH_ID_PATTERN)
 ENDED_STATES = frozenset({"CANCELLED", "FAILED", "SUCCEEDED", "UPSTREAM_FAILED"})
 DEFAULT_QUANTILES = (0.5,)
 FIT_ROLES = frozenset({"train", "candidate"})  # the roles whose image is the chain's fit image
@@ -368,7 +372,11 @@ def _entry_handle(
     """The handle a block entry describes, or ``None`` if another executor made it."""
     if entry.get("kind") != executor.kind:
         return None
-    return executor.attach({**entry, "run_key": key, "queue": queue})
+    try:
+        return executor.attach({**entry, "run_key": key, "queue": queue})
+    except InvalidRunHandle as exc:  # the manifest names something the platform never made
+        log.warning("ignoring run %r of an earlier attempt: %s", key[:40], exc)
+        return None
 
 
 def _kill_quietly(executor: Executor, handle: RunHandle) -> None:
@@ -397,8 +405,26 @@ def _superseded_keys(runs: Mapping[str, Any], key: str, role: Role) -> list[str]
     return same[: same.index(key)]
 
 
+def _remove_run_dir(handle: RunHandle, runs_root: Path) -> None:
+    """Delete the run directory a handle names, only if it is a run directory under the root."""
+    run = Path(handle.run_dir)
+    if (
+        run.name != handle.run_key
+        or run.is_symlink()
+        or not run.resolve().is_relative_to(runs_root.resolve())
+    ):
+        log.warning("not removing %s: it is not a run directory under %s", run, runs_root)
+        return
+    shutil.rmtree(run, ignore_errors=True)
+
+
 def _takeover(
-    executor: Executor, previous: Sequence[PreviousAttempt], key: str, role: Role, queue: str
+    executor: Executor,
+    previous: Sequence[PreviousAttempt],
+    key: str,
+    role: Role,
+    queue: str,
+    runs_root: Path,
 ) -> None:
     """Kill and clean up earlier runs of the same role that this run replaces."""
     for attempt in previous:
@@ -407,7 +433,7 @@ def _takeover(
             handle = _entry_handle(executor, other, runs[other], queue)
             if handle is not None:
                 _kill_quietly(executor, handle)
-                shutil.rmtree(handle.run_dir, ignore_errors=True)
+                _remove_run_dir(handle, runs_root)
 
 
 @dataclass(frozen=True)
@@ -451,6 +477,9 @@ def _reusable(previous: Sequence[PreviousAttempt], key: str, run_dir: Path) -> t
         entry = (attempt.block or {}).get("runs", {}).get(key)
         if entry is None:
             continue
+        if not _LAUNCH_ID.fullmatch(str(entry.get("launch_id"))):
+            log.warning("ignoring a malformed launch id in the manifest of run %r", key[:40])
+            continue
         relative = f"launches/{entry['launch_id']}/out/folds"
         if (run_dir / relative).is_dir() and relative not in found:
             found.append(relative)
@@ -490,7 +519,7 @@ def _run_files(
         # Only a container that outlives its worker can be adopted: a child process cannot.
         previous = _previous_blocks(conn, lease) if is_detachable(executor.kind) else []
         queue = lease.job.queue
-        _takeover(executor, previous, key, request.role, queue)
+        _takeover(executor, previous, key, request.role, queue, root)
         adopted = _try_adopt(executor, previous, key, queue)
         run_dir = run_dir_for(root, key)
         reuse = () if adopted else _reusable(previous, key, run_dir)
