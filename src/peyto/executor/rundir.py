@@ -50,6 +50,7 @@ __all__ = [
     "max_artifact_bytes",
     "max_artifact_files",
     "max_output_bytes",
+    "max_output_entries",
     "new_launch_id",
     "out_dir",
     "read_outcome",
@@ -63,6 +64,8 @@ __all__ = [
 DEFAULT_MAX_OUTPUT_MB = 512
 DEFAULT_MAX_ARTIFACT_MB = 4096
 DEFAULT_MAX_ARTIFACT_FILES = 10_000
+DEFAULT_MAX_OUTPUT_ENTRIES = 20_000
+MAX_OUTPUT_DEPTH = 16
 OOM_EXIT_CODE = 137
 SIGTERM_EXIT_CODE = 143
 MAX_RESULT_BYTES = 1 << 20
@@ -72,6 +75,7 @@ _FOLD_KEY = re.compile(r"^[0-9a-f]{64}$")
 _MAX_OUTPUT_ENV = "PEYTO_RUN_MAX_OUTPUT_MB"
 _MAX_ARTIFACT_ENV = "PEYTO_RUN_MAX_ARTIFACT_MB"
 _MAX_ARTIFACT_FILES_ENV = "PEYTO_RUN_MAX_ARTIFACT_FILES"
+_MAX_ENTRIES_ENV = "PEYTO_RUN_MAX_OUTPUT_ENTRIES"
 
 
 def max_output_bytes(env: dict[str, str] | None = None) -> int:
@@ -94,6 +98,12 @@ def max_artifact_files(env: dict[str, str] | None = None) -> int:
 
 _default_artifact_bytes = max_artifact_bytes  # read_outcome's parameters shadow the names
 _default_artifact_files = max_artifact_files
+
+
+def max_output_entries(env: dict[str, str] | None = None) -> int:
+    """The cap on files plus directories under ``out/``, from ``PEYTO_RUN_MAX_OUTPUT_ENTRIES``."""
+    source = os.environ if env is None else env
+    return int(source.get(_MAX_ENTRIES_ENV) or DEFAULT_MAX_OUTPUT_ENTRIES)
 
 
 def new_launch_id() -> str:
@@ -238,6 +248,13 @@ class _ArtifactBudget:
 
     bytes_left: int
     files_left: int
+    entries_left: int
+
+    def entry(self, name: Path) -> None:
+        """Count one file or directory anywhere under ``out/``."""
+        self.entries_left -= 1
+        if self.entries_left < 0:
+            raise _invalid(f"too many entries in output (stopped at {name})")
 
     def take(self, size: int) -> None:
         self.bytes_left -= size
@@ -249,11 +266,19 @@ class _ArtifactBudget:
 
 
 def _refuse_unsafe_files(out: Path, budget: _ArtifactBudget) -> None:
+    try:
+        _walk_output(out, budget)
+    except OSError as exc:  # unreadable directory, ``out`` that is not a directory, ...
+        raise _invalid(f"output cannot be inspected: {exc.strerror or exc}") from exc
+
+
+def _walk_output(out: Path, budget: _ArtifactBudget) -> None:
     """Reject anything under ``out`` that is not a regular file or a directory.
 
     A symlink could point at host files; a FIFO, socket or device could block a reader forever.
-    The walk uses ``lstat`` so nothing is followed or opened. Files of ``out/artifact/`` are
-    counted against ``budget``, stopping the walk as soon as it is spent.
+    The walk uses ``lstat`` so nothing is followed or opened. Every entry counts against the
+    entry budget, files of ``out/artifact/`` against the byte and file budgets, and the depth is
+    capped; the walk stops as soon as one is spent.
     """
     try:
         top = os.lstat(out)
@@ -262,16 +287,19 @@ def _refuse_unsafe_files(out: Path, budget: _ArtifactBudget) -> None:
     if stat.S_ISLNK(top.st_mode):
         raise _invalid("out directory is a symlink")
     artifact = out / ARTIFACT_DIR
-    pending = [out]
+    pending = [(out, 0)]
     while pending:
-        directory = pending.pop()
+        directory, depth = pending.pop()
         with os.scandir(directory) as entries:
             for entry in entries:
                 info = entry.stat(follow_symlinks=False)
                 path = Path(entry.path)
                 name = path.relative_to(out)
+                budget.entry(name)
                 if stat.S_ISDIR(info.st_mode):
-                    pending.append(path)
+                    if depth + 1 > MAX_OUTPUT_DEPTH:
+                        raise _invalid(f"{name} in output is nested too deeply")
+                    pending.append((path, depth + 1))
                 elif stat.S_ISLNK(info.st_mode):
                     raise _invalid(f"symlink {name} in output")
                 elif not stat.S_ISREG(info.st_mode):
@@ -402,6 +430,7 @@ def read_outcome(
     max_bytes: int | None = None,
     max_artifact_bytes: int | None = None,
     max_artifact_files: int | None = None,
+    max_entries: int | None = None,
 ) -> RunOutcome:
     """Read and re-validate what a launch wrote; trust nothing in it.
 
@@ -420,6 +449,7 @@ def read_outcome(
         _ArtifactBudget(
             _default_artifact_bytes() if max_artifact_bytes is None else max_artifact_bytes,
             _default_artifact_files() if max_artifact_files is None else max_artifact_files,
+            max_output_entries() if max_entries is None else max_entries,
         ),
     )
     result = _read_result(out, status)

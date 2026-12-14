@@ -40,7 +40,11 @@ A launch writes only to `out/` of its run directory, which lives on the shared r
   `PEYTO_RUN_MAX_ARTIFACT_FILES` (default 10000); going over fails the run permanently with
   "model output invalid: artifact is too large" (or "too many files"). Forecast and fold files keep
   their own `PEYTO_RUN_MAX_OUTPUT_MB` cap.
-- **Profile `disk_gib`, ECS.** Sets the task's Fargate ephemeral storage (21 to 200 GiB).
+- **Entry budget.** The whole of `out/` may hold at most `PEYTO_RUN_MAX_OUTPUT_ENTRIES` files and
+  directories (default 20000) nested at most 16 levels deep; the walk stops as soon as one is
+  exceeded and the output is invalid.
+- **Profile `disk_gib`, ECS.** Sets the task's Fargate ephemeral storage, 21 GiB at least; a
+  profile above Fargate's 200 GiB fails the launch with a permanent error.
 - **Profile `disk_gib`, Docker.** Not enforced by default. The model container's root filesystem is
   read-only and `/tmp` is a size-limited tmpfs, so the limit would only cover Docker's container
   layer, never `out/`. On a host with overlay2 on XFS mounted with `pquota`, set

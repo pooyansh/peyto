@@ -328,14 +328,13 @@ def test_profile_overrides_cpu_memory_storage(rig: Rig) -> None:
     assert call["overrides"]["ephemeralStorage"] == {"sizeInGiB": 60}
 
 
-def test_launch_clamps_ephemeral_storage_to_the_fargate_ceiling(rig: Rig) -> None:
-    _ready_to_run_task(rig)
-    rig.stubs["ecs"].add_response("run_task", {"tasks": [{"taskArn": TASK_ARN}]})
-    rig.executor.launch(
-        _spec(profile=ResourceProfile("huge", cpu=1, memory_mib=2048, disk_gib=500))
-    )
-    (call,) = rig.params("RunTask")
-    assert call["overrides"]["ephemeralStorage"] == {"sizeInGiB": 200}
+def test_launch_rejects_disk_above_the_fargate_ceiling(rig: Rig) -> None:
+    _no_task_yet(rig)  # only the idempotency lookup happens
+    with pytest.raises(RunFailed, match="200 GiB"):
+        rig.executor.launch(
+            _spec(profile=ResourceProfile("huge", cpu=1, memory_mib=2048, disk_gib=500))
+        )
+    assert rig.params("RunTask") == []
 
 
 def test_launch_is_idempotent_it_returns_the_existing_task(rig: Rig) -> None:

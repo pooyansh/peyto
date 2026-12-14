@@ -547,10 +547,10 @@ that only the workers join, and answers only to a bearer token (`launcher_token`
 `compose-cloud`; the dev target runs it with `PEYTO_LAUNCHER_INSECURE_DEV=1`, and the launcher
 refuses to start without a token on a non-loopback address unless
 `PEYTO_LAUNCHER_INSECURE_NETWORK=internal` says its network is internal, which the dev target sets).
-The launcher container is read-only, drops every capability and sets `no-new-privileges`. Set
-`DOCKER_GID` to the group of the Docker socket (`stat -c %g /var/run/docker.sock`; `0` on Docker
-Desktop, in `.env`): it has no default that grants root's group, and without it the launcher cannot
-open the socket and exits with a message that names the variable.
+The launcher container is read-only, drops every capability and sets `no-new-privileges`. On a Linux host set
+`DOCKER_GID` to the group of the Docker socket (`stat -c %g /var/run/docker.sock`) so the launcher
+does not run in root's group; the default `0` is what Docker Desktop needs. A socket the launcher
+cannot open makes it exit with a message that names the variable.
 
 The grant is still root-equivalent for whoever controls the launcher process. Rootless Docker or
 Podman, or gVisor (`runsc`) as the daemon's default runtime, are host hardening that this stack

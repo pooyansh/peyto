@@ -429,3 +429,15 @@ def test_executor_enables_storage_opt_from_the_environment(
 ) -> None:
     monkeypatch.setenv("PEYTO_DOCKER_STORAGE_OPT", value)
     assert _executor(_client()).enforces_disk is True
+
+
+def test_a_daemon_socket_failure_at_connect_is_executor_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    def refuse(**kwargs: Any) -> None:
+        raise docker_errors.DockerException("Error while fetching server API version: EACCES")
+
+    monkeypatch.setattr("peyto.executor.docker.docker.from_env", refuse)
+    with pytest.raises(ExecutorUnavailable, match="cannot reach the Docker daemon"):
+        DockerExecutor(volume("runs"))

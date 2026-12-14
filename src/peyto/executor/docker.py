@@ -201,6 +201,14 @@ def container_spec(
     return body
 
 
+def _connect() -> Any:
+    """A client for the daemon of the environment; the socket may be unreadable or absent."""
+    try:
+        return docker.from_env(version="auto")
+    except (docker_errors.DockerException, OSError) as exc:
+        raise ExecutorUnavailable(f"cannot reach the Docker daemon: {exc}") from exc
+
+
 def _api_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
@@ -231,7 +239,7 @@ class DockerExecutor:
             if enforce_disk is None
             else enforce_disk
         )
-        self._client = client if client is not None else docker.from_env(version="auto")
+        self._client = client if client is not None else _connect()
         self._mounts = mounts
         self._deployment = deployment
         self._grace = kill_grace_seconds

@@ -356,7 +356,7 @@ def test_only_the_launcher_has_the_docker_socket(services: dict[str, dict[str, A
     assert launcher["user"].startswith("10001:")
 
 
-def test_the_launcher_is_hardened_and_never_defaults_to_the_root_group(
+def test_the_launcher_is_hardened(
     services: dict[str, dict[str, Any]],
 ) -> None:
     launcher = services["model-launcher"]
@@ -364,7 +364,6 @@ def test_the_launcher_is_hardened_and_never_defaults_to_the_root_group(
     assert launcher["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in launcher["security_opt"]
     assert "/tmp" in " ".join(launcher["tmpfs"])
-    assert ":${DOCKER_GID:-0}" not in COMPOSE.read_text(encoding="utf-8")  # gid 0 is root's group
 
 
 def test_workers_share_the_runs_volume_and_the_launcher_network_is_internal(

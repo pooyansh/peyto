@@ -291,3 +291,15 @@ def test_main_refuses_to_start_unauthenticated_on_a_public_bind(
     monkeypatch.delenv("PEYTO_LAUNCHER_INSECURE_NETWORK", raising=False)
     assert launcher.main(["--host", "0.0.0.0"]) == launcher.EXIT_BAD_CONFIG
     assert "PEYTO_LAUNCHER_INSECURE_NETWORK" in capsys.readouterr().err
+
+
+def test_main_gives_the_socket_hint_for_a_daemon_failure_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.executor import launcher
+
+    monkeypatch.setattr(launcher, "resolve_or_exit", lambda: None)
+    monkeypatch.delenv("PEYTO_RUNS_VOLUME", raising=False)
+    monkeypatch.setenv("PEYTO_LAUNCHER_TOKEN", "t")
+    assert launcher.main([]) == launcher.EXIT_BAD_CONFIG  # a missing volume: a config error
+    assert "DOCKER_GID" not in capsys.readouterr().err

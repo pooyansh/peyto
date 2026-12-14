@@ -336,7 +336,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             spawn=lambda task: task(),
         )
     except (ValueError, EngineTooOld, ExecutorUnavailable) as exc:
-        print(f"peyto-launcher: bad config: {exc}{_SOCKET_HINT}", file=sys.stderr)
+        hint = _SOCKET_HINT if isinstance(exc, ExecutorUnavailable) else ""
+        print(f"peyto-launcher: bad config: {exc}{hint}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     problem = insecure_bind_problem(settings, args.host, os.environ)
     if problem is not None:

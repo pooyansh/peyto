@@ -110,7 +110,7 @@ def read_table(path: Path) -> pa.Table:
         os.close(fd)
     try:
         return ipc.open_file(pa.BufferReader(pa.py_buffer(mapping))).read_all()
-    except pa.ArrowInvalid as exc:
+    except (pa.ArrowInvalid, OSError) as exc:
         raise ContractError(f"cannot read table {path.name}: {exc}") from exc
 
 

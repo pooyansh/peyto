@@ -192,3 +192,19 @@ def test_read_table_does_not_block_on_a_fifo(tmp_path: Path) -> None:
         os.close(os.open(fifo, os.O_RDWR))
         pytest.fail("read_table blocked on a FIFO")
     assert caught and "not a regular file" in str(caught[0])
+
+
+def test_read_table_reports_a_truncated_file_as_a_contract_error(tmp_path: Path) -> None:
+    good = tmp_path / "good.arrow"
+    write_table(good, pa.table({"x": [1, 2, 3]}))
+    bad = tmp_path / "bad.arrow"
+    bad.write_bytes(good.read_bytes()[:-8])  # the footer is cut off
+    with pytest.raises(ContractError, match="cannot read table"):
+        read_table(bad)
+
+
+def test_read_table_reports_garbage_as_a_contract_error(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.arrow"
+    bad.write_bytes(b"not an arrow file at all" * 10)
+    with pytest.raises(ContractError, match="cannot read table"):
+        read_table(bad)

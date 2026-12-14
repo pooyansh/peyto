@@ -319,8 +319,18 @@ def _chunks(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
 
 
 def _ephemeral_gib(disk_gib: int) -> int:
-    """Fargate ephemeral storage for a profile: at least the 21 GiB default, at most 200."""
-    return min(max(disk_gib, DEFAULT_DISK_GIB), MAX_EPHEMERAL_GIB)
+    """Fargate ephemeral storage for a profile: at least the 21 GiB default.
+
+    Raises:
+        RunFailed: If the profile asks for more than Fargate's 200 GiB (a permanent error).
+    """
+    if disk_gib > MAX_EPHEMERAL_GIB:
+        raise RunFailed(
+            f"profile disk_gib {disk_gib} exceeds the Fargate ephemeral storage limit of "
+            f"{MAX_EPHEMERAL_GIB} GiB",
+            category="config",
+        )
+    return max(disk_gib, DEFAULT_DISK_GIB)
 
 
 class EcsExecutor:
@@ -544,6 +554,7 @@ class EcsExecutor:
         if existing is not None:
             return existing
         units, memory = fargate_size(spec.profile)
+        disk = _ephemeral_gib(spec.profile.disk_gib)
         self._stop_siblings(spec.run_key)
         self.check_image(spec.image)
         started_at = datetime.now(UTC)
@@ -567,7 +578,7 @@ class EcsExecutor:
             overrides={
                 "cpu": str(units),
                 "memory": str(memory),
-                "ephemeralStorage": {"sizeInGiB": _ephemeral_gib(spec.profile.disk_gib)},
+                "ephemeralStorage": {"sizeInGiB": disk},
                 "containerOverrides": [
                     {
                         "name": CONTAINER_NAME,
