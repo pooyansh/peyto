@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -217,3 +220,76 @@ def test_predict_accepts_the_quantiles_the_plugin_answered_with(
     assert forecast is not None
     assert forecast.quantiles == (0.1, 0.5, 0.9, 0.99)
     assert forecast.table.column_names[-4:] == ["q10", "q50", "q90", "q99"]
+
+
+_HANG_GUARD_SECONDS = 5.0
+
+
+def _fails_fast(call: Callable[[], object], fifo: Path) -> BaseException:
+    """Run ``call`` in a thread; a hang is released and reported as a test failure."""
+    caught: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            call()
+        except BaseException as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(_HANG_GUARD_SECONDS)
+    if thread.is_alive():
+        release = os.open(fifo, os.O_RDWR)  # unblocks the reader so the thread can end
+        os.close(release)
+        thread.join(_HANG_GUARD_SECONDS)
+        pytest.fail(f"read_outcome blocked on the FIFO {fifo.name}")
+    assert caught, "expected a failure"
+    return caught[0]
+
+
+def _replace_with_fifo(path: Path) -> None:
+    path.unlink()
+    os.mkfifo(path)
+
+
+def test_read_outcome_refuses_fifo_result(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    result = out_dir(directory, LAUNCH) / "result.json"
+    _replace_with_fifo(result)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), result)
+    assert isinstance(error, RunFailed) and "not a regular file" in str(error)
+
+
+def test_read_outcome_refuses_fifo_in_the_artifact(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    fifo = out_dir(directory, LAUNCH) / "artifact" / "pipe"
+    os.mkfifo(fifo)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), fifo)
+    assert isinstance(error, RunFailed) and "not a regular file" in str(error)
+
+
+def test_read_outcome_refuses_fifo_fold_file(tmp_path: Path) -> None:
+    inputs = make_inputs(n_series=2, n_periods=40)
+    directory = _prepare(tmp_path, "folds", folds=_folds(inputs))
+    _run(directory)
+    fold = next((out_dir(directory, LAUNCH) / "folds").glob("*.arrow"))
+    _replace_with_fifo(fold)
+    error = _fails_fast(lambda: read_outcome(directory, LAUNCH, OK), fold)
+    assert isinstance(error, RunFailed)
+
+
+def test_read_outcome_refuses_a_socket_in_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    directory = _prepare(tmp_path)
+    _run(directory)
+    out = out_dir(directory, LAUNCH)
+    with socket.socket(socket.AF_UNIX) as sock:
+        monkeypatch.chdir(out / "artifact")  # a short relative name: AF_UNIX paths are short
+        sock.bind("s")
+        with pytest.raises(RunFailed, match="not a regular file"):
+            read_outcome(directory, LAUNCH, OK)

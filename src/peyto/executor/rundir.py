@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +37,7 @@ from peyto.runner.contract import (
     write_json_atomic,
 )
 from peyto.runner.ops import ARTIFACT_DIR
-from peyto.runner.tables import input_fingerprint, read_table, write_tables
+from peyto.runner.tables import input_fingerprint, open_regular, read_table, write_tables
 
 __all__ = [
     "DEFAULT_MAX_OUTPUT_MB",
@@ -181,12 +182,31 @@ def _invalid(message: str) -> RunFailed:
     return RunFailed(f"model output invalid: {message}", category="output")
 
 
-def _refuse_symlinks(out: Path) -> None:
-    if out.is_symlink():
+def _refuse_unsafe_files(out: Path) -> None:
+    """Reject anything under ``out`` that is not a regular file or a directory.
+
+    A symlink could point at host files; a FIFO, socket or device could block a reader forever.
+    The walk uses ``lstat`` so nothing is followed or opened.
+    """
+    try:
+        top = os.lstat(out)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(top.st_mode):
         raise _invalid("out directory is a symlink")
-    for path in out.rglob("*"):
-        if path.is_symlink():
-            raise _invalid(f"symlink {path.relative_to(out)} in output")
+    pending = [out]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                mode = entry.stat(follow_symlinks=False).st_mode
+                name = Path(entry.path).relative_to(out)
+                if stat.S_ISDIR(mode):
+                    pending.append(Path(entry.path))
+                elif stat.S_ISLNK(mode):
+                    raise _invalid(f"symlink {name} in output")
+                elif not stat.S_ISREG(mode):
+                    raise _invalid(f"{name} in output is not a regular file")
 
 
 def _missing_result(status: RunStatus) -> Exception:
@@ -222,10 +242,16 @@ def _read_result(out: Path, status: RunStatus) -> RunResult:
     path = out / "result.json"
     if not path.exists():
         raise _missing_result(status)
-    if path.stat().st_size > MAX_RESULT_BYTES:
+    try:
+        fd = open_regular(path)
+    except ContractError as exc:
+        raise _invalid(str(exc)) from exc
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(MAX_RESULT_BYTES + 1)
+    if len(raw) > MAX_RESULT_BYTES:
         raise _invalid("result.json is too large")
     try:
-        return RunResult.from_json(json.loads(path.read_text("utf-8")))
+        return RunResult.from_json(json.loads(raw.decode("utf-8")))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise _invalid("result.json is not valid JSON") from exc
     except ContractError as exc:
@@ -315,7 +341,7 @@ def read_outcome(
         ExecutorUnavailable: If it ended for a transient reason (terminated without a result).
     """
     out = out_dir(run_dir, launch_id)
-    _refuse_symlinks(out)
+    _refuse_unsafe_files(out)
     result = _read_result(out, status)
     if result.status != "ok":
         raise _failure(result)

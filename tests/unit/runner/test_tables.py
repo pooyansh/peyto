@@ -169,3 +169,26 @@ def test_slice_fold_applies_history_start_and_origin() -> None:
     fold = Fold(START + 6 * DAY, (START + 7 * DAY,), (1,), START + 3 * DAY)
     days = slice_fold(history, fold)["ds"].to_pylist()
     assert days[0] == START + 3 * DAY and days[-1] == START + 6 * DAY
+
+
+def test_read_table_does_not_block_on_a_fifo(tmp_path: Path) -> None:
+    import os
+    import threading
+
+    fifo = tmp_path / "t.arrow"
+    os.mkfifo(fifo)
+    caught: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            read_table(fifo)
+        except ContractError as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(5)
+    if thread.is_alive():
+        os.close(os.open(fifo, os.O_RDWR))
+        pytest.fail("read_table blocked on a FIFO")
+    assert caught and "not a regular file" in str(caught[0])
