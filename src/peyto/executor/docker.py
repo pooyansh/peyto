@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -41,7 +40,7 @@ from peyto.executor.port import (
     RunOutcome,
     RunStatus,
 )
-from peyto.executor.rundir import launch_dir, read_outcome, reuse_launch_ids
+from peyto.executor.rundir import read_outcome, remove_launch_dir, reuse_launch_ids
 from peyto.images.sandbox import RUNNER_USER
 
 __all__ = [
@@ -418,7 +417,12 @@ class DockerExecutor:
         except (docker_errors.DockerException, OSError) as exc:
             raise ExecutorUnavailable(f"cannot remove the model container: {exc}") from exc
         if isinstance(self._mounts, BindMounts) and handle.run_dir:
-            shutil.rmtree(launch_dir(Path(handle.run_dir), handle.launch_id), ignore_errors=True)
+            remove_launch_dir(
+                handle.run_dir,
+                handle.run_key,
+                handle.launch_id,
+                runs_root=self._mounts.runs_dir,
+            )
 
     def attach(self, data: Mapping[str, Any]) -> RunHandle:
         """Rebuild a persisted handle; ``status`` reports ``gone`` if the container is not there."""

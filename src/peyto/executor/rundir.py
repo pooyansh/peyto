@@ -25,9 +25,11 @@ from peyto.contracts import ArtifactManifest, ForecastOutput
 from peyto.executor.port import (
     ExecutorUnavailable,
     ImageRef,
+    InvalidRunHandle,
     RunFailed,
     RunOutcome,
     RunStatus,
+    check_run_ids,
 )
 from peyto.registry.port import FetchedArtifact
 from peyto.runner.contract import (
@@ -51,6 +53,7 @@ __all__ = [
     "new_launch_id",
     "out_dir",
     "read_outcome",
+    "remove_launch_dir",
     "reuse_launch_ids",
     "run_dir_for",
     "runs_root_for",
@@ -118,6 +121,31 @@ def run_dir_for(runs_root: Path, run_key: str) -> Path:
 def launch_dir(run_dir: Path, launch_id: str) -> Path:
     """``<run_dir>/launches/<launch_id>``."""
     return run_dir / "launches" / launch_id
+
+
+def remove_launch_dir(
+    run_dir: str | Path, run_key: str, launch_id: str, *, runs_root: Path | None = None
+) -> None:
+    """Delete ``<run_dir>/launches/<launch_id>`` after checking the handle that names it.
+
+    A handle may come from the database or a container label, so nothing in it is trusted: the
+    ids must have the platform's format, ``run_dir`` must be a real directory (not a symlink)
+    named after the run key, and the launch directory must resolve inside it. When ``runs_root``
+    is known, ``run_dir`` must also resolve inside that.
+
+    Raises:
+        InvalidRunHandle: If any check fails; nothing is deleted.
+    """
+    check_run_ids(run_key, launch_id)
+    run = Path(run_dir)
+    if run.name != run_key or run.is_symlink():
+        raise InvalidRunHandle(f"run directory {run} is not the directory of run {run_key}")
+    target = launch_dir(run, launch_id)
+    inside_run = target.resolve().is_relative_to(run.resolve())
+    inside_root = runs_root is None or run.resolve().is_relative_to(runs_root.resolve())
+    if not (inside_run and inside_root):
+        raise InvalidRunHandle(f"launch directory {target} is outside the runs directory")
+    shutil.rmtree(target, ignore_errors=True)
 
 
 def out_dir(run_dir: Path, launch_id: str) -> Path:

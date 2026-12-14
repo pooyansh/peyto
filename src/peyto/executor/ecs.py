@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import re
-import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -42,8 +41,8 @@ from peyto.executor.port import (
 from peyto.executor.rundir import (
     OOM_EXIT_CODE,
     SIGTERM_EXIT_CODE,
-    launch_dir,
     read_outcome,
+    remove_launch_dir,
 )
 
 __all__ = [
@@ -767,7 +766,9 @@ class EcsExecutor:
                 self._stop(handle.ref, "cleanup")
             except RunFailed as exc:  # a task ECS no longer knows is already gone
                 log.info("task of run %s needs no stop: %s", handle.run_key, exc)
-        shutil.rmtree(launch_dir(Path(handle.run_dir), handle.launch_id), ignore_errors=True)
+        remove_launch_dir(
+            handle.run_dir, handle.run_key, handle.launch_id, runs_root=self._s.runs_dir
+        )
 
     def attach(self, data: Mapping[str, Any]) -> RunHandle:
         """Rebuild a persisted handle; ``status`` reports ``gone`` if the task is not there."""

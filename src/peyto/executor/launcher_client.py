@@ -6,7 +6,7 @@ launcher to start a container over HTTP and reads the outputs back from the same
 
 from __future__ import annotations
 
-import shutil
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
@@ -23,9 +23,11 @@ from peyto.executor.port import (
     RunOutcome,
     RunStatus,
 )
-from peyto.executor.rundir import launch_dir, read_outcome, reuse_launch_ids
+from peyto.executor.rundir import read_outcome, remove_launch_dir, reuse_launch_ids
 
 __all__ = ["LauncherExecutor"]
+
+log = logging.getLogger(__name__)
 
 TIMEOUT_SECONDS = 30.0
 # POST /runs may wait for a running sibling to stop (30 s each), and /images/check pulls images
@@ -156,7 +158,9 @@ class LauncherExecutor:
         response = self._call("DELETE", f"/runs/{handle.run_key}/{handle.launch_id}")
         if response.status_code not in (204, _NOT_FOUND):
             raise self._fail(response, "to remove the run")
-        shutil.rmtree(launch_dir(Path(handle.run_dir), handle.launch_id), ignore_errors=True)
+        remove_launch_dir(
+            handle.run_dir, handle.run_key, handle.launch_id, runs_root=self._runs_root
+        )
 
     def attach(self, data: Mapping[str, Any]) -> RunHandle:
         """Rebuild a persisted handle; ``status`` reports ``gone`` if the container is not there."""
@@ -180,7 +184,12 @@ class LauncherExecutor:
         response = self._call("GET", "/runs")
         if response.status_code != 200:
             raise self._fail(response, "to list runs")
-        found = [RunHandle.from_json(item) for item in response.json()]
+        found: list[RunHandle] = []
+        for item in response.json():
+            try:
+                found.append(RunHandle.from_json(item))
+            except (KeyError, ValueError, TypeError):  # incl. InvalidRunHandle
+                log.warning("skipping a run with a malformed handle from the launcher")
         return [
             RunHandle(
                 kind=self.kind,

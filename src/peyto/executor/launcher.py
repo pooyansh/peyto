@@ -33,6 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from peyto.config.secrets import resolve_or_exit
 from peyto.executor.docker import DockerExecutor, EngineTooOld, LaunchSpec, volume
 from peyto.executor.port import (
+    LAUNCH_ID_PATTERN,
+    RUN_KEY_PATTERN,
     ExecutorUnavailable,
     ImageRef,
     ImageUnavailable,
@@ -58,8 +60,6 @@ QUEUES = ("experiment", "inference", "monitoring")
 KILL_WORKERS = 4
 EXIT_BAD_CONFIG = 2
 DEFAULT_PORT = 8090
-RUN_KEY_PATTERN = r"^[0-9a-f]{32}$"
-LAUNCH_ID_PATTERN = r"^[0-9a-f]{16}$"
 _PLACEHOLDER_DIGEST = "0" * 64
 MAX_REUSE = 32
 

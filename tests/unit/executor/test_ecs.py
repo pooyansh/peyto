@@ -618,7 +618,7 @@ def test_list_runs_skips_tasks_with_malformed_tags(rig: Rig) -> None:
 
 
 def test_cleanup_stops_the_task_and_removes_the_launch_dir(rig: Rig, tmp_path: Path) -> None:
-    run_dir = tmp_path / "run"
+    run_dir = rig.settings.runs_dir / D12 / KEY
     out = run_dir / "launches" / LAUNCH / "out"
     out.mkdir(parents=True)
     rig.stubs["ecs"].add_response("stop_task", {})
