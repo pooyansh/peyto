@@ -573,6 +573,14 @@ uv run peyto-model base build --repository localhost:5050/peyto/base
 uv run peyto-model image build --plugin my_plugin --repository localhost:5050/peyto/models ...
 ```
 
+To check the whole path on one machine, render `deploy/examples/dev-docker.peyto.deploy.yaml`,
+start it with the `registry` profile as well, build the base image and the test plugin
+`tests/fixtures/plugins/needs_extra_dep` into the registry (install both in a separate venv first,
+so `peyto-model` sees the plugin), then run
+`PEYTO_SMOKE_PROJECT=peyto uv run python scripts/compose_smoke.py --plugin needs_extra_dep`. Its
+backtest, train and predict run in model containers, and serve refuses the champion, because
+online serving runs in-process.
+
 ### What happens on a deploy
 
 A container run outlives its worker. When a worker stops while it waits for one, it does not use
