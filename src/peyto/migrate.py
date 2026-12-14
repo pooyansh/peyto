@@ -85,13 +85,15 @@ def resolve_dir(value: str) -> Path:
 # OPTION on it, which allows the self-grant. The membership also lets the admin run
 # core.register_api_key (owned by queue_owner, EXECUTE granted to nobody else).
 # Covers every OWNER TO and FOR ROLE target in db/migrations and db/features: queue_owner,
-# forecast_publisher, monitor_role (100) and mlflow_role (110), and feast (features 010-015).
+# forecast_publisher, monitor_role (100), monitor_owner (170) and mlflow_role (110), and feast
+# (features 010-015).
 # A unit test parses the migrations, so a new owner role cannot be forgotten.
 MANAGED_ROLES: dict[str, dict[str, str]] = {
     "migrations": {
         "queue_owner": "NOLOGIN",
         "forecast_publisher": "NOLOGIN",
         "monitor_role": "LOGIN",
+        "monitor_owner": "NOLOGIN",
         "mlflow_role": "LOGIN",
     },
     "features": {"feast": "LOGIN"},

@@ -1,8 +1,11 @@
 """API-key authentication for serve: a pooled lookup and a short-lived principal cache.
 
 The key is looked up through the shared connection pool and the principal is kept for
-``PRINCIPAL_TTL_S`` seconds per key hash, so a revoked key still works for up to that long. A
-key's expiry is checked on every hit, so an expired key stops working at once.
+``PRINCIPAL_TTL_S`` seconds per key hash. A key's expiry is checked on every hit, so an expired
+key stops working at once. Revocation does not wait for the TTL: the database sends a
+notification on ``peyto_api_keys`` when a key is revoked or its end changes, and
+``peyto.serve.key_events`` evicts the entry. The TTL is the backstop for a missed notification.
+A key that cannot be one of ours (wrong shape) is refused without a lookup.
 """
 
 from __future__ import annotations
@@ -22,11 +25,12 @@ from peyto.api.deps import (
     Principal,
     hash_key,
     principal_from_row,
+    valid_key,
 )
 
 __all__ = ["PRINCIPAL_TTL_S", "PrincipalCache", "get_principal"]
 
-PRINCIPAL_TTL_S = 30.0
+PRINCIPAL_TTL_S = 5.0
 
 
 class PrincipalCache:
@@ -48,7 +52,14 @@ class PrincipalCache:
         self._monotonic = monotonic
         self._wall_clock = wall_clock
         self._entries: dict[bytes, tuple[float, Principal]] = {}
+        self._generation = 0
         self._lock = threading.Lock()
+
+    @property
+    def generation(self) -> int:
+        """Changes whenever an entry is evicted; pass it to ``put`` to drop a stale lookup."""
+        with self._lock:
+            return self._generation
 
     def get(self, digest: bytes) -> Principal | None:
         """The cached principal, or None when absent or older than the TTL."""
@@ -63,10 +74,31 @@ class PrincipalCache:
                 return None
             return held[1]
 
-    def put(self, digest: bytes, principal: Principal) -> None:
-        """Remember ``principal`` for the TTL."""
+    def put(self, digest: bytes, principal: Principal, generation: int | None = None) -> None:
+        """Remember ``principal`` for the TTL.
+
+        Args:
+            digest: The key hash.
+            principal: The looked-up principal.
+            generation: ``generation`` read before the lookup; when an eviction happened since,
+                the (possibly outdated) principal is not stored.
+        """
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             self._entries[digest] = (self._monotonic(), principal)
+
+    def evict(self, digest: bytes) -> None:
+        """Forget one key now."""
+        with self._lock:
+            self._generation += 1
+            self._entries.pop(digest, None)
+
+    def clear(self) -> None:
+        """Forget every key now."""
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
 
 
 def lookup_principal(pool: ConnectionPool[Any], digest: bytes) -> Principal | None:
@@ -80,14 +112,15 @@ def get_principal(request: Request) -> Principal:
     """Resolve ``X-API-Key`` to a principal (cached, pooled) or raise 401."""
     key = request.headers.get(API_KEY_HEADER)
     principal: Principal | None = None
-    if key:
+    if key and valid_key(key):
         digest = hash_key(key)
         cache: PrincipalCache = request.app.state.principals
         principal = cache.get(digest)
         if principal is None:
+            generation = cache.generation
             principal = lookup_principal(request.app.state.pool, digest)
             if principal is not None:
-                cache.put(digest, principal)
+                cache.put(digest, principal, generation)
     if principal is None:
         raise HTTPException(status_code=401, detail="missing or unknown API key")
     return principal

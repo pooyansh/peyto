@@ -8,13 +8,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from peyto.console.app import create_app
+from peyto.console.auth import AuthMode
 
 BANNER = 'class="banner"'
 
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(create_app(None))
+    return TestClient(create_app(None, auth_mode=AuthMode.NONE))
 
 
 def _calendar(**extra: str) -> dict[str, str]:
@@ -50,3 +51,13 @@ def test_out_of_range_inputs_show_banner_not_500(
     r = client.get("/time", params={"kind": "fixed", "every": "10m", **params})
     assert r.status_code == 200
     assert BANNER in r.text
+
+
+def test_every_console_response_carries_the_security_headers() -> None:
+    client = TestClient(create_app(None, auth_mode=AuthMode.NONE))
+    for path in ("/time", "/healthz", "/nope"):
+        headers = client.get(path).headers
+        assert headers["x-content-type-options"] == "nosniff"
+        assert headers["x-frame-options"] == "DENY"
+        assert headers["referrer-policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in headers["content-security-policy"]

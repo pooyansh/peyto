@@ -24,7 +24,7 @@ Db = dict[str, psycopg.Connection[Any]]
 
 def make_key(conn: psycopg.Connection[Any], principal: str, roles: list[str]) -> str:
     """Create an API key through ``core.create_api_key`` (conn must be api_role, autocommit)."""
-    row = conn.execute("SELECT core.create_api_key(%s, %s)", (principal, roles)).fetchone()
+    row = conn.execute("SELECT core.create_api_key(%s, %s, NULL)", (principal, roles)).fetchone()
     assert row is not None
     key: str = row[0]
     return key

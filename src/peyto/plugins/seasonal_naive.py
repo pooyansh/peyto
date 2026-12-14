@@ -135,7 +135,7 @@ class SeasonalNaive:
     @classmethod
     def load(cls, directory: str, manifest: ArtifactManifest) -> Self:
         """Restore from ``params.json``."""
-        raw = json.loads((Path(directory) / manifest.files["params"]).read_text("utf-8"))
+        raw = json.loads(manifest.file_path(directory, "params").read_text("utf-8"))
         return cls(SeasonalNaiveParams.model_validate(raw))
 
 

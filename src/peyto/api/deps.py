@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +22,7 @@ __all__ = [
     "ADMIN",
     "API_KEY_HEADER",
     "APPROVER",
+    "KEY_FORMAT",
     "MODELER",
     "PRINCIPAL_SQL",
     "SERVICE",
@@ -39,6 +41,8 @@ __all__ = [
     "hash_key",
     "principal_from_row",
     "require_role",
+    "valid_key",
+    "well_formed_key",
 ]
 
 VIEWER = "viewer"
@@ -54,6 +58,7 @@ _SATISFIED_BY: dict[str, frozenset[str]] = {
 }
 
 API_KEY_HEADER = "X-API-Key"
+KEY_FORMAT = re.compile(r"pk_[0-9a-f]{64}")  # what core.create_api_key issues
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 10_000
 PRINCIPAL_SQL = (
@@ -76,6 +81,22 @@ class Principal:
             return True
         held = self.roles
         return any(not held.isdisjoint(_SATISFIED_BY.get(role, (role,))) for role in roles)
+
+
+def valid_key(key: str) -> bool:
+    """True when ``key`` has the shape of an issued key: ``pk_`` plus 64 lowercase hex digits."""
+    return KEY_FORMAT.fullmatch(key) is not None
+
+
+def well_formed_key(request: Request) -> str:
+    """The ``X-API-Key`` header, or 401 when it is missing or cannot be an issued key.
+
+    Runs before any database access, so unauthenticated junk never costs a connection.
+    """
+    key = request.headers.get(API_KEY_HEADER)
+    if not key or not valid_key(key):
+        raise HTTPException(status_code=401, detail="missing or unknown API key")
+    return key
 
 
 def hash_key(key: str) -> bytes:
@@ -155,8 +176,13 @@ def principal_from_row(row: tuple[Any, ...]) -> Principal:
     )
 
 
-def get_conn(settings: ApiSettings = Depends(get_settings)) -> Iterator[psycopg.Connection[Any]]:
-    """One connection per request; writers must commit, anything else is rolled back."""
+def get_conn(
+    settings: ApiSettings = Depends(get_settings), _key: str = Depends(well_formed_key)
+) -> Iterator[psycopg.Connection[Any]]:
+    """One connection per request, opened only for a well-formed key (else 401).
+
+    Writers must commit; anything else is rolled back.
+    """
     conn = connect(settings.dsn)
     try:
         yield conn
@@ -164,13 +190,12 @@ def get_conn(settings: ApiSettings = Depends(get_settings)) -> Iterator[psycopg.
         conn.close()
 
 
-def get_principal(request: Request, conn: psycopg.Connection[Any] = Depends(get_conn)) -> Principal:
+def get_principal(
+    key: str = Depends(well_formed_key), conn: psycopg.Connection[Any] = Depends(get_conn)
+) -> Principal:
     """Resolve ``X-API-Key`` to a principal or raise 401."""
-    key = request.headers.get(API_KEY_HEADER)
-    row = None
-    if key:
-        row = conn.execute(PRINCIPAL_SQL, (hash_key(key),)).fetchone()
-        conn.rollback()
+    row = conn.execute(PRINCIPAL_SQL, (hash_key(key),)).fetchone()
+    conn.rollback()
     if row is None:
         raise HTTPException(status_code=401, detail="missing or unknown API key")
     return principal_from_row(row)

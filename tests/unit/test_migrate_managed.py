@@ -65,12 +65,13 @@ def test_migrations_alias_creates_owner_roles_and_the_mlflow_database() -> None:
         'CREATE ROLE "queue_owner" NOLOGIN',
         'CREATE ROLE "forecast_publisher" NOLOGIN',
         'CREATE ROLE "monitor_role" LOGIN',
+        'CREATE ROLE "monitor_owner" NOLOGIN',
         'CREATE ROLE "mlflow_role" LOGIN',
         'CREATE DATABASE "mlflow"',
     ]
     grants = [s for s in conn.statements if s.startswith("GRANT")]
     assert grants[0] == 'GRANT "queue_owner" TO CURRENT_USER WITH INHERIT TRUE, SET TRUE'
-    assert len(grants) == 4
+    assert len(grants) == 5
 
 
 def test_features_alias_creates_feast_only() -> None:
@@ -82,11 +83,18 @@ def test_features_alias_creates_feast_only() -> None:
 
 def test_a_second_run_creates_nothing_but_still_grants_membership() -> None:
     conn = RecordingConn(
-        {"queue_owner", "forecast_publisher", "monitor_role", "mlflow_role", "mlflow"}
+        {
+            "queue_owner",
+            "forecast_publisher",
+            "monitor_role",
+            "monitor_owner",
+            "mlflow_role",
+            "mlflow",
+        }
     )
     migrate.managed_bootstrap(conn, "migrations")  # type: ignore[arg-type]
     assert not [s for s in conn.statements if s.startswith("CREATE")]
-    assert len([s for s in conn.statements if s.startswith("GRANT")]) == 4
+    assert len([s for s in conn.statements if s.startswith("GRANT")]) == 5
 
 
 def test_an_unknown_alias_is_refused_naming_the_known_ones() -> None:
@@ -139,7 +147,7 @@ def test_a_server_older_than_16_is_refused_with_the_required_version() -> None:
 def test_a_concurrent_create_that_already_happened_is_done(error: type[Exception]) -> None:
     conn = RecordingConn(duplicates=(error,))
     migrate.managed_bootstrap(conn, "migrations")  # type: ignore[arg-type]
-    assert len([s for s in conn.statements if s.startswith("GRANT")]) == 4
+    assert len([s for s in conn.statements if s.startswith("GRANT")]) == 5
 
 
 def test_the_flag_runs_the_bootstrap_before_the_migrations(

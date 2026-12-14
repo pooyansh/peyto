@@ -216,7 +216,7 @@ A small read-only console shows the system live. Pages:
 
 ```bash
 uv sync --extra console
-uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app   # http://127.0.0.1:8002
+PEYTO_CONSOLE_AUTH=none uv run peyto-console --dsn postgresql://console_role@localhost:5432/forecast_app   # http://127.0.0.1:8002
 ```
 
 The time playground works without a database. The console has no login of its own; [docs/console.md](docs/console.md) explains how to run it and how the cloud overlay adds sign-in.

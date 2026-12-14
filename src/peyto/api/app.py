@@ -17,6 +17,7 @@ import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from peyto.api.body_limit import BodyLimitMiddleware
 from peyto.api.deps import connect
 from peyto.api.instance import add_instance_header
 from peyto.api.keys_admin import bootstrap_key, list_keys, revoke_key, rotate_key
@@ -126,7 +127,10 @@ def create_app(
             if registry is None and callable(close):
                 close()
 
-    app = FastAPI(title="peyto API", lifespan=lifespan)
+    docs = {} if cfg.docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="peyto API", lifespan=lifespan, **docs)  # type: ignore[arg-type]
+    # Added first, so it sits inside the instance header: a 413 names the replica too.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=cfg.max_body_bytes)
     add_instance_header(app)
     app.state.settings = cfg
     app.state.registry = None
@@ -165,7 +169,9 @@ def _create_key(args: argparse.Namespace) -> None:
         print("peyto-api: --roles must not be empty", file=sys.stderr)
         raise SystemExit(2)
     with connect(args.dsn) as conn:
-        row = conn.execute("SELECT core.create_api_key(%s, %s)", (args.principal, roles)).fetchone()
+        row = conn.execute(
+            "SELECT core.create_api_key(%s, %s, NULL)", (args.principal, roles)
+        ).fetchone()
         conn.commit()
     assert row is not None
     print(row[0])
