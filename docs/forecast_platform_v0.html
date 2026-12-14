@@ -1477,7 +1477,7 @@ job.payload |= choice.as_payload()                    # pinned; the worker never
 <li>SQL registry in the <code>feast</code> database on the <b>separate feature-store server</b> (<code>feast-db</code>), not the platform Postgres.</li>
 <li>Offline store: Postgres, reading source tables in <code>feast.features</code>.</li>
 <li>Online store: Postgres, in its own schema in the <code>feast</code> database on <code>feast-db</code>. Redis is a config change later, if latency or load needs it.</li>
-<li>Materialization: a <code>materialize</code> job on the inference queue, run as the <code>materialize</code> step of a chain (<code>POST /v1/chains</code> with a <code>materialize_trigger</code>) after each source load and before the online cut-off. Incremental, from the last materialized timestamp to now.</li>
+<li>Materialization: a <code>materialize</code> job on the inference queue, run as the <code>materialize</code> step of a chain (<code>POST /v1/chains</code>, with a <code>materialize_trigger</code> or keyed by the chain's origin) after each source load and before the online cut-off. Incremental, from the last materialized timestamp to now.</li>
 <li>The feature repo lives in git. Its commit SHA and the <code>feature_service</code> name are recorded in every run manifest.</li>
 <li>Pin the Feast version. Its Postgres offline and online stores are community-maintained, so each upgrade gets an adapter test against both.</li>
 </ul>
@@ -2092,7 +2092,7 @@ out = model.predict(inputs)</code></pre></div>
 <div class="two">
 <div><h3>Materialize</h3>
 <ol>
-<li>Materialize runs only as a chain step, after each feature source load: <code>POST /v1/chains {spec, steps: [materialize, …], scheduled_at | origin, materialize_trigger}</code>, where the trigger (the source load watermark) is required for that step. It is not a <code>POST /v1/runs</code> kind.</li>
+<li>Materialize runs only as a chain step, after each feature source load: <code>POST /v1/chains {spec, steps: [materialize, …], scheduled_at | origin, materialize_trigger}</code>, where the trigger is the source load watermark. A scheduled chain sends none, and the API then keys the materialize job by the chain's origin, so ticks in one period share one materialize. It is not a <code>POST /v1/runs</code> kind.</li>
 <li><code>worker-inf</code> runs incremental materialization from the last end timestamp to now. It is a cross-spec job (no <code>spec_name</code>), keyed by the source load watermark it materializes up to. A second load on the same day is a new trigger and runs, while re-sending the same trigger is a no-op. It covers every feature service with an online path, plus the <code>target_recent</code> history view. <span class="v1" title="Deferred to v1, not in v0">v1</span>A newly announced event also triggers a materialize of <code>event_calendar</code>, so its future target dates are online before the next request.</li>
 <li>It records the new end timestamp and emits an OpenLineage event (offline tables in, online tables out).</li>
 <li>The monitor checks freshness and runs the online/offline skew sample.</li>
