@@ -8,9 +8,14 @@ output "private_subnet_ids" {
   value       = aws_subnet.private[*].id
 }
 
-output "services_security_group_id" {
-  description = "Security group of the Fargate tasks."
-  value       = aws_security_group.services.id
+output "service_security_group_ids" {
+  description = "Security group of each service (one per service)."
+  value       = { for k, g in aws_security_group.unit : k => g.id }
+}
+
+output "one_shots_security_group_id" {
+  description = "Security group of the one-shot tasks."
+  value       = aws_security_group.one_shots.id
 }
 
 output "app_db_address" {
@@ -58,7 +63,7 @@ output "run_task_network" {
   value = jsonencode({
     awsvpcConfiguration = {
       subnets        = aws_subnet.private[*].id
-      securityGroups = [aws_security_group.services.id]
+      securityGroups = [aws_security_group.one_shots.id]
       assignPublicIp = "DISABLED"
     }
   })

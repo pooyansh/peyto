@@ -87,7 +87,9 @@ peyto.localhost:{$PEYTO_HTTPS_PORT:8443} {
 		import replicas api 8000
 	}
 
-	@api path /healthz /docs /redoc /openapi.json
+	# /docs, /redoc and /openapi.json are not routed (as on the AWS load balancer): they fall to the
+	# console's sign-in and a 404. Reach the interactive docs on the dev stack, or from the network.
+	@api path /healthz
 	handle @api {
 		import replicas api 8000
 	}

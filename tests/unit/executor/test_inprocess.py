@@ -22,7 +22,7 @@ def _run(tmp_path: Path, **overrides: object) -> PreparedRun:
     request = make_request(inputs, "predict", **overrides)
     model = SeasonalNaive(SeasonalNaive.params_schema(season_length=5))
     workspace = Workspace(request, inputs.history, loaded=model)
-    return PreparedRun(request, "l" * 16, tmp_path / "never", workspace=workspace, plugins=PLUGINS)
+    return PreparedRun(request, "1" * 16, tmp_path / "never", workspace=workspace, plugins=PLUGINS)
 
 
 def test_start_runs_synchronously_and_exited(tmp_path: Path) -> None:
@@ -43,7 +43,7 @@ def test_errors_surface_as_the_plugins_own_exception(tmp_path: Path) -> None:
     inputs = make_inputs(n_series=1, n_periods=20)
     request = make_request(inputs, "fit", params={"season_length": -1})
     workspace = Workspace(request, inputs.history, out_dir=tmp_path)
-    run = PreparedRun(request, "l" * 16, tmp_path / "never", workspace=workspace, plugins=PLUGINS)
+    run = PreparedRun(request, "1" * 16, tmp_path / "never", workspace=workspace, plugins=PLUGINS)
     with pytest.raises(ValidationError):
         InProcessExecutor().start(run)
 

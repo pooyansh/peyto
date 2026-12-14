@@ -232,3 +232,74 @@ def test_a_container_docker_refuses_is_a_422_not_a_retry(
     monkeypatch.setattr(backend, "launch", refuse)
     response = client.post("/runs", json=_body())
     assert response.status_code == 422 and "invalid mount" in response.json()["detail"]
+
+
+def test_main_explains_docker_gid_when_the_socket_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.executor import launcher
+    from peyto.executor.port import ExecutorUnavailable
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise ExecutorUnavailable("cannot reach the Docker daemon: Permission denied")
+
+    monkeypatch.setattr(launcher, "resolve_or_exit", lambda: None)
+    monkeypatch.setattr(launcher, "DockerExecutor", refuse)
+    monkeypatch.setenv("PEYTO_RUNS_VOLUME", "runs")
+    monkeypatch.setenv("PEYTO_LAUNCHER_TOKEN", "t")
+    assert launcher.main([]) == launcher.EXIT_BAD_CONFIG
+    assert "DOCKER_GID" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("host", "env", "refused"),
+    [
+        ("0.0.0.0", {}, True),
+        ("10.0.0.5", {}, True),
+        ("127.0.0.1", {}, False),
+        ("::1", {}, False),
+        ("0.0.0.0", {"PEYTO_LAUNCHER_INSECURE_NETWORK": "internal"}, False),
+        ("0.0.0.0", {"PEYTO_LAUNCHER_INSECURE_NETWORK": "yes"}, True),
+    ],
+)
+def test_an_unauthenticated_launcher_needs_loopback_or_an_internal_network(
+    host: str, env: dict[str, str], refused: bool
+) -> None:
+    from peyto.executor.launcher import insecure_bind_problem
+
+    settings = _settings(token=None, insecure_dev=True)
+    assert (insecure_bind_problem(settings, host, env) is not None) is refused
+
+
+def test_a_launcher_with_a_token_may_listen_anywhere() -> None:
+    from peyto.executor.launcher import insecure_bind_problem
+
+    assert insecure_bind_problem(_settings(), "0.0.0.0", {}) is None
+
+
+def test_main_refuses_to_start_unauthenticated_on_a_public_bind(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.executor import launcher
+
+    monkeypatch.setattr(launcher, "resolve_or_exit", lambda: None)
+    monkeypatch.setattr(launcher, "DockerExecutor", lambda *a, **k: object())
+    monkeypatch.setattr(launcher.uvicorn, "run", lambda *a, **k: pytest.fail("it started"))
+    monkeypatch.setenv("PEYTO_RUNS_VOLUME", "runs")
+    monkeypatch.setenv("PEYTO_LAUNCHER_INSECURE_DEV", "1")
+    monkeypatch.delenv("PEYTO_LAUNCHER_TOKEN", raising=False)
+    monkeypatch.delenv("PEYTO_LAUNCHER_INSECURE_NETWORK", raising=False)
+    assert launcher.main(["--host", "0.0.0.0"]) == launcher.EXIT_BAD_CONFIG
+    assert "PEYTO_LAUNCHER_INSECURE_NETWORK" in capsys.readouterr().err
+
+
+def test_main_gives_the_socket_hint_for_a_daemon_failure_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from peyto.executor import launcher
+
+    monkeypatch.setattr(launcher, "resolve_or_exit", lambda: None)
+    monkeypatch.delenv("PEYTO_RUNS_VOLUME", raising=False)
+    monkeypatch.setenv("PEYTO_LAUNCHER_TOKEN", "t")
+    assert launcher.main([]) == launcher.EXIT_BAD_CONFIG  # a missing volume: a config error
+    assert "DOCKER_GID" not in capsys.readouterr().err

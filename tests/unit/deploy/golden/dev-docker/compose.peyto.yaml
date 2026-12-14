@@ -73,3 +73,4 @@ services:
       PEYTO_LAUNCHER_ALLOWED_REPOS: localhost:5050/peyto/models
       PEYTO_RUNS_VOLUME: peyto_peyto-runs
       PEYTO_LAUNCHER_INSECURE_DEV: '1'
+      PEYTO_LAUNCHER_INSECURE_NETWORK: internal

@@ -116,6 +116,8 @@ def _executor_services(config: DeployConfig) -> dict[str, dict[str, Any]]:
         launcher = {"environment": {**launcher_env, **token}, "secrets": ["launcher_token"]}
     else:
         launcher["environment"]["PEYTO_LAUNCHER_INSECURE_DEV"] = "1"  # dev target only
+        # The launcher network is internal: only the workers and the launcher join it.
+        launcher["environment"]["PEYTO_LAUNCHER_INSECURE_NETWORK"] = "internal"
     return {
         "worker": worker,
         "model-launcher": launcher,

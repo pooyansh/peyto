@@ -103,21 +103,21 @@ resource "aws_vpc_security_group_egress_rule" "models" {
   cidr_ipv4                    = each.key == "internet" ? "0.0.0.0/0" : null
 }
 
-resource "aws_vpc_security_group_egress_rule" "services_to_efs" {
-  count                        = local.models_on ? 1 : 0
-  security_group_id            = aws_security_group.services.id
+resource "aws_vpc_security_group_egress_rule" "unit_to_efs" {
+  for_each                     = local.model_workers
+  security_group_id            = aws_security_group.unit[each.key].id
   ip_protocol                  = "tcp"
   from_port                    = 2049
   to_port                      = 2049
   referenced_security_group_id = aws_security_group.efs[0].id
-  description                  = "Workers mount the run directories"
+  description                  = "${each.key} mounts the run directories"
 }
 
 resource "aws_vpc_security_group_ingress_rule" "efs" {
-  for_each = local.models_on ? {
-    services = aws_security_group.services.id
-    models   = aws_security_group.models[0].id
-  } : {}
+  for_each = local.models_on ? merge(
+    { for u in local.model_workers : "unit-${u}" => aws_security_group.unit[u].id },
+    { models = aws_security_group.models[0].id },
+  ) : {}
   security_group_id            = aws_security_group.efs[0].id
   ip_protocol                  = "tcp"
   from_port                    = 2049
@@ -127,7 +127,7 @@ resource "aws_vpc_security_group_ingress_rule" "efs" {
 }
 
 # Private DNS makes ECR and Logs resolve to these endpoints for the whole VPC, so the services'
-# own ECR and Logs traffic uses them too (hence the services group below).
+# own ECR and Logs traffic uses them too (hence the service groups below).
 resource "aws_vpc_endpoint" "models_interface" {
   for_each            = local.model_endpoints
   vpc_id              = aws_vpc.main.id
@@ -164,10 +164,10 @@ resource "aws_vpc_endpoint" "models_interface" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "endpoints" {
-  for_each = local.models_endpoints ? {
-    models   = aws_security_group.models[0].id
-    services = aws_security_group.services.id
-  } : {}
+  for_each = local.models_endpoints ? merge(
+    { models = aws_security_group.models[0].id, one-shots = aws_security_group.one_shots.id },
+    { for k, g in aws_security_group.unit : "unit-${k}" => g.id },
+  ) : {}
   security_group_id            = aws_security_group.endpoints[0].id
   ip_protocol                  = "tcp"
   from_port                    = 443
@@ -300,7 +300,7 @@ resource "aws_cloudwatch_log_group" "models" {
 resource "aws_iam_role" "model_execution" {
   count              = local.models_on ? 1 : 0
   name_prefix        = "${substr(var.name, 0, 20)}-model-x-"
-  assume_role_policy = local.ecs_tasks_trust
+  assume_role_policy = local.ecs_tasks_trust_execution
 }
 
 resource "aws_iam_role_policy_attachment" "model_execution" {
