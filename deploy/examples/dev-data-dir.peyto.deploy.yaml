@@ -9,4 +9,4 @@ secrets:
 sso:
   provider: none
 storage:
-  data_dir: /srv/peyto
+  data_dir: /srv/peyto-data

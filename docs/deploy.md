@@ -509,11 +509,11 @@ For a permanent, known location, set `storage.data_dir` in the deployment file (
 
 ```yaml
 storage:
-  data_dir: /srv/peyto
+  data_dir: /srv/peyto-data
 ```
 
 The path must be absolute. `peyto-deploy` then declares each persistent volume as a local-driver
-volume bound to `<data_dir>/<volume>`, so the service definitions stay as they are and the model
+volume bound to `<data_dir>/<name>/<volume>` (`<name>` is the deployment name, so two deployments can share one `data_dir` without sharing a database), so the service definitions stay as they are and the model
 launcher's volume-subpath mounts of `peyto-runs` keep working. The folders are
 `pgdata`, `feastdata`, `marquezdata`, `mlartifacts`, `schedulerdata`, `prefectdata`,
 `registry-data` and `peyto-runs` on `compose`, with `miniodata` and `caddy-data` in place of
@@ -521,8 +521,8 @@ launcher's volume-subpath mounts of `peyto-runs` keep working. The folders are
 space that a worker rebuilds on every job (see Local dev stack). `aws` rejects the field, because
 its data lives in RDS, EFS and S3.
 
-`peyto-deploy compose -- up` (also `create`, `run`, `start` and `restart`) creates the missing
-folders first, because Docker refuses to start a bind volume whose folder does not exist. `check`
+`peyto-deploy render` creates the folders, and `compose` creates any that are missing before every
+command except the read-only ones (`ps`, `logs`, `config`, `down`, `stop` and the like), because Docker refuses to start a bind volume whose folder does not exist. `check`
 reports a missing folder, and a `data_dir` this user cannot write to. With `data_dir` set,
 `down -v` no longer deletes the data: it removes the volume definitions, and the next `up` binds
 the same folders again. To start empty on purpose, stop the stack and delete the folder.
@@ -535,17 +535,21 @@ in `mlartifacts` are plain files and can be copied at any time.
 
 Permissions. On Docker Desktop (macOS) file sharing maps ownership, so nothing needs setting; the
 folder must sit in a path Docker Desktop shares (your home folder or `/private/tmp` are). On
-Linux the folders belong to whoever ran `peyto-deploy`. The Postgres images change the owner of
-their own folder when they start as root, but `mlflow`, the workers and the model-launcher's runs
-run as uid 10001, so create or change the owner before the first start.
+Linux, create `data_dir` yourself or run `peyto-deploy` as a user who can write it; the folders
+it creates belong to that user. The Postgres images change the owner of their own folders
+(`pgdata`, `feastdata`, `marquezdata`) when they start as root. The services that run as uid
+10001 (`mlflow`, the workers, the scheduler and the launcher's model runs) need to write the
+others, so change their owner once, after `render` and before the first start.
 
 ```bash
-sudo install -d -o 10001 -g 10001 /srv/peyto
-sudo chown -R 10001:10001 /srv/peyto/mlartifacts /srv/peyto/peyto-runs /srv/peyto/schedulerdata
+uv run peyto-deploy -c peyto.deploy.yaml render
+sudo chown -R 10001:10001 /srv/peyto-data/peyto/{mlartifacts,schedulerdata,peyto-runs}
 ```
 
-Run `peyto-deploy` as a user who can write `data_dir` (it creates the folders), then `chown` the
-three folders above. Do not move `data_dir` under a running stack: Compose refuses a volume whose
+On compose-cloud, `miniodata` and `caddy-data` take the place of `mlartifacts`; their images
+run as root, so they need no change.
+
+Do not move `data_dir` under a running stack: Compose refuses a volume whose
 definition changed. After changing it, or after adding it to a deployment that already has named
 volumes, run `down -v` once; the old named volumes (and their data) are then deleted, so copy
 anything you need first. The `docker compose up` without `peyto-deploy` always uses the named

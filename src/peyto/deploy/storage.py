@@ -7,6 +7,7 @@ files of the workers and the monitor, rebuilt on every job) stay Docker-managed.
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -39,18 +40,23 @@ def volume_dirs(config: DeployConfig) -> dict[str, Path]:
     """Volume name -> host directory it is bound to; empty without ``storage.data_dir``."""
     if config.storage.data_dir is None:
         return {}
-    root = Path(config.storage.data_dir)
+    root = Path(config.storage.data_dir) / config.name  # one folder per deployment
     return {name: root / name for name in PERSISTENT_VOLUMES.get(config.target, ())}
 
 
 def ensure_data_dirs(config: DeployConfig) -> list[Path]:
-    """Create the data directory and one folder per persistent volume; return the new ones.
+    """Create the data directory, its ``<name>`` folder and one per persistent volume.
+
+    Returns the folders that were new.
 
     Raises:
-        OSError: A directory cannot be created (permissions, a file in the way).
+        OSError: A directory cannot be created (permissions), or a file is in the way
+            (``NotADirectoryError``).
     """
     created = []
     for path in _all_dirs(config):
+        if path.exists() and not path.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
         if not path.is_dir():
             path.mkdir(parents=True, exist_ok=True)
             created.append(path)
@@ -66,7 +72,12 @@ def data_dir_problems(config: DeployConfig) -> list[str]:
     if config.storage.data_dir is None:
         return []
     root = Path(config.storage.data_dir)
-    problems = [f"missing data dir: {path}" for path in _all_dirs(config) if not path.is_dir()]
+    problems = []
+    for path in _all_dirs(config):
+        if path.exists() and not path.is_dir():
+            problems.append(f"not a directory: {path}")
+        elif not path.exists():
+            problems.append(f"missing data dir: {path}")
     if root.is_dir() and not os.access(root, os.W_OK | os.X_OK):
         problems.append(f"data dir is not writable by this user: {root}")
     return problems
@@ -75,4 +86,5 @@ def data_dir_problems(config: DeployConfig) -> list[str]:
 def _all_dirs(config: DeployConfig) -> list[Path]:
     if config.storage.data_dir is None:
         return []
-    return [Path(config.storage.data_dir), *volume_dirs(config).values()]
+    root = Path(config.storage.data_dir)
+    return [root, root / config.name, *volume_dirs(config).values()]

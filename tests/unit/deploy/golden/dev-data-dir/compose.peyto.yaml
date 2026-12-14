@@ -39,46 +39,46 @@ volumes:
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/pgdata
+      device: /srv/peyto-data/peyto/pgdata
   feastdata:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/feastdata
+      device: /srv/peyto-data/peyto/feastdata
   marquezdata:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/marquezdata
+      device: /srv/peyto-data/peyto/marquezdata
   mlartifacts:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/mlartifacts
+      device: /srv/peyto-data/peyto/mlartifacts
   schedulerdata:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/schedulerdata
+      device: /srv/peyto-data/peyto/schedulerdata
   prefectdata:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/prefectdata
+      device: /srv/peyto-data/peyto/prefectdata
   registry-data:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/registry-data
+      device: /srv/peyto-data/peyto/registry-data
   peyto-runs:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: /srv/peyto/peyto-runs
+      device: /srv/peyto-data/peyto/peyto-runs

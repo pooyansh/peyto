@@ -110,6 +110,7 @@ services:
     environment:
       MARQUEZ_HOST: marquez
       MARQUEZ_PORT: "5000"
+      WEB_PORT: "3000"  # the image exits without it
     ports: ["127.0.0.1:3000:3000"]
     depends_on:
       marquez: {condition: service_healthy}
