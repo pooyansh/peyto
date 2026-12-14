@@ -71,7 +71,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <div role="tabpanel" id="p-overview" aria-labelledby="t-overview" data-tab="overview">
 <header class="band hero"><div class="wrap">
 <h1>Forecast platform v0: one Postgres, three queues, no broker</h1>
-<p class="lede">FastAPI is the only entry point. State lives in Postgres, split by workload: the platform database holds specs, jobs, forecasts, monitoring metrics and the MLflow backend, and the <b>feature store has its own Postgres service</b> (registry, offline and online stores), so heavy point-in-time joins never compete with the job queue. Every component takes its own connection string, so storage scales out by configuration: read replicas, one component per instance, forecasts sharded by spec. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is moving the <code>@champion</code> alias in MLflow. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. Time is user-defined per spec: a grid of periods (every 10 minutes, every day, market days, market-hour bars, or a plugin), a data lag, and run rules. Origins and forecast targets are period starts, so the same platform runs a 10-minute and a daily forecast. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars.</p>
+<p class="lede">FastAPI is the only entry point. State lives in Postgres, split by workload: the platform database holds specs, jobs, forecasts, monitoring metrics and the MLflow backend, and the <b>feature store has its own Postgres service</b> (registry, offline and online stores), so heavy point-in-time joins never compete with the job queue. Every component takes its own connection string, so storage scales out by configuration: read replicas, one component per instance, forecasts sharded by spec. Experimentation and inference run as separate processes on separate queues and share one image. Inference has two paths: a batch worker and an online <code>serve</code> endpoint that reads Feast's online store. The only bridge between them is a promotion through the API, recorded in <code>core.promotions</code>; MLflow's <code>@champion</code> alias only mirrors it. Model code runs through an executor: in the worker's own process by default, or in a digest-pinned model image with no network when its plugin is not in the platform image or the spec asks for isolation. Monitoring is deliberately small: job health, input checks and accuracy once actuals arrive. Every run emits OpenLineage events, so any forecast traces back to its source tables, Feast feature views and model version. Time is user-defined per spec: a grid of periods (every 10 minutes, every day, market days, market-hour bars, or a plugin), a data lag, and run rules. Origins and forecast targets are period starts, so the same platform runs a 10-minute and a daily forecast. A replaceable scheduler (Prefect for now) decides when runs happen. The whole stack starts with <code>docker compose up</code> and moves to a VM by changing env vars. An OpenTofu module deploys the same image to AWS (ECS Fargate).</p>
 
 <figure class="map">
 <div class="scroll">
@@ -85,12 +85,12 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <rect class="sec" x="944" y="20" width="276" height="150" rx="14"/><text class="sl" x="958" y="42">Lineage</text>
 <rect class="sec" x="944" y="210" width="276" height="400" rx="14"/><text class="sl" x="958" y="232">Feature store</text>
 <rect class="sec" x="20" y="360" width="150" height="250" rx="14"/><text class="sl" x="34" y="382">Monitoring</text>
-<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — platform Postgres + separate feature-store Postgres (local Docker now, scale out by config)</text>
-<rect class="sec" x="20" y="20" width="400" height="110" rx="14"/><text class="sl" x="34" y="42">Scheduler — optional profile (Prefect), or cron</text>
+<rect class="sec" x="20" y="650" width="1200" height="165" rx="14"/><text class="sl" x="34" y="805">Storage — platform, feature-store and Marquez Postgres servers (local Docker now, scale out by config)</text>
+<rect class="sec" x="20" y="20" width="400" height="110" rx="14"/><text class="sl" x="34" y="42">Scheduler — built-in loop, Prefect (optional profile) or cron</text>
 <rect class="bx" x="35" y="52" width="140" height="66" rx="10" style="stroke-dasharray:5 4"/>
 <text class="t" x="105" y="79" text-anchor="middle">prefect-server</text>
 <text class="s" x="105" y="101" text-anchor="middle">UI · schedules</text>
-<rect class="bx" x="205" y="52" width="160" height="66" rx="10" style="stroke-dasharray:5 4"/>
+<rect class="bx" x="205" y="52" width="160" height="66" rx="10"/>
 <text class="t" x="285" y="79" text-anchor="middle">scheduler</text>
 <text class="s" x="285" y="101" text-anchor="middle">fires chains</text>
 <line class="ln" x1="205" y1="85" x2="177" y2="85" marker-end="url(#ah)"/>
@@ -121,7 +121,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <text class="m" x="800" y="554" text-anchor="middle">queue: inference</text>
 <rect class="bx" x="960" y="65" width="240" height="90" rx="10"/>
 <text class="t" x="1080" y="92" text-anchor="middle">OpenLineage client</text>
-<text class="s" x="1080" y="114" text-anchor="middle">→ Marquez (optional UI)</text>
+<text class="s" x="1080" y="114" text-anchor="middle">→ Marquez (UI optional)</text>
 <text class="m" x="1080" y="136" text-anchor="middle">jobs · runs · datasets</text>
 <rect class="bx" x="1000" y="250" width="204" height="100" rx="10"/>
 <text class="t" x="1102" y="278" text-anchor="middle">Feast · offline</text>
@@ -152,9 +152,9 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <rect class="db" x="720" y="690" width="160" height="90" rx="10"/>
 <text class="t" x="800" y="722" text-anchor="middle">forecast schema</text>
 <text class="s" x="800" y="746" text-anchor="middle">forecasts · staging</text>
-<rect class="dbo" x="900" y="690" width="104" height="90" rx="10"/>
+<rect class="db" x="900" y="690" width="104" height="90" rx="10"/>
 <text class="t" x="952" y="722" text-anchor="middle">marquez</text>
-<text class="s" x="952" y="746" text-anchor="middle">optional</text>
+<text class="s" x="952" y="746" text-anchor="middle">own server</text>
 <rect class="db" x="1024" y="690" width="156" height="90" rx="10"/>
 <text class="t" x="1102" y="722" text-anchor="middle">feast-db</text>
 <text class="s" x="1102" y="746" text-anchor="middle">registry · offline</text>
@@ -189,12 +189,12 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <text class="s" x="103" y="632">accuracy + checks</text>
 </svg>
 </div>
-<figcaption>The scheduler only fires chains through the API; ordering is enforced by the job queue, so the scheduler can be replaced (or be plain cron) without touching the rest. Dashed frames are the seven parts. Arrows point from the caller to what it calls or writes. Storage blocks sit under the part that writes them. The model registry is highlighted because moving its <code>@champion</code> alias, through the API, is the only path from experimentation into inference. Batch jobs read Feast offline (point-in-time). <code>serve</code> reads Feast online, which a scheduled materialize job keeps current. Dashed boxes are optional: the Prefect scheduler (cron can replace it) and Marquez. On narrow screens the drawing scrolls sideways.</figcaption>
+<figcaption>The scheduler only fires chains through the API; ordering is enforced by the job queue, so the scheduler can be replaced (or be plain cron) without touching the rest. Dashed frames are the seven parts. Arrows point from the caller to what it calls or writes. Storage blocks sit under the part that writes them. The model registry is highlighted because a promotion through the API is the only path from experimentation into inference. The champion is the latest completed promotion in <code>core.promotions</code>, and the registry's <code>@champion</code> alias mirrors it. Batch jobs read Feast offline (point-in-time). <code>serve</code> reads Feast online, which a scheduled materialize job keeps current. The dashed box is optional: Prefect, an alternative to the built-in scheduler (cron can replace both). Model containers, which the workers start through an executor, are on the Models &amp; jobs tab. On narrow screens the drawing scrolls sideways.</figcaption>
 </figure>
 
 <div class="figs">
-<div><b>8</b><span>core containers; Prefect (2) and Marquez (2) are optional profiles</span></div>
-<div><b>2</b><span>stateful services: the platform Postgres (<code>forecast_app</code>, <code>mlflow</code>; prefect and marquez with their profiles) and the feature-store Postgres</span></div>
+<div><b>11</b><span>long-running containers, plus the <code>migrate</code> and <code>feast-apply</code> one-shots; serve, Prefect (2), the Marquez UI, a model registry and the model launcher are optional profiles</span></div>
+<div><b>3</b><span>Postgres servers: the platform (<code>forecast_app</code>, <code>mlflow</code>), the feature store and Marquez</span></div>
 <div><b>3</b><span>job queues: experiment, inference, monitoring</span></div>
 <div><b>0</b><span>message brokers or cloud dependencies</span></div>
 </div>
@@ -208,7 +208,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>APP-1</td><td>Application</td><td>Register, validate (all four layers) and version ForecastSpecs</td><td>An edit creates version n+1. Old versions are unchanged. The content hash appears in run manifests.</td></tr>
 <tr><td>APP-2</td><td>Application</td><td>Submit backtest, train, predict and evaluate runs asynchronously</td><td>Returns <code>202 {job_id}</code>. A repeated <code>idempotency_key</code> returns the same job.</td></tr>
 <tr><td>APP-3</td><td>Application</td><td>Job status, listing and cancel</td><td>States: <code>PENDING → RUNNING → SUCCEEDED | FAILED</code>; <code>PENDING → CANCELLED</code>; <code>PENDING → UPSTREAM_FAILED</code> when a dependency fails or is cancelled; <code>RUNNING → PENDING</code> when a lease expires with attempts left; <code>FAILED | CANCELLED | UPSTREAM_FAILED → PENDING</code> (attempts reset) when a chain is resent. Nothing else.</td></tr>
-<tr><td>APP-4</td><td>Application</td><td>Promote a registered <code>@challenger</code> version to <code>@champion</code> through the gate</td><td>Refused (409, with reasons) if any gate check fails or no approver. Every move writes an audit row and a lineage event.</td></tr>
+<tr><td>APP-4</td><td>Application</td><td>Promote a registered <code>@challenger</code> version to <code>@champion</code> through the gate</td><td>Refused (409, with reasons) if any gate check fails or no approver. Every move writes an audit row and a lineage event. The champion is the latest DONE row of <code>core.promotions</code>; the MLflow alias only mirrors it, so an alias written outside the API changes nothing.</td></tr>
 <tr><td>APP-5</td><td>Application</td><td>Read forecasts by spec and origin, and monitoring results</td><td>Paged responses. No endpoint returns an unbounded row set.</td></tr>
 <tr><td>APP-6</td><td>Application</td><td>Roll back to the previous champion in one call</td><td><code>@champion</code> returns to <code>@previous_champion</code>. Audited. The next predict uses it.</td></tr>
 <tr><td>APP-7</td><td>Application</td><td>API keys map to a principal and roles; <code>submitted_by</code> recorded on chains, jobs, promotions</td><td>A modeler key can't promote. An approver can't promote a version they trained.</td></tr>
@@ -219,7 +219,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>TIME-5</td><td>Time</td><td>A target period is scorable once <code>end + data_lag ≤ as_of</code></td><td>Evaluate scores exactly the matured periods on any grid.</td></tr>
 <tr><td>TIME-6</td><td>Time</td><td>Forecast gap: <code>horizon: {steps: H, gap: g}</code> targets periods g+1 … g+H after origin</td><td>Output, publishing and accuracy carry h = g+1 … g+H. Recursive models roll through the gap but don't publish it.</td></tr>
 <tr><td>TIME-7</td><td>Time</td><td>Lags, seasonality and windows are grid periods or wall-clock durations (<code>{every: 1d}</code>) resolved through the grid</td><td>On a session grid, <code>{every: 1d}</code> is the same bar on the previous listed day, and null after a holiday. <code>history_window</code> is checked against the resolved maximum.</td></tr>
-<tr><td>CMP-1</td><td>Compute</td><td>Discover model plugins via entry points; only conformance-passing plugins usable</td><td><code>GET /v1/plugins</code> lists capabilities and params schema. A failing plugin is rejected at spec validation.</td></tr>
+<tr><td>CMP-1</td><td>Compute</td><td>Discover model plugins via entry points or the model image catalog; only conformance-passing plugins usable</td><td><code>GET /v1/plugins</code> lists installed plugins and active model images with capabilities and params schema, and for an image the conformance result recorded when it was built. A failing plugin is rejected at spec validation.</td></tr>
 <tr><td>CMP-2</td><td>Compute</td><td>Backtest with expanding or sliding origins</td><td>Metrics stored by series × h × origin, plus aggregates in MLflow.</td></tr>
 <tr><td>CMP-3</td><td>Compute</td><td>Train and register as <code>@challenger</code></td><td>A new model version exists with manifest tags. Zero-shot plugins register without a fit.</td></tr>
 <tr><td>CMP-4</td><td>Compute</td><td>Batch predict for one origin with the champion pinned</td><td>The run record holds a version number, not an alias. The origin's forecast rows appear atomically, with its ledger row.</td></tr>
@@ -230,6 +230,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>CMP-9</td><td>Compute</td><td>Recursive, direct and multi-output models use the same frames, with one Feast fetch per forecast</td><td>Two Feast calls per origin regardless of H. ŷ never written to Feast. Same output from batch and online for the same inputs.</td></tr>
 <tr><td>CMP-10</td><td>Compute</td><td>Fenced completion and publishing: only the current lease holder can heartbeat, finish or publish, and only through <code>core.publish_forecast</code></td><td>A reaped worker can't stage, finish or publish. Staging is per attempt. The heartbeat stops before publishing. Published rows are never changed or dropped. <code>inf_role</code> has no DDL rights. Tested.</td></tr>
 <tr><td>CMP-11</td><td>Compute</td><td>Defer with backoff instead of failing when inputs are late</td><td>A deferred attempt isn't claimable before its backoff, which is clamped to the deadline, and doesn't count toward max attempts. Deferral is refused once the deadline has passed, and always when as_of is pinned (rerun, default backfill); the job then fails. A resend sets <code>attempt_base = attempts</code> and <code>deferrals = 0</code>, so the new budget is exactly max attempts. Attempt numbers stay unique. Tested.</td></tr>
+<tr><td>CMP-12</td><td>Compute</td><td>Model code runs through an executor. A fit runs in a digest-pinned model image only when its plugin is not installed in the platform image, the spec pins <code>model.image</code> or its compute profile is isolated</td><td>The image is chosen at job creation (<code>fit_image</code>) and is the same for the backtest and the train of a chain; with no usable image, or workers without a container executor, the request is a 422. A version runs where it was trained. <code>serve</code> refuses a champion that needs a model image. A model container has no network (on ECS, no route but the image and log endpoints), a read-only root, no capabilities and no secrets, and the worker validates every output before it publishes or registers.</td></tr>
 <tr><td>RET-1</td><td>Compute</td><td>The spec declares one or more retraining rules, each with its own strategy (<code>full</code>: from scratch on a window; <code>incremental</code>: warm start from the champion on data since its training cutoff, with a bounded budget) and its own cadence (cron and/or a decay trigger)</td><td>A spec with a nightly incremental rule and a weekly full rule validates; each rule fires on its own schedule; the rule name and the strategy actually used are recorded on the job and the resulting model version.</td></tr>
 <tr><td>RET-2</td><td>Compute</td><td>Plugins declare which strategies they support; incremental training is an optional plugin method</td><td>A plugin without <code>fit_incremental</code> declares <code>retrain_strategies = ("full",)</code> and passes conformance; one with it also passes an incremental-conformance check (warm start beats or matches a cold start on the new window; save/load round-trips).</td></tr>
 <tr><td>RET-3</td><td>Compute</td><td>Fallback to full retrain when incremental isn't available or fails</td><td>Incremental requested on a full-only plugin runs a full retrain and records <code>fallback_reason: unsupported</code>; an incremental attempt that fails or fails the refit gate is retried once as full (<code>fallback_reason: incremental_failed</code> / <code>refit_gate_failed</code>). Never silent: the reason is on the job, the version tags and the console.</td></tr>
@@ -242,7 +243,7 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>FS-5</td><td>Feature store</td><td>Known-future events served point-in-time offline and materialized ahead online</td><td>A backtest from before an announcement doesn't see the event. An announced event is online for all its future target periods within one materialize run.</td></tr>
 <tr><td>FS-6</td><td>Feature store</td><td>scheduled_at gives origin (TIME-2); each attempt reads at its own as_of (claim time); history must end exactly at origin</td><td>Daily market grid: at 06:15 Tuesday, origin is Monday and h = 1 is Tuesday. 10-minute grid: at 10:23, origin is the 10:10 bar and h = 1 is 10:20. A late build heals on a deferred retry with a fresh as_of. Past the deadline the job fails and alerts. Tested.</td></tr>
 <tr><td>FS-7</td><td>Feature store</td><td>Event moves and cancellations leave no ghost; late-loaded revisions aren't skipped</td><td>The old period shows no event after the revision. A revision loaded late is expanded. Tested.</td></tr>
-<tr><td>STO-1</td><td>Storage</td><td>All state in Postgres, split by workload: the platform Postgres (<code>forecast_app</code>, <code>mlflow</code>, plus <code>prefect</code> and <code>marquez</code> when those profiles are on) and a separate feature-store Postgres (Feast registry, offline and online stores)</td><td>Stopping every container except the two Postgres services and the artifact volume loses nothing. A backtest's point-in-time join on the feature store doesn't change queue claim latency.</td></tr>
+<tr><td>STO-1</td><td>Storage</td><td>All state in Postgres, split by workload: the platform Postgres (<code>forecast_app</code>, <code>mlflow</code>), a separate feature-store Postgres (Feast registry, offline and online stores) and Marquez's own Postgres</td><td>Stopping every container except the three Postgres services and the artifact volume loses nothing. A backtest's point-in-time join on the feature store doesn't change queue claim latency.</td></tr>
 <tr><td>STO-3</td><td>Storage</td><td>Every component takes its own connection string (platform DSN, feature-store config, MLflow tracking URI, console DSN); no code assumes a shared connection or queries across databases</td><td>Moving any one database to its own instance, or pointing read-only roles at a replica, is a configuration change. Tested by running the suite with the platform and feature-store databases on different servers.</td></tr>
 <tr><td>STO-2</td><td>Storage</td><td>Published forecasts are immutable, with exactly one official forecast per spec and origin, at any cadence</td><td>A second official publish for the same spec and origin hits the <code>forecast.published</code> primary key and its job ends <code>FAILED</code> (already published). Re-runs write to <code>adhoc_forecasts</code>. Replacing an official forecast is a separate, approver-only operation that supersedes the ledger row and its rows in one transaction. Partition count stays bounded at a 10-minute cadence. Tested.</td></tr>
 <tr><td>SCH-1</td><td>Scheduler</td><td>Create runs from each spec's run rules (<code>on: period</code> or <code>cron</code>) and on events, sending the scheduled instant as <code>scheduled_at</code></td><td>A late or retried trigger sends the same scheduled_at, gets the same origin and resolves to the same jobs. Ticks inside one period collapse to one chain. as_of is never set by the scheduler.</td></tr>
@@ -265,14 +266,14 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 <tr><td>Portability</td><td>Runs from one compose file. Local Docker → VM by env vars only. No vendor SDK outside adapters.</td><td>CI runs the end-to-end test on <code>docker compose up</code>.</td></tr>
 <tr><td>Reproducibility</td><td>The same manifest on the same data reproduces the forecast</td><td>Bit-identical for deterministic plugins; within declared tolerance otherwise</td></tr>
 <tr><td>Lineage completeness</td><td>Every run traceable from forecast row back to source tables and model version</td><td>100% of runs have a terminal OpenLineage event. Emission adds under 1 s per job and never fails a job.</td></tr>
-<tr><td>Isolation</td><td>Experimentation and inference cannot write each other's outputs</td><td>Enforced by DB grants and registry adapter mode. Covered by tests.</td></tr>
+<tr><td>Isolation</td><td>Experimentation and inference cannot write each other's outputs</td><td>Enforced by DB grants and registry adapter mode. Model containers have no route to Postgres. Covered by tests.</td></tr>
 <tr><td>Reliability</td><td>No lost or half-published work</td><td>An API restart loses no jobs. Stale jobs requeue within about 2 min (120 s lease plus one claim cycle). A worker that lost its lease can't heartbeat, finish or publish (fencing). A failed batch is never visible.</td></tr>
 <tr><td>Performance</td><td>Control plane stays responsive. Jobs start promptly.</td><td>Control endpoints p95 under 200 ms. Job pickup within 10 s (5 s poll). Online forecast for up to 100 series with CPU models p95 under 500 ms. On a 10-minute grid, claim → publish of one predict completes well within one period. Proposed targets, to confirm with load.</td></tr>
 <tr><td>Schedule reliability</td><td>Scheduled work runs on time</td><td>Each deadline is met or alerted. Late runs are visible in the scheduler UI.</td></tr>
 <tr><td>Feature freshness</td><td>Online features are current enough to forecast from</td><td>Online store at most one period plus <code>data_lag</code> behind the offline store (e.g. 26 h for daily sources, 12 minutes for a 10-minute grid; set per spec). Online/offline skew sample: zero mismatches.</td></tr>
 <tr><td>Scalability</td><td>Scale by adding processes and storage nodes, not redesigning</td><td>API stateless. Workers added per queue. <code>SKIP LOCKED</code> prevents double claims. Storage follows the scale-out path on the Components tab: read replicas, one component per instance, forecasts sharded by spec, old partitions tiered to Parquet; feature-store offline and online stores swap by Feast config.</td></tr>
 <tr><td>Observability</td><td>Every log line and metric ties to a run</td><td>Structured JSON logs carry <code>run_id</code> and <code>job_id</code>. <code>/healthz</code> and <code>/readyz</code> exist.</td></tr>
-<tr><td>Security</td><td>Least privilege and no secrets in specs</td><td>Secrets from env only. API keys map to a principal and roles (viewer, modeler, approver, admin, service), and promotion requires approver ≠ author. Per-service DB roles (<code>exp_role</code>, <code>inf_role</code>, <code>serve_role</code>; publishing only through definer functions). Pinned images. No runtime <code>pip install</code>.</td></tr>
+<tr><td>Security</td><td>Least privilege and no secrets in specs</td><td>Secrets from files or a secret manager (<code>_FILE</code>, <code>_SECRET</code>), never in specs, arguments or the rendered config. API keys map to a principal and roles (viewer, modeler, approver, admin, service), and promotion requires approver ≠ author. Per-service DB roles (<code>exp_role</code>, <code>inf_role</code>, <code>serve_role</code>; publishing only through definer functions). Pinned images. No runtime <code>pip install</code>. Model containers get no network, no secrets and no capabilities. Request bodies are capped and the role is checked before a spec is parsed. Known limits are listed in <a href="security-limits.md">security-limits.md</a>.</td></tr>
 <tr><td>Maintainability</td><td>Dependencies swappable and upgrades safe</td><td>Feast, MLflow and OpenLineage client pinned, each behind a port, each with an upgrade test.</td></tr>
 <tr><td>Testability</td><td>Behaviour proven before release</td><td>Plugin conformance suite, adapter tests against real containers, golden end-to-end backtest.</td></tr>
 <tr><td>Backup and recovery</td><td>Recoverable from host loss</td><td>Nightly <code>pg_dump</code> of all databases plus an artifact-volume snapshot. RPO 24 h. Restore rehearsed once before go-live.</td></tr>
@@ -281,97 +282,112 @@ svg .dbo{fill:none;stroke:#e6f5c8;stroke-width:1;stroke-dasharray:4 4}
 </div>
 <div role="tabpanel" id="p-components" aria-labelledby="t-components" data-tab="components" hidden>
 <section class="band" id="s-deploy"><div class="wrap">
-<h2>Eight core containers, two optional profiles, one image for all the platform services</h2>
-<p>The <code>api</code>, both workers, <code>serve</code> and <code>monitor</code> are the same Python package with different entrypoints. That keeps the model plugins, the Feast SDK and the metric library identical everywhere a forecast is produced or scored.</p>
+<h2>Eleven core containers, two one-shots and optional profiles, one image for all the platform services</h2>
+<p>The <code>api</code>, both workers, <code>serve</code>, <code>monitor</code>, <code>scheduler</code>, <code>console</code>, <code>model-launcher</code> and the two one-shots are the same Python package with different entrypoints. That keeps the model plugins, the Feast SDK and the metric library identical everywhere a forecast is produced or scored. A plugin that cannot live in that image runs in a model image of its own (see the Models &amp; jobs tab). The counts here are those of <code>compose.yaml</code>.</p>
 <table class="stack"><thead><tr><th>Container</th><th>Runs</th><th>Talks to</th><th>State</th></tr></thead><tbody>
-<tr><td><code>postgres</code></td><td>Platform Postgres 16 with databases <code>forecast_app</code> and <code>mlflow</code> (plus <code>prefect</code>, <code>marquez</code> with their profiles)</td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>postgres</code></td><td>Platform Postgres 16 with databases <code>forecast_app</code> and <code>mlflow</code></td><td>—</td><td>Named volume</td></tr>
 <tr><td><code>feast-db</code></td><td>Feature-store Postgres 16: Feast SQL registry, offline source tables (<code>features.*</code>) and online store (<code>online.*</code>)</td><td>—</td><td>Named volume</td></tr>
-<tr><td><code>mlflow</code></td><td><code>mlflow server</code>, tracking + model registry</td><td>Postgres (<code>mlflow</code> DB), artifact volume</td><td>Artifacts on a volume (MinIO/S3 later)</td></tr>
-<tr><td><code>api</code></td><td>FastAPI on Uvicorn. Validates, records, dispatches. Never trains or predicts in-request.</td><td>Postgres, MLflow (read and alias moves)</td><td>None</td></tr>
-<tr><td><code>worker-exp</code></td><td>Backtest, train, register</td><td>Postgres, Feast, MLflow (read/write)</td><td>None</td></tr>
-<tr><td><code>worker-inf</code></td><td>Batch predict for a given origin; materialize online features</td><td>Postgres, Feast, MLflow (read-only)</td><td>None</td></tr>
-<tr><td><code>serve</code></td><td>FastAPI on port 8001: online forecasts and what-if requests, using the pinned champion and Feast's online store</td><td>Feast online store, MLflow (read-only), Postgres as <code>serve_role</code> (inserts <code>forecast.online_requests</code> only)</td><td>None (model cached in memory)</td></tr>
+<tr><td><code>marquez-db</code></td><td>Marquez's own Postgres 16, so lineage never shares a server with the queue</td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>migrate</code>, <code>feast-apply</code> (one-shots)</td><td>Apply the platform and feature-store migrations, then the Feast registry. The services start after them.</td><td><code>postgres</code>, <code>feast-db</code></td><td>None</td></tr>
+<tr><td><code>mlflow</code></td><td><code>mlflow server</code>, tracking + model registry</td><td>Postgres (<code>mlflow</code> DB), artifact volume</td><td>Artifacts on a volume (MinIO/S3 in the cloud)</td></tr>
+<tr><td><code>api</code></td><td>FastAPI on Uvicorn. Validates, records, dispatches, promotes. Never trains or predicts in-request.</td><td>Postgres, MLflow (read and the alias mirror)</td><td>None</td></tr>
+<tr><td><code>worker-exp</code></td><td>Backtest, train, register</td><td>Postgres, Feast, MLflow (read/write); <code>model-launcher</code> when a model runs in a container</td><td>Run directories on the runs volume</td></tr>
+<tr><td><code>worker-inf</code></td><td>Batch predict for a given origin; materialize online features</td><td>Postgres, Feast, MLflow (read-only); <code>model-launcher</code> when a model runs in a container</td><td>Run directories on the runs volume</td></tr>
+<tr><td><code>serve</code> (profile <code>serve</code>)</td><td>FastAPI on port 8001: online forecasts and what-if requests, using the pinned champion and Feast's online store. Runs models in-process only.</td><td>Feast online store, MLflow (read-only), Postgres as <code>serve_role</code> (inserts <code>forecast.online_requests</code> only)</td><td>None (model cached in memory)</td></tr>
 <tr><td><code>monitor</code></td><td>One process, two loops: the checks loop (job health, input checks, freshness, deadlines, alert rules) and a claim loop on the <code>monitoring</code> queue for <code>evaluate</code> jobs. The claim loop uses the shared worker code (heartbeat, lease reaping).</td><td>Postgres, alert webhook</td><td>None</td></tr>
-<tr><td><code>prefect-server</code> (profile <code>scheduler</code>)</td><td>Prefect API and UI (port 4200), one replica, no Redis. Omit it if you schedule with cron.</td><td>Postgres (<code>prefect</code> DB)</td><td>In Postgres</td></tr>
-<tr><td><code>scheduler</code> (profile <code>scheduler</code>)</td><td>Small image (prefect + httpx). <code>serve()</code> fires chains from each spec's run rules (a tick for <code>on: period</code>, the user's cron otherwise). Replaceable by cron.</td><td><code>api</code>, <code>prefect-server</code></td><td>None</td></tr>
-<tr><td><code>marquez</code>, <code>marquez-web</code> (optional)</td><td>Lineage API and UI that receive OpenLineage events</td><td>Postgres (<code>marquez</code> DB)</td><td>In Postgres</td></tr>
+<tr><td><code>scheduler</code></td><td>The built-in scheduler: fires the chains of every spec's run rules and cron retrain rules through the API only, with its own <code>service</code> key. It stands down when <code>PEYTO_SCHEDULER_MODE=prefect</code>.</td><td><code>api</code></td><td>State file on a volume</td></tr>
+<tr><td><code>prefect-server</code>, <code>prefect-scheduler</code> (profile <code>prefect</code>)</td><td>Prefect API and UI (port 4200), and one Prefect deployment per schedule rule. An alternative to <code>scheduler</code>, not an addition: two schedulers would fire every chain twice.</td><td><code>api</code></td><td>Prefect's own volume</td></tr>
+<tr><td><code>marquez</code></td><td>Lineage API that receives OpenLineage events. Always on; emitters never wait for it.</td><td><code>marquez-db</code></td><td>In Postgres</td></tr>
+<tr><td><code>marquez-web</code> (profile <code>lineage-ui</code>)</td><td>Lineage UI</td><td><code>marquez</code></td><td>None</td></tr>
+<tr><td><code>console</code></td><td>Read-only web console on port 8002. <code>PEYTO_CONSOLE_AUTH</code> must be set; <code>none</code> is for local development only.</td><td>Postgres as <code>console_role</code></td><td>None</td></tr>
+<tr><td><code>registry</code> (profile <code>registry</code>)</td><td>Local OCI registry for model images on <code>127.0.0.1:5050</code></td><td>—</td><td>Named volume</td></tr>
+<tr><td><code>model-launcher</code> (profile <code>executor</code>)</td><td><code>peyto-launcher</code>, the only service that holds the Docker socket. Starts model containers from a fixed template.</td><td>Docker daemon; only the workers reach it, on the internal <code>launcher</code> network</td><td>None</td></tr>
 </tbody></table>
-<div class="pre"><button class="cp" type="button">Copy</button><pre><code>services:
-  postgres:
+<div class="pre"><button class="cp" type="button">Copy</button><pre><code>services:                                   # an excerpt of compose.yaml
+  postgres:                                 # forecast_app + mlflow
     image: postgres:16
-    environment: { POSTGRES_PASSWORD: ${PG_PASSWORD} }
-    volumes: [pgdata:/var/lib/postgresql/data, ./db/init:/docker-entrypoint-initdb.d]  # forecast_app, mlflow + roles
-    healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 5s }
+    volumes: [pgdata:/var/lib/postgresql/data, ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/01-mlflow.sql:ro]
   feast-db:                                 # feature store on its own server: heavy point-in-time joins
-    image: postgres:16                      # never compete with the job queue; swap for a warehouse /
-    environment: { POSTGRES_DB: feast, POSTGRES_USER: feast, POSTGRES_PASSWORD: ${FEAST_PW} }
-    volumes: [feastdata:/var/lib/postgresql/data]   # Redis online store later, by Feast config only
-    healthcheck: { test: ["CMD-SHELL", "pg_isready -U feast"], interval: 5s }
+    image: postgres:16                      # never compete with the job queue
+    environment: { POSTGRES_DB: peyto_features }
+    volumes: [feastdata:/var/lib/postgresql/data]
+  marquez-db:                               # lineage on its own server too (STO-1)
+    image: postgres:16
+    volumes: [marquezdata:/var/lib/postgresql/data]
+  migrate:                                  # one-shot: platform, then feature-store migrations
+    image: peyto/platform:${PEYTO_VERSION}
+    command: sh -c 'peyto-migrate --dir migrations ... &amp;&amp; peyto-migrate --dir features ...'
+  feast-apply:                              # one-shot after migrate: the Feast registry
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-feast-apply
   mlflow:
-    image: forecast/mlflow:local            # mlflow + psycopg2, pinned
+    image: peyto/mlflow:${MLFLOW_VERSION}   # mlflow + psycopg2 + boto3, base pinned by digest
     command: >
       mlflow server --host 0.0.0.0 --port 5000
-      --backend-store-uri postgresql://mlflow:${MLFLOW_PW}@postgres/mlflow
+      --backend-store-uri postgresql+psycopg2://postgres@postgres:5432/mlflow
       --artifacts-destination /mlartifacts --serve-artifacts
     volumes: [mlartifacts:/mlartifacts]
-    depends_on: { postgres: { condition: service_healthy } }
-  api:
-    image: forecast/platform:${VERSION}
-    command: uvicorn forecast.api.main:app --host 0.0.0.0 --port 8000
-    env_file: [.env, .env.api]              # api_role
-    ports: ["8000:8000"]
-  worker-exp:
-    image: forecast/platform:${VERSION}
-    command: forecast-worker --queue experiment
-    env_file: [.env, .env.exp]              # DB role exp_role, registry mode read_write
-  worker-inf:
-    image: forecast/platform:${VERSION}
-    command: forecast-worker --queue inference
-    env_file: [.env, .env.inf]              # DB role inf_role, registry mode read_only
-  serve:
-    image: forecast/platform:${VERSION}
-    command: uvicorn forecast.serve.main:app --host 0.0.0.0 --port 8001
-    env_file: [.env, .env.serve]            # serve_role: read forecasts, insert online_requests; read-only registry
-    ports: ["8001:8001"]
-  monitor:
-    image: forecast/platform:${VERSION}
-    command: forecast-monitor --config /etc/forecast/monitoring.yaml --queue monitoring
-    env_file: [.env, .env.monitor]          # monitor_role; one process, two loops: checks + claim loop for evaluate jobs
-    restart: unless-stopped
-  prefect-server:                           # optional: docker compose --profile scheduler up (or use cron)
-    image: prefecthq/prefect:${PREFECT_VERSION}   # pinned, e.g. 3.x
-    profiles: [scheduler]
-    command: prefect server start --host 0.0.0.0
-    environment:
-      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:${PREFECT_PW}@postgres:5432/prefect
-    ports: ["4200:4200"]
-  scheduler:
-    image: forecast/scheduler:${VERSION}    # prefect + httpx only; the platform image has no Prefect
-    profiles: [scheduler]
-    command: python serve.py
-    environment:
-      PREFECT_API_URL: http://prefect-server:4200/api
-      FORECAST_API_URL: http://api:8000
-      FORECAST_API_KEY: ${SCHEDULER_API_KEY}
-    depends_on: [prefect-server, api]
-  marquez:                                  # optional: docker compose --profile lineage up
+  marquez:                                  # always on; emitters never wait for it
     image: marquezproject/marquez:${MARQUEZ_VERSION}
-    profiles: [lineage]
-    environment: { MARQUEZ_PORT: 5000, POSTGRES_HOST: postgres, POSTGRES_DB: marquez,
-                   POSTGRES_USER: marquez, POSTGRES_PASSWORD: ${MARQUEZ_PW} }
-    ports: ["5002:5000"]                    # host 5002, since MLflow already uses 5000
+    ports: ["127.0.0.1:5002:5000"]          # host 5002, since MLflow already uses 5000
+  api:
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-api --host 0.0.0.0 --port 8000
+    environment: { PEYTO_API_DSN: postgresql://api_role@postgres:5432/forecast_app }
+    ports: ["127.0.0.1:8000:8000"]
+  worker-exp:
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-worker --queue experiment
+    environment: { PEYTO_APP_DSN: postgresql://exp_role@postgres:5432/forecast_app }
+    volumes: [workdir-exp:/var/lib/peyto/work, peyto-runs:/var/lib/peyto/runs]
+  worker-inf:
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-worker --queue inference
+    environment: { PEYTO_APP_DSN: postgresql://inf_role@postgres:5432/forecast_app }
+    volumes: [workdir-inf:/var/lib/peyto/work, peyto-runs:/var/lib/peyto/runs]
+  monitor:                                  # checks loop + claim loop for evaluate jobs
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-monitor --config /etc/peyto/monitoring.yaml
+    environment: { PEYTO_MONITOR_DSN: postgresql://monitor_role@postgres:5432/forecast_app }
+  scheduler:                                # built-in; fires chains through the API only
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-scheduler --api http://api:8000 --key-file /var/lib/peyto/scheduler/key
+  console:                                  # read-only, as console_role
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-console --host 0.0.0.0 --port 8002
+    environment: { PEYTO_CONSOLE_AUTH: none }   # local only; the cloud overlay sets proxy
+  serve:                                    # needs PEYTO_SERVE_SPECS, so it is a profile
+    profiles: [serve]
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-serve --host 0.0.0.0 --port 8001
+    environment: { PEYTO_SERVE_DSN: postgresql://serve_role@postgres:5432/forecast_app }
+  prefect-server:                           # an alternative to scheduler, not an addition
+    profiles: [prefect]
+    image: prefecthq/prefect:3.9.6-python3.12
+  prefect-scheduler:
+    profiles: [prefect]
+    image: peyto/platform-prefect:${PEYTO_VERSION}   # the platform image plus the prefect extra
+    command: peyto-scheduler-prefect
   marquez-web:
+    profiles: [lineage-ui]
     image: marquezproject/marquez-web:${MARQUEZ_VERSION}
-    profiles: [lineage]
-    environment: { MARQUEZ_HOST: marquez, MARQUEZ_PORT: 5000 }
-    ports: ["3000:3000"]
-volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
+  registry:                                 # model images, pushed by peyto-model
+    profiles: [registry]
+    image: registry:2@sha256:...
+    ports: ["127.0.0.1:5050:5000"]
+  model-launcher:                           # the only holder of the Docker socket
+    profiles: [executor]
+    image: peyto/platform:${PEYTO_VERSION}
+    command: peyto-launcher --host 0.0.0.0 --port 8090
+    volumes: [/var/run/docker.sock:/var/run/docker.sock]
+    networks: [launcher]
+volumes: { pgdata: {}, feastdata: {}, marquezdata: {}, mlartifacts: {}, peyto-runs: {}, ... }
+networks: { launcher: { internal: true } }  # only the workers and the launcher join it
 
-# .env (shared): OPENLINEAGE_NAMESPACE=forecast-platform
-#   with Marquez:    OPENLINEAGE_URL=http://marquez:5000
-#   without Marquez: file transport, events land in ./lineage/</code></pre></div>
+# Every service that emits lineage: OPENLINEAGE_URL=http://marquez:5000
+#   without Marquez: OPENLINEAGE_FILE_DIR, and events land in files</code></pre></div>
 <p class="note">The Marquez env names follow its published compose setup. Check them against the release you pin.</p>
-<p class="note">Moving to a VM means running the same file with <code>.env</code> pointing at the VM's Postgres. Moving artifacts to MinIO or S3 means changing <code>--artifacts-destination</code>. No code changes.</p>
+<p class="note">Moving to a VM means running the same file with <code>.env</code> pointing at the VM's Postgres. Moving artifacts to MinIO or S3 means changing <code>--artifacts-destination</code>. No code changes. The <code>model-launcher</code> service and the worker settings it needs are added by <code>peyto-deploy render</code> when the deployment file sets <code>models.executor: docker</code>.</p>
 </div></section>
 <section class="band" id="s-registry"><div class="wrap">
 <h2>MLflow is the registry; a NoSQL registry would mean rebuilding MLflow</h2>
@@ -390,7 +406,7 @@ volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
 <table class="stack"><thead><tr><th></th><th>Experimentation (<code>worker-exp</code>)</th><th>Inference (<code>worker-inf</code>)</th></tr></thead><tbody>
 <tr><td>Job kinds</td><td><code>backtest</code>, <code>train</code></td><td><code>predict</code>, <code>materialize</code>; online requests handled by <code>serve</code></td></tr>
 <tr><td>Feature reads</td><td>Feast offline: historical retrieval across many origins</td><td>Feast offline as of one origin (batch); Feast online (<code>serve</code>)</td></tr>
-<tr><td>Model access</td><td>Logs runs, registers versions as <code>@challenger</code></td><td>Resolves <code>@champion</code> to a version number, then loads it. Read-only.</td></tr>
+<tr><td>Model access</td><td>Logs runs, registers versions as <code>@challenger</code></td><td>Resolves <code>@champion</code> from <code>core.promotions</code> to a version number, then loads it. Read-only.</td></tr>
 <tr><td>Writes</td><td><code>core.runs</code>, backtest metrics, MLflow</td><td><code>forecast.forecasts</code>, <code>core.runs</code></td></tr>
 <tr><td>Queue</td><td><code>experiment</code></td><td><code>inference</code></td></tr>
 <tr><td>Postgres role</td><td><code>exp_role</code>: nothing on <code>forecast.forecasts</code> and no <code>EXECUTE</code> on the publishing functions</td><td><code>inf_role</code>: <code>EXECUTE</code> on the three publishing functions; no table rights on <code>forecast.forecasts</code></td></tr>
@@ -400,9 +416,9 @@ volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
 <ol>
 <li><code>train</code> registers a new version and sets <code>@challenger</code>.</li>
 <li><code>PUT /v1/models/{name}/aliases/champion {version}</code> checks the spec's gate. The default gate is backtest skill against seasonal naive of at least the configured minimum, plus an approver.</li>
-<li>The API moves the alias and writes an audit row. The next <code>predict</code> picks it up and pins the version number in its run record, so an alias move mid-run cannot mix versions.</li>
+<li>The API writes the audit row, which is what makes the version champion, and moves the alias to mirror it. The next <code>predict</code> picks it up and pins the version number in its run record, so an alias move mid-run cannot mix versions.</li>
 </ol>
-<p class="note">MLflow OSS has no per-role write permissions unless you enable its auth app. In v0 the read-only rule is enforced by the adapter: the inference build of <code>ModelRegistry</code> exposes only <code>resolve</code> and <code>load</code>.</p>
+<p class="note">MLflow OSS has no per-role write permissions unless you enable its auth app. In v0 the read-only rule is enforced by the adapter: the inference build of <code>ModelRegistry</code> exposes only <code>resolve</code> and <code>load</code>. The champion is read from <code>core.promotions</code>, not from the alias, and MLflow is admin-only at the front door.</p>
 </div></section>
 <section class="band" id="s-postgres"><div class="wrap">
 <h2>Each workload has its own database, so storage scales out by configuration</h2>
@@ -422,14 +438,14 @@ volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
 <tr><td><code>forecast_app.monitoring</code></td><td><code>data_checks</code>, <code>accuracy</code>, <code>alerts</code></td><td>monitor, worker-inf (pre-predict checks)</td></tr>
 <tr><td><code>mlflow</code></td><td>MLflow backend store</td><td>mlflow server</td></tr>
 <tr><td><code>feast</code> (on the separate <code>feast-db</code> server)</td><td>Feast SQL registry, <code>features.*</code> source tables (offline store), <code>online.*</code> tables (online store)</td><td><code>feast apply</code>, feature loaders, <code>materialize</code> jobs</td></tr>
-<tr><td><code>prefect</code> (with the scheduler profile)</td><td>Prefect's own state: deployments, schedules, flow runs, logs</td><td><code>prefect-server</code></td></tr>
-<tr><td><code>marquez</code> (optional)</td><td>Lineage graph: jobs, runs, datasets, versions</td><td>Marquez, from OpenLineage events</td></tr>
+<tr><td>Prefect's volume (with the <code>prefect</code> profile)</td><td>Prefect's own state: deployments, schedules, flow runs, logs</td><td><code>prefect-server</code></td></tr>
+<tr><td><code>marquez</code> (on the separate <code>marquez-db</code> server)</td><td>Lineage graph: jobs, runs, datasets, versions</td><td>Marquez, from OpenLineage events</td></tr>
 </tbody></table>
 <h3>Scaling storage out</h3>
 <p>No component shares a connection with another or queries across databases, and every key is scoped by spec with UUID ids, so storage grows in steps, each a configuration change rather than a redesign:</p>
 <table class="stack"><thead><tr><th>Step</th><th>When</th><th>How</th></tr></thead><tbody>
 <tr><td>Read replicas</td><td>Console, monitoring and API reads grow</td><td>Postgres streaming replication; <code>console_role</code>, <code>monitor_role</code> and read-only API paths point at the replica</td></tr>
-<tr><td>One component per instance</td><td>Queue, registry backend and forecasts compete for one server</td><td>Give <code>forecast_app</code>, <code>mlflow</code> (and <code>prefect</code>, <code>marquez</code>) their own servers by changing their connection strings. The feature store already runs on its own.</td></tr>
+<tr><td>One component per instance</td><td>Queue, registry backend and forecasts compete for one server</td><td>Give <code>forecast_app</code> and <code>mlflow</code> their own servers by changing their connection strings. The feature store and Marquez already run on their own.</td></tr>
 <tr><td>Shard forecasts by spec</td><td>Many specs or long histories</td><td><code>forecast.forecasts</code> is already partitioned <code>LIST (spec)</code> → <code>RANGE (origin)</code>, so <code>spec</code> is a natural distribution key (e.g. Citus); the <code>published</code> ledger and queue stay on the coordinator</td></tr>
 <tr><td>Tier old forecasts</td><td>History outgrows hot storage</td><td>Detach old origin partitions and archive them to Parquet in object storage; the ledger stays as the index</td></tr>
 <tr><td>Feature store</td><td>Point-in-time joins or online lookups get heavy</td><td>Offline store to DuckDB/Parquet or a warehouse (BigQuery, Snowflake, Spark); online store to Redis or DynamoDB. Feast config changes only; feature definitions stay the same.</td></tr>
@@ -442,13 +458,33 @@ volumes: { pgdata: {}, feastdata: {}, mlartifacts: {} }
 <p>The same image and services run as a local dev stack and as a cloud rehearsal, an overlay that has the shape production takes. The overlay changes how the services are connected and who may reach them, not what they do. Steps, settings and checks are in <a href="deploy.md">deploy.md</a>; the decisions are in <a href="decisions.md">decisions.md</a>.</p>
 <table class="stack"><thead><tr><th>Concern</th><th>Shape</th></tr></thead><tbody>
 <tr><td>Front door</td><td>Caddy is the only service with a host port, bound to loopback unless told otherwise. One name serves the console, the API (<code>/v1/*</code>), serve (<code>/v1/online/*</code>) and MLflow (<code>/mlflow</code>). <code>api</code> and <code>serve</code> run two replicas each; Caddy resolves them through DNS, rotates over them and retries on another replica when one fails.</td></tr>
-<tr><td>Single sign-on</td><td>The console and MLflow need a login: oauth2-proxy asks Dex (static users with groups in the rehearsal, any OIDC provider later), and the console maps groups to viewer, approver or admin from headers it trusts only behind the proxy. The API and serve keep API keys, with optional expiry and rotation, so machines never need a browser.</td></tr>
+<tr><td>Single sign-on</td><td>The console and MLflow need a login: oauth2-proxy asks Dex (static users with groups in the rehearsal, any OIDC provider later), and the console maps groups to viewer, approver or admin from headers it trusts only behind the proxy. MLflow is limited to the admin group (<code>PEYTO_MLFLOW_ADMIN_GROUP</code>, default <code>peyto-admin</code>): Caddy answers 403 to anyone else. The API and serve keep API keys, with optional expiry, rotation and revocation, so machines never need a browser.</td></tr>
 <tr><td>Private networks</td><td><code>data</code> (databases and object storage) and <code>app</code> (services) are internal, with no route out. Only Caddy sits on <code>edge</code>. No database publishes a port; Postgres accepts TLS and SCRAM logins only, one role per service.</td></tr>
 <tr><td>Secrets</td><td>Every <code>PEYTO_*</code> and <code>FEAST_*</code> setting can be a <code>_FILE</code> or <code>_SECRET</code> reference, resolved once at start through a port with file, environment and cloud secret-manager backends. No secret is an environment value, an argument or in the rendered Compose config.</td></tr>
 <tr><td>Artifacts</td><td>MLflow keeps model artifacts in MinIO (S3 in the cloud) and proxies them, so the peyto services need only the tracking URL. MLflow's storage login is limited to its bucket.</td></tr>
 <tr><td>Clients</td><td>Data is loaded by a one-off <code>peyto-load</code> task as <code>feature_loader</code>; the SDK reads history with the read-only <code>feature_reader</code> login from a container on the data network. Access from a workstation goes through the API once the SDK connects to the service, which is planned.</td></tr>
+<tr><td>Model containers</td><td>With <code>models.executor: docker</code>, <code>peyto-deploy render</code> adds the <code>model-launcher</code> service on an internal <code>launcher</code> network that only the workers join. On the rehearsal it answers only to a bearer token (<code>launcher_token</code>), and it accepts only images whose repository equals an entry of <code>models.allowed_repositories</code>.</td></tr>
+<tr><td>AWS</td><td>ECS Fargate (ARM64) from one OpenTofu module, <code>deploy/aws</code>, tested offline with <code>tofu test</code> and a mocked provider; a real apply is a separate, gated step. One ALB: <code>/v1/online/*</code> to serve, <code>/v1/*</code> and <code>/healthz</code> to the API, the console and <code>/mlflow</code> behind Cognito sign-in, and <code>/mlflow</code> also only from <code>mlflow_allowed_cidrs</code> (empty by default, so VPC-only). Secrets are Secrets Manager references, and each task's execution role reads only its own. A <code>models</code> block (<code>models.executor: ecs</code>, off by default) adds the <code>models</code> subnets, an EFS file system for run directories, a models ECR repository, the model execution role and the workers' scoped rights (<code>deploy/aws/models.tf</code>). Steps are in <a href="deploy-aws.md">deploy-aws.md</a>.</td></tr>
 </tbody></table>
 <p class="note">A live check and a smoke test run the overlay end to end: the check asserts the network, TLS, sign-in, replica and storage claims above, and the smoke test pushes one forecast through the front door.</p>
+<h3>Security posture</h3>
+<table class="stack"><thead><tr><th>Area</th><th>What is in place</th></tr></thead><tbody>
+<tr><td>Requests</td><td>The API caps request bodies (<code>PEYTO_API_MAX_BODY_BYTES</code>, default 1 MiB, 413), checks the role before it parses a spec and parses it in a worker thread. An <code>X-API-Key</code> that is not <code>pk_</code> plus 64 hex digits is a 401 before any database connection; serve does the same before its lookup.</td></tr>
+<tr><td>API keys</td><td>Only the sha256 is stored. Revoking sets <code>revoked_at</code> or a timed <code>expires_at</code>, is audited in <code>core.api_key_events</code>, and refuses the last active admin key without <code>--force</code>. A new bootstrap key ends the one it replaces after a grace period. Every revocation sends <code>pg_notify('peyto_api_keys', …)</code>, and each serve replica evicts the key at once; a 5 s cache is the backstop.</td></tr>
+<tr><td>Console</td><td>Fails closed: <code>PEYTO_CONSOLE_AUTH</code> has no default and <code>peyto-console</code> exits 2 without it. <code>none</code> must be written out and logs a warning. Behind Caddy it trusts identity headers only with the proxy secret; behind the ALB it verifies the ALB-signed identity and the token's groups.</td></tr>
+<tr><td>Registry</td><td>MLflow is admin-only at the front door, and the champion comes from the promotion audit, not the alias (Promotion tab).</td></tr>
+<tr><td>Model code</td><td>Containers run from a fixed template: no network, read-only root, no capabilities, uid 10001, profile limits, no secrets. Only <code>peyto-launcher</code> holds the Docker socket. ECS model tasks have no IAM role and no secret (Models &amp; jobs tab).</td></tr>
+<tr><td>AWS network</td><td>Security groups per tier: <code>alb</code>, <code>services</code> and <code>db</code>, plus <code>models</code>, <code>efs</code> and <code>endpoints</code> with a <code>models</code> block. Postgres admits only the services group. A model task has no ingress and no rule towards Postgres; its egress is NFS to EFS and HTTPS to the endpoints (or anywhere with <code>models.network: nat</code>). The VPC endpoints admit only this account's principals, and Logs only this deployment's groups.</td></tr>
+<tr><td>AWS IAM</td><td>A worker may run only <code>&lt;name&gt;-model-*</code> task definitions in the cluster, stop only tasks tagged with this deployment and a run key, register task definitions and create EFS access points only with the deployment tag, and pass only the model execution role, which pulls the image and writes logs.</td></tr>
+</tbody></table>
+<p>Known limits, kept in <a href="security-limits.md">security-limits.md</a>:</p>
+<ul>
+<li>The <code>subprocess</code> executor is not a security boundary: the child runs as the worker, in its container, with its network and its secrets readable. Use it for your own plugins only.</li>
+<li>Model containers share uid 10001 with the worker. Their disk use is not limited (<code>disk_gib</code> is not enforced) beyond the forecast and fold byte budgets, so a hostile plugin can fill the runs volume, and a FIFO in <code>out/</code> can stall a worker. On ECS a task can read and write other runs of the same image, and DNS lookups through the VPC resolver are still a way out.</li>
+<li>Image builds install public packages by name and version, without hashes.</li>
+<li>On AWS all ECS services share one security group that allows every port between them and HTTPS out. Prefect and Marquez have no authentication, and MLflow has no authorization on the internal network.</li>
+<li>No ALB access logs, VPC flow logs, RDS log exports or S3 access logging are configured.</li>
+</ul>
 </div></section>
 </div>
 <div role="tabpanel" id="p-models" aria-labelledby="t-models" data-tab="models" hidden>
@@ -1106,7 +1142,7 @@ GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
 <li>If <code>publish_forecast</code> returns <code>already_published</code>, another job already published this spec and origin: the ledger insert hit the primary key. The job is finished <code>FAILED</code> with "already published" (so its chain's later steps don't run on someone else's forecast), and its staging table is discarded.</li>
 <li>Never discard after publishing has started. A successful publish drops the staging table itself, and published rows never live in <code>forecast_stage</code>, so no discard can remove published forecasts.</li>
 </ol>
-<p> The scheduler (see the Scheduling tab) only calls <code>POST /v1/chains</code>. It never touches the queue directly. All of this sits behind an <code>Executor</code> port, so Databricks Jobs, Kubernetes Jobs or Ray can replace the polling worker later.</p>
+<p> The scheduler (see the Scheduling tab) only calls <code>POST /v1/chains</code>. It never touches the queue directly. The worker stays the job runner: it claims, heartbeats, reads features, scores and publishes, and only the model code goes through the <code>Executor</code> port described in the next section.</p>
 <p class="note">Tested against PostgreSQL 16 with real roles, in 35 tests:</p>
 <ul class="note">
 <li>order is enforced, also across queues in a backfill chain;</li>
@@ -1145,6 +1181,60 @@ GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
 <li>origin is the last complete period: on a daily market grid with a 6 h lag, Tuesday 06:15 gives Monday, 20:00 Toronto (the next day in UTC) still gives Monday, and after a long weekend the Thursday before; on a 10-minute grid with a 2-minute lag, 10:23 gives the 10:10 bar; h = 1 is the next period of the grid.</li>
 </ul>
 </div></section>
+<section class="band" id="s-executor"><div class="wrap">
+<h2>Model code runs through an executor, and a fit runs in a container only when it needs one</h2>
+<p>A model run is one fit, one incremental fit, one predict, or one batch of backtest folds for a single model. The worker keeps the lease, the feature reads, scoring and publishing. Only the code that imports a plugin goes through the <code>Executor</code> port, and every executor but the in-process one talks to <code>peyto-model-runner</code> through a run directory. The contract is versioned (<code>1.0</code>) and described in <a href="model-runner.md">model-runner.md</a>.</p>
+<table class="stack"><thead><tr><th>Executor</th><th><code>PEYTO_EXECUTOR</code></th><th>Where the model runs</th></tr></thead><tbody>
+<tr><td>In-process (default)</td><td><code>inprocess</code></td><td>Inside the worker. Nothing is written to disk, and a plugin's own exception reaches the handler unchanged.</td></tr>
+<tr><td>Subprocess</td><td><code>subprocess</code></td><td><code>peyto-model-runner</code> in a child process, through the run directory. The child gets only <code>PATH</code>, <code>HOME=/tmp</code> and <code>PYTHONUNBUFFERED</code>. It is not a security boundary.</td></tr>
+<tr><td>Docker, through the launcher</td><td><code>launcher</code></td><td>A container started by <code>peyto-launcher</code>, the only service that holds the Docker socket. The worker sends validated fields only: a hex run key and launch id, a profile name, and an image pinned by digest whose repository equals an allowed one exactly. <code>docker</code> drives the socket from the worker itself and is for tests and workers that run on the Docker host.</td></tr>
+<tr><td>ECS</td><td><code>ecs</code></td><td>A Fargate task per run, from one task definition per image digest, registered by the worker. Run directories sit on EFS behind one access point per image digest.</td></tr>
+</tbody></table>
+<p>The API and the monitor do not run models. They read <code>PEYTO_EXECUTOR_BACKEND</code>, the executor the workers use, so job creation can refuse work no worker could place. A container run outlives its worker: a stopping worker detaches and releases its job, the next attempt adopts the run when it is still going or ended well, and one sweeper per deployment removes runs that no pending or running job names.</p>
+
+<h3>Where a model runs</h3>
+<ul>
+<li><b>A fit</b> (a train, and the candidate of a backtest) runs in a model image only when its plugin is not installed in the platform image at a version the spec accepts, when the spec pins <code>model.image</code>, or when <code>model.compute</code> names a profile with <code>isolated: true</code> (a profile with <code>gpu &gt; 0</code> is isolated). Everything else runs in the worker's environment, so built-in plugins and the seasonal naive benchmark never pay for a container start.</li>
+<li><b>The image is chosen once, at job creation</b>, and stored in the payload as <code>fit_image</code>: the pinned <code>model.image</code>, else the newest active catalog image whose plugin version the spec accepts. When none exists, or the workers have no container executor, creating the run or chain is refused with 422. The backtest and the train of one chain carry the same <code>fit_image</code>, and a train only takes as evidence a backtest that ran in the same image (none for in-process).</li>
+<li><b>A registered version runs where it was trained.</b> With a <code>model_image</code> tag it runs in that image; without one it runs in-process, and a missing plugin fails the run. A spec never moves an existing version between the two.</li>
+<li><b><code>serve</code> runs models in-process only.</b> A champion with a <code>model_image</code> is refused with a reason, shown in <code>/readyz</code> and in the 503 body, even when its plugin is also installed in the serve image.</li>
+</ul>
+
+<h3>The run directory is the only handoff</h3>
+<div class="two">
+<div><div class="pre"><button class="cp" type="button">Copy</button><pre><code>&lt;runs&gt;/&lt;run_key&gt;/in/                       read-only for the model
+  request.json                             the request
+  history.arrow                            Arrow IPC file, zstd
+  future.arrow, static.arrow               optional
+  artifact/, artifact_manifest.json        predict and incremental fit
+&lt;runs&gt;/&lt;run_key&gt;/launches/&lt;launch_id&gt;/out/ read-write, one per launch
+  result.json                              written last, once, atomically
+  exit_code                                written just before the runner exits
+  artifact/, artifact_manifest.json        fit and incremental fit
+  forecast.arrow                           predict
+  folds/&lt;fold fingerprint&gt;.arrow           folds, atomic per fold
+  runner.log                               capped at 1 MiB</code></pre></div></div>
+<div>
+<p>The run key hashes the job, the role (<code>train</code>, <code>candidate</code>, <code>champion</code> or <code>predict</code>) and a fingerprint of the request, the input tables, the artifact, the image and the resource profile. <code>result.json</code> is the source of truth for how a run ended; the exit code only explains a missing result. A backtest sends all folds of one model in one run, and a fold file named by its fingerprint is reused when an interrupted run starts again.</p>
+<p>The worker trusts nothing it reads back. Forecast tables are checked against the requested quantiles, a fold run must return exactly the folds it was given, artifact files must sit inside the artifact directory, symlinks in <code>out/</code> are refused, and forecast and fold files over <code>PEYTO_RUN_MAX_OUTPUT_MB</code> (default 512) are refused. Only then does the worker publish to Postgres or register the version in MLflow.</p>
+</div>
+</div>
+
+<h3>The container template</h3>
+<p>The template is fixed in code and never taken from a request.</p>
+<table class="stack"><thead><tr><th>Setting</th><th>Docker (launcher)</th><th>ECS</th></tr></thead><tbody>
+<tr><td>Network</td><td>None</td><td>A <code>models</code> subnet and group: no ingress, no route to Postgres, and with <code>models.network: endpoints</code> (the default) no default route, only endpoints for ECR, CloudWatch Logs and the ECR layer bucket</td></tr>
+<tr><td>Filesystem</td><td>Read-only root and a 1 GiB <code>/tmp</code>. <code>in/</code> read-only, the launch's own <code>out/</code> read-write, earlier launches' <code>out/</code> read-only for fold reuse.</td><td>Read-only root and a task <code>/tmp</code>. The image's EFS access point, <code>/runs/&lt;digest12&gt;</code>, read-write.</td></tr>
+<tr><td>Privileges</td><td>No capabilities, <code>no-new-privileges</code>, uid 10001, an init process</td><td>No capabilities, uid 10001, an init process, no task role</td></tr>
+<tr><td>Resources</td><td>CPU, memory without swap and GPUs from the resource profile named by <code>model.compute</code>; 512 processes</td><td>CPU, memory and ephemeral storage from the profile, as RunTask overrides; no GPU on Fargate</td></tr>
+<tr><td>Environment</td><td colspan="2"><code>HOME=/tmp</code> only: no connection strings and no secrets. The executor kills a run at its wall time plus 60 s.</td></tr>
+</tbody></table>
+
+<h3>The model image catalog</h3>
+<p><code>core.model_images</code> holds one row per image, pinned by digest (<code>registry/repo@sha256:…</code>, with a registry host, so a bare Docker Hub name is refused). A row carries the plugin's name, version, capabilities, params JSON schema and retrain strategies, the runner contract it speaks, its Python version, the conformance result recorded at build time and the image's package list. Workers only read it; the API inserts rows and can retire them, and a retired image stays usable for jobs and versions already placed in it. A spec whose plugin lives only in the catalog is validated against the row: its params are checked against the JSON schema, which is weaker than the plugin's own pydantic model, so custom validators run only in the runner.</p>
+<p>Images are built before any training by <code>peyto-model</code>, a developer or CI tool; workers never build. <code>peyto-model image build</code> locks the plugin's dependency closure on a digest-pinned base image and pushes. It then runs <code>describe</code>, <code>conformance</code> and a fit-then-predict smoke run in the pushed image the way executors run models (no network, read-only root, no capabilities), and only then records the image through <code>POST /v1/model-images</code> with an admin key. The tag carries a hash of the lock, the Python version and the base digest, so an unchanged plugin builds nothing.</p>
+<p class="note">Databricks Jobs, Kubernetes Jobs or Ray would be further adapters of the same port (see the Roadmap tab).</p>
+</div></section>
 </div>
 <div role="tabpanel" id="p-promotion" aria-labelledby="t-promotion" data-tab="promotion" hidden>
 <style>
@@ -1162,8 +1252,8 @@ GRANT INSERT ON forecast.online_requests TO serve_role;</code></pre></div>
 .states i{font-style:normal;color:var(--mut)}
 </style>
 <section class="band" id="s-promotion"><div class="wrap">
-<h2>A model reaches inference only by being promoted to @champion in the registry</h2>
-<p>Experimentation and inference never pass files to each other. <code>worker-exp</code> registers a new <b>version</b> in MLflow and tags it <code>@challenger</code>. The API checks the gate, an approver moves <code>@champion</code> to that version, and from the next predict job <code>worker-inf</code> loads that exact version number through its read-only registry adapter. Both workers run the same image, so the plugin code that saved the model is the code that loads it.</p>
+<h2>A model reaches inference only through an audited promotion to @champion</h2>
+<p>Experimentation and inference never pass files to each other. <code>worker-exp</code> registers a new <b>version</b> in MLflow and tags it <code>@challenger</code>. The API checks the gate, an approver moves <code>@champion</code> to that version, and from the next predict job <code>worker-inf</code> loads that exact version number through its read-only registry adapter. The champion is the latest DONE row of <code>core.promotions</code>, which only the approver-guarded API writes; MLflow's alias is kept as a mirror for people browsing MLflow. Both workers run the same image, so the plugin code that saved the model is the code that loads it, and a version trained in a model image runs in that image.</p>
 <figure class="seq">
 <div class="scroll">
 <svg viewBox="0 0 1100 630" role="img" aria-label="Promotion sequence: worker-exp registers version N and sets @challenger; the API checks the gate; an approver moves @champion to N; the API records audit and lineage; the next predict job pins N and worker-inf loads it read-only.">
@@ -1234,7 +1324,7 @@ def promote(name: str, body: PromoteRequest, user=Depends(require_role("approver
         audit.finish(audit_id)                           # PENDING → DONE
     lineage.emit_promote(name, previous=champ, version=body.version)
     return {"champion": body.version, "previous": champ}</code></pre></div>
-<p class="note">MLflow alias writes are not part of the Postgres transaction. The audit row is written first as <code>PENDING</code> and closed after the alias moves. On startup the API reconciles any <code>PENDING</code> row against the registry's actual alias.</p></div>
+<p class="note">MLflow alias writes are not part of the Postgres transaction. The audit row is written first as <code>PENDING</code> and closed after the alias moves. At start, and every 60 s after, the API reconciles <code>PENDING</code> rows against the registry's alias, and touches nothing else.</p></div>
 </div>
 
 <h3>Steps 9–10: worker-inf loads a pinned version</h3>
@@ -1248,6 +1338,14 @@ check_compatible(model.manifest, spec)   # same feature service + horizon; plugi
 forecasts = model.predict(frames, horizon=spec.horizon.steps, quantiles=spec.model.quantiles)</code></pre></div>
 <p class="note"><code>serve</code> follows the same rule for online requests. It resolves <code>@champion</code> at startup and re-checks every 60 s. It loads a new version in the background and swaps it in atomically, so no request mixes versions. Each response carries <code>model_version</code>, and <code>/readyz</code> stays false until a champion is loaded.</p>
 
+<h3>Where the champion comes from</h3>
+<ul>
+<li><b>The audit trail, not the alias.</b> Serve, every worker, the API and the monitor resolve <code>@champion</code> through <code>DbChampionRegistry</code>: the <code>to_version</code> of the latest DONE promotion or rollback row. When the MLflow alias disagrees, a warning is logged once and the database wins. A model with no DONE row has no champion: serve refuses it and an official predict fails with "no champion".</li>
+<li><b>Why.</b> MLflow is writable by more principals than the promotion API, so an alias write would bypass the approver role, the gate and the audit.</li>
+<li><b>MLflow is admin-only at the front door.</b> Caddy answers 403 unless the sign-in groups hold <code>PEYTO_MLFLOW_ADMIN_GROUP</code> (default <code>peyto-admin</code>). On AWS the ALB rule for <code>/mlflow</code> also requires a source address from <code>mlflow_allowed_cidrs</code>, empty by default, so MLflow is reachable from the VPC only.</li>
+<li><b>Upgrading.</b> A deployment that promoted before the audit decided the champion runs <code>peyto-api backfill-champions --dsn "$PEYTO_API_DSN"</code> once. It records each stored spec's current registry <code>@champion</code> as a DONE row with actor <code>backfill</code> and skips specs that already have an audit row. It is never automatic, because that would trust the alias again.</li>
+</ul>
+
 <h3>The gate</h3>
 <table class="stack"><thead><tr><th>Check</th><th>Rule</th><th>Why</th></tr></thead><tbody>
 <tr><td>Backtest exists</td><td>The linked backtest run SUCCEEDED for the same spec version and backtest config</td><td>No promotion without evidence</td></tr>
@@ -1255,7 +1353,7 @@ forecasts = model.predict(frames, horizon=spec.horizon.steps, quantiles=spec.mod
 <tr><td>Not worse than champion</td><td>WAPE ≤ champion WAPE × (1 + ε) on the <b>same</b> origins (ε default 0.01). The challenger's backtest also re-scores the current champion, read-only.</td><td>Comparable numbers. Old champion metrics come from different origins.</td></tr>
 <tr><td>Event windows</td><td>Error on event-window steps no worse than the champion's by more than ε, when the spec declares events</td><td>An aggregate score can hide a model that misses every event</td></tr>
 <tr><td>Calibrated</td><td>If quantiles: 80% interval coverage within the spec's band, e.g. 0.72–0.88</td><td>Inventory decisions use the quantiles</td></tr>
-<tr><td>Loadable here</td><td>Plugin conformance passed. Plugin version installed in the inference image. Manifest complete (spec hash, Feast SHA, image).</td><td>What passed in experimentation will load in inference</td></tr>
+<tr><td>Loadable here</td><td>Plugin conformance passed. Plugin version installed in the inference image, or the version's <code>model_image</code> active in the catalog with a container executor. Manifest complete (spec hash, Feast SHA, image).</td><td>What passed in experimentation will load in inference</td></tr>
 <tr><td>Approved</td><td>An <code>approver</code> calls the promote endpoint. Optionally the approver must differ from the run's author.</td><td>Human sign-off on production changes</td></tr>
 </tbody></table>
 
@@ -1286,7 +1384,7 @@ forecasts = model.predict(frames, horizon=spec.horizon.steps, quantiles=spec.mod
 
 <div class="vflow" role="list">
 <div role="listitem"><b>1. Choose the version</b><p><code>@champion</code> (default), <code>model_version: N</code>, or <code>:rerun</code> of an earlier run</p></div>
-<div role="listitem"><b>2. Check it can run</b><p>Plugin version installed in this image? Feature service still in Feast? Spec version known?</p></div>
+<div role="listitem"><b>2. Check it can run</b><p>Plugin installed here, or its model image in the catalog? Feature service still in Feast? Spec version known?</p></div>
 <div role="listitem"><b>3. Pin and queue</b><p>The version number goes into the job. Backtest → experiment queue, predict → inference queue.</p></div>
 <div role="listitem"><b>4. Write by purpose</b><p>Champion → <code>forecast.forecasts</code>. Anything else → <code>forecast.adhoc_forecasts</code>.</p></div>
 </div>
@@ -1306,7 +1404,7 @@ forecasts = model.predict(frames, horizon=spec.horizon.steps, quantiles=spec.mod
 <h3>The runnable check</h3>
 <p><code>GET /v1/models/{name}/versions/{v}/runnable</code> runs the same check that <code>POST /v1/runs</code> runs before queueing:</p>
 <ul>
-<li><b>Plugin installed.</b> The version's manifest names its plugin and plugin version. If this image doesn't have it, the answer names the image tag recorded in the manifest.</li>
+<li><b>Plugin installed.</b> The version's manifest names its plugin and plugin version. If this image doesn't have it, the answer names the image tag recorded in the manifest. A version with a <code>model_image</code> tag needs that image active in the catalog and a container executor instead, because it runs where it was trained.</li>
 <li><b>Features still exist.</b> The model runs against the spec version it was trained with, not the current one. Its feature service must still be in the Feast registry, so feature services are versioned (<code>forecast_daily_v1</code>, <code>_v2</code>) and never deleted while a version uses them.</li>
 <li><b>Horizon fits.</b> A run can't ask for more steps than the model's <code>max_horizon</code> or the horizon it was trained for.</li>
 </ul>
@@ -2050,8 +2148,8 @@ time:
 </div>
 
 <h3>Two ways to run v0</h3>
-<table class="stack"><thead><tr><th></th><th>Prefect (Compose profile <code>scheduler</code>)</th><th>cron / systemd timer</th></tr></thead><tbody>
-<tr><td>Extra containers</td><td>2 (<code>prefect-server</code>, <code>scheduler</code>), plus a <code>prefect</code> database</td><td>0. One crontab line per run rule, generated from <code>GET /v1/schedules</code> (a minute tick for <code>on: period</code>).</td></tr>
+<table class="stack"><thead><tr><th></th><th>Prefect (Compose profile <code>prefect</code>)</th><th>cron / systemd timer</th></tr></thead><tbody>
+<tr><td>Extra containers</td><td>2 (<code>prefect-server</code>, <code>prefect-scheduler</code>) in place of the built-in <code>scheduler</code>, with Prefect's state on its own volume</td><td>0. One crontab line per run rule, generated from <code>GET /v1/schedules</code> (a minute tick for <code>on: period</code>).</td></tr>
 <tr><td>SCH-1 triggers, SCH-2 order, SCH-4 replaceable</td><td>Met</td><td>Met. Order comes from the platform either way.</td></tr>
 <tr><td>SCH-3 backfill</td><td><code>backfill</code> deployment</td><td><code>forecast-cli backfill</code>: loops <code>POST /v1/chains</code> over dates</td></tr>
 <tr><td>SCH-3 catch-up after downtime</td><td>Late runs execute when it returns (check in the pinned version)</td><td>Not automatic. <code>monitor</code> flags the missed deadline, and an operator runs a backfill.</td></tr>
@@ -2368,7 +2466,8 @@ rules:
 <h2>The API is a thin control plane</h2>
 <p>Anything that computes returns <code>202</code> with a <code>job_id</code>. Forecast results are read from the table by spec and origin; the API never streams millions of rows. The one synchronous prediction path is <code>serve</code>, a separate FastAPI app on the inference side, with a series cap per request.</p>
 <table class="stack"><thead><tr><th>Method and path</th><th>Purpose</th></tr></thead><tbody>
-<tr><td><code>GET /v1/plugins</code>, <code>GET /v1/plugins/{name}</code></td><td>Installed models, capabilities, params JSON Schema</td></tr>
+<tr><td><code>GET /v1/plugins</code>, <code>GET /v1/plugins/{name}</code></td><td>Installed plugins and active model images (with <code>image</code> and <code>conformance</code>), capabilities, params JSON Schema</td></tr>
+<tr><td><code>POST /v1/model-images</code>, <code>GET /v1/model-images</code>, <code>POST /v1/model-images/{ref}/retire</code></td><td>The model image catalog. <code>peyto-model image build</code> records an image with an admin key, only after its checks pass.</td></tr>
 <tr><td><code>POST /v1/specs:validate</code></td><td>Dry-run of all four validation layers</td></tr>
 <tr><td><code>POST /v1/specs</code>, <code>GET /v1/specs</code>, <code>GET /v1/specs/{name}/versions/{v}</code></td><td>Register and read immutable spec versions. The first registration of a spec also creates its forecast table (<code>core.register_spec_partition</code>).</td></tr>
 <tr><td><code>POST /v1/runs</code></td><td><code>{spec, version, kind, origin?, model_version?, idempotency_key}</code> → <code>202 {job_id}</code>. Without <code>model_version</code> the champion is used.</td></tr>
@@ -2390,13 +2489,14 @@ rules:
 <tr><td><code>GET /healthz</code>, <code>GET /readyz</code> (on <code>serve</code>)</td><td>Ready only once the champion is loaded and the online store answers</td></tr>
 </tbody></table>
 <h3>Who is calling: API keys mapped to principals and roles (v0)</h3>
-<p>OIDC is deferred, but v0 already needs identity: promotion needs an approver, explicit-version runs need a modeler, and "approver isn't the author" needs to know who submitted what. Each API key maps to a principal and roles in <code>core.api_keys</code>. Only the key's hash is stored. The principal is recorded as <code>submitted_by</code> on chains, jobs and promotions.</p>
+<p>OIDC is deferred, but v0 already needs identity: promotion needs an approver, explicit-version runs need a modeler, and "approver isn't the author" needs to know who submitted what. Each API key maps to a principal and roles in <code>core.api_keys</code>. Only the key's hash is stored. The principal is recorded as <code>submitted_by</code> on chains, jobs and promotions. Keys expire and are revoked with <code>peyto-api revoke-key</code>; each change is audited in <code>core.api_key_events</code> and announced with <code>pg_notify</code>, so <code>serve</code> drops a revoked key at once.</p>
 <div class="two">
 <div><div class="pre"><button class="cp" type="button">Copy</button><pre><code>CREATE TABLE core.api_keys (
   key_sha256  bytea PRIMARY KEY,           -- hash only; the key itself is shown once
   principal   text  NOT NULL,              -- e.g. "alice", "svc:scheduler", "svc:ci"
   roles       text[] NOT NULL,             -- viewer | modeler | approver | admin | service
   created_at  timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz,                -- a timed end (rotation, bootstrap grace)
   revoked_at  timestamptz
 );</code></pre></div></div>
 <div><table class="stack"><thead><tr><th>Route</th><th>Role</th></tr></thead><tbody>
@@ -2414,7 +2514,7 @@ rules:
 <section class="band" id="s-later"><div class="wrap">
 <h2>What v0 defers, and the seam each one plugs into</h2>
 <table class="stack"><thead><tr><th>Deferred</th><th>Seam already in v0</th><th>Likely next step</th></tr></thead><tbody>
-<tr><td>Distributed and GPU compute</td><td><code>Executor</code> port over the job table</td><td>Databricks Jobs, Kubernetes Job or Ray adapters</td></tr>
+<tr><td>Distributed and GPU compute</td><td><code>Executor</code> port for model runs, with in-process, subprocess, Docker (launcher) and ECS adapters</td><td>Databricks Jobs, Kubernetes Job or Ray adapters; serving versions trained in a model image</td></tr>
 <tr><td>Richer monitoring</td><td><code>MetricsSink</code> + <code>monitoring.*</code> tables</td><td>Evidently drift reports, OTel → Prometheus/Grafana, retrain webhook into <code>POST /v1/runs</code></td></tr>
 <tr><td>Storage tiering</td><td>Origin partitions by day or month per spec, kept forever in Postgres</td><td>Move old partitions to cheaper storage (detach, then archive to Parquet), keeping the <code>published</code> ledger as the index.</td></tr>
 <tr><td>Faster online path</td><td>Feast <code>online_store</code> config; <code>serve</code> is its own process</td><td>Redis online store, Feast feature server, more <code>serve</code> replicas behind a load balancer, cached latest forecasts for plain lookups</td></tr>
