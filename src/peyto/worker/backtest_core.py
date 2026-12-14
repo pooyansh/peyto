@@ -20,6 +20,7 @@ from peyto.plugins.discovery import discover_plugins
 from peyto.runner.contract import Fold, Role
 from peyto.specs.model import ForecastSpec
 from peyto.timegrid import TimeGrid, to_utc
+from peyto.worker.errors import clean_error
 from peyto.worker.inputs import backtest_origins, build_inputs, history_start, training_window
 from peyto.worker.modelops import ModelRef
 from peyto.worker.numeric import finite_metrics
@@ -224,7 +225,8 @@ def _candidate_ref(cls: type[Forecaster] | None, spec: ForecastSpec) -> ModelRef
 
 def _failure_text(exc: Exception) -> str:
     """Why a champion was dropped: a failed run already says ``Type: message``."""
-    return str(exc) if isinstance(exc, RunFailed) else f"{type(exc).__name__}: {exc}"
+    text = str(exc) if isinstance(exc, RunFailed) else f"{type(exc).__name__}: {exc}"
+    return clean_error(text)
 
 
 def _walk_with_runner(

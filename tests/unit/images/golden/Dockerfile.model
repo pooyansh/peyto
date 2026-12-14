@@ -1,10 +1,11 @@
 FROM registry.example.com/peyto/models@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-COPY requirements.lock /tmp/requirements.lock
+COPY requirements.lock requirements.local /tmp/
 COPY wheels/ /tmp/wheels/
 USER root
-RUN uv pip install --system --no-deps --no-cache --find-links /tmp/wheels -r /tmp/requirements.lock \
+RUN uv pip install --system --no-deps --no-cache --no-index --find-links /tmp/wheels -r /tmp/requirements.local \
+    && uv pip install --system --no-deps --no-cache -r /tmp/requirements.lock \
     && uv pip check --system \
-    && rm -rf /tmp/wheels /tmp/requirements.lock \
+    && rm -rf /tmp/wheels /tmp/requirements.lock /tmp/requirements.local \
     && peyto-model-runner describe --plugin needs_extra_dep > /etc/peyto/plugin.json
 USER 10001:10001
 ENTRYPOINT ["peyto-model-runner"]

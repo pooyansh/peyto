@@ -24,8 +24,14 @@ but nothing in the repository runs it.
 The routes match the rehearsal. `/v1/online/*` goes to serve, `/v1/*` and `/healthz` go to the API,
 and both keep API keys with no sign-in. The interactive API docs (`/docs`, `/redoc` and
 `/openapi.json`) are not routed: the load balancer would hand them to the console sign-in, so
-reach them from inside the VPC or on a local stack. `/mlflow/*` and everything else (the console) pass
-through the Cognito sign-in first. The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
+reach them from inside the VPC or on a local stack. The console (everything else) passes
+through the Cognito sign-in first. `/mlflow/*` does too, but MLflow has no authorization and a
+listener rule cannot check a Cognito group, so the rule also requires a source address from the
+`mlflow_allowed_cidrs` variable (`deploy/aws/variables_security.tf`). It is empty by default, which
+matches no real client: MLflow is then reachable only from inside the VPC. Set it to your admin
+network to open the UI (at most 3 IPv4 blocks of /8 or longer, because an ALB rule allows 5 condition
+values). Cognito MFA is `OPTIONAL` by default. `cognito_mfa = "ON"` can only be chosen when the
+user pool is created (Cognito cannot switch an existing pool to ON), so set it before the first apply. The console runs with `PEYTO_CONSOLE_AUTH=alb`: it trusts only
 the identity the load balancer signs, and a person whose Cognito group maps to no role is refused.
 
 ## Prerequisites

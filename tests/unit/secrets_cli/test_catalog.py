@@ -221,6 +221,48 @@ def test_caddy_certificate_names_the_public_host_and_chains_to_the_ca(generated:
     assert "peyto.localhost" in sans.get_values_for_type(x509.DNSName)
 
 
+def test_ca_is_constrained_to_the_names_it_issues(generated: Path) -> None:
+    ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
+    ext = ca.extensions.get_extension_for_class(x509.NameConstraints)
+    assert ext.critical
+    permitted = ext.value.permitted_subtrees or []
+    dns = {n.value for n in permitted if isinstance(n, x509.DNSName)}
+    assert {"peyto.localhost", "localhost", "caddy", "postgres"} <= dns
+    assert "example.com" not in dns
+    for crt in (generated / "caddy.crt", generated / "postgres.crt"):
+        cert = x509.load_pem_x509_certificate(crt.read_bytes())
+        sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        for name in sans.get_values_for_type(x509.DNSName):
+            assert any(name == d or name.endswith("." + d) for d in dns), name
+
+
+def test_constrained_ca_still_verifies_the_issued_certificates_and_nothing_else(
+    generated: Path,
+) -> None:
+    from cryptography.x509 import verification
+
+    ca = x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
+    store = verification.Store([ca])
+    caddy = x509.load_pem_x509_certificate((generated / "caddy.crt").read_bytes())
+
+    def verify(name: str) -> None:
+        builder = verification.PolicyBuilder().store(store)
+        builder.build_server_verifier(x509.DNSName(name)).verify(caddy, [])
+
+    verify("peyto.localhost")
+    # the CA is only trusted for its own names, so a certificate it signed for another is refused
+    other = ms._make_server_cert("evil", *_ca_pair(generated), ["example.com"])[1]
+    with pytest.raises(verification.VerificationError):
+        verification.PolicyBuilder().store(store).build_server_verifier(
+            x509.DNSName("example.com")
+        ).verify(other, [])
+
+
+def _ca_pair(generated: Path) -> tuple[Any, x509.Certificate]:
+    key = serialization.load_pem_private_key((generated / "ca.key").read_bytes(), None)
+    return key, x509.load_pem_x509_certificate((generated / "ca.crt").read_bytes())
+
+
 def test_second_run_changes_nothing(out: Path) -> None:
     before = _snapshot(out)
     mtimes = {p.name: p.stat().st_mtime_ns for p in out.iterdir()}

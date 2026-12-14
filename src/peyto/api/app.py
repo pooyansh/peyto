@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -34,7 +37,8 @@ from peyto.api.settings import ApiSettings
 from peyto.config.secrets import resolve_or_exit
 from peyto.lineage import LineageEmitter, NoopEmitter, emitter_from_env
 from peyto.plugins.catalog import PluginCatalog
-from peyto.promotion.service import reconcile_pending
+from peyto.promotion.champion import DbChampionRegistry, postgres_champion_lookup
+from peyto.promotion.service import backfill_champions, reconcile_pending
 from peyto.registry import ModelRegistry, build_registry, check_registry_settings
 
 __all__ = ["create_app", "main"]
@@ -43,6 +47,7 @@ _LOG = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 API_PREFIX = "/v1"
+RECONCILE_INTERVAL_SECONDS = 60.0  # PENDING promotions are closed again this often
 
 
 def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
@@ -50,11 +55,35 @@ def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
         with connect(settings.dsn) as conn:
             fixed = reconcile_pending(conn, registry)
             conn.commit()
-        _LOG.info("startup reconcile closed %d pending promotion(s)", len(fixed))
+        if fixed:
+            _LOG.info("reconcile closed %d pending promotion(s)", len(fixed))
     except (psycopg.Error, OSError) as exc:
-        _LOG.error("startup reconcile skipped: %s", exc)
+        _LOG.error("reconcile skipped: %s", exc)
     except Exception:
-        _LOG.exception("startup reconcile skipped: registry error (see /readyz)")
+        _LOG.exception("reconcile skipped: registry error (see /readyz)")
+
+
+def backfill_command(dsn: str, registry: ModelRegistry) -> dict[str, int]:
+    """Record the registry's current ``@champion`` of every stored spec that has no audit row.
+
+    Run by an operator once after upgrading, never by the running API (see
+    :func:`peyto.promotion.service.backfill_champions`).
+    """
+    with connect(dsn) as conn:
+        names = [r[0] for r in conn.execute("SELECT DISTINCT name FROM core.specs ORDER BY name")]
+        conn.commit()
+        return backfill_champions(conn, registry, names)
+
+
+def _connector(settings: ApiSettings) -> Callable[[], psycopg.Connection[Any]]:
+    return lambda: connect(settings.dsn)
+
+
+async def _reconcile_forever(settings: ApiSettings, registry: ModelRegistry) -> None:
+    """Close PENDING promotions (a crash between the alias move and DONE) while the API runs."""
+    while True:
+        await asyncio.sleep(RECONCILE_INTERVAL_SECONDS)
+        await asyncio.to_thread(_reconcile, settings, registry)
 
 
 def _build_lineage() -> LineageEmitter:
@@ -78,14 +107,26 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        reg = registry if registry is not None else build_registry(cfg)
+        # The champion is the promotion audit's, not the registry alias (anyone who can reach
+        # MLflow can move the alias).
+        reg = (
+            registry
+            if registry is not None
+            else DbChampionRegistry(build_registry(cfg), postgres_champion_lookup(_connector(cfg)))
+        )
         app.state.registry = reg
         app.state.lineage = _build_lineage()
+        reconciler: asyncio.Task[None] | None = None
         if cfg.reconcile_on_startup:
             _reconcile(cfg, reg)
+            reconciler = asyncio.create_task(_reconcile_forever(cfg, reg))
         try:
             yield
         finally:
+            if reconciler is not None:
+                reconciler.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reconciler
             app.state.lineage.close()
             close = getattr(reg, "close", None)
             if registry is None and callable(close):
@@ -150,7 +191,7 @@ def _parse_at(text: str) -> datetime:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point of ``peyto-api``: serve with uvicorn, or ``create-key`` to bootstrap a key."""
+    """Entry point of ``peyto-api``: serve with uvicorn, or run an operator subcommand."""
     resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-api", description="peyto control-plane API")
     parser.add_argument("--host", default=os.environ.get("PEYTO_API_HOST", DEFAULT_HOST))
@@ -191,7 +232,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     lk = sub.add_parser("list-keys", help="list stored keys by id prefix (never the key itself)")
     lk.add_argument("--principal")
     lk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    bf = sub.add_parser(
+        "backfill-champions",
+        help="one-off, after upgrading: record each spec's current registry @champion in the audit",
+    )
+    bf.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
+    if args.command == "backfill-champions":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        try:
+            settings = ApiSettings.from_env()
+            recorded = backfill_command(args.dsn, build_registry(settings))
+        except ValueError as exc:
+            print(f"peyto-api: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        for name, version in recorded.items():
+            print(f"peyto-api: recorded {name} champion v{version} (actor backfill)")
+        print(f"peyto-api: {len(recorded)} champion(s) recorded; specs with an audit row skipped")
+        return
     if args.command == "revoke-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")
