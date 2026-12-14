@@ -44,3 +44,14 @@ def test_smoke_user_is_never_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert smoke._container_user(tmp_path) == RUNNER_USER
     assert {Path(p).name for p, _, _ in chowned} >= {tmp_path.name, "out", "f"}
     assert all((u, g) == (10001, 10001) for _, u, g in chowned)
+
+
+@pytest.mark.parametrize(("host", "expected"), [(1, "1"), (2, "2"), (16, "2"), (None, "1")])
+def test_cpu_limit_never_exceeds_the_host(
+    monkeypatch: pytest.MonkeyPatch, host: int | None, expected: str
+) -> None:
+    from peyto.images import sandbox
+
+    monkeypatch.setattr(sandbox.os, "cpu_count", lambda: host)
+    assert sandbox.cpu_limit() == expected
+    assert _value(sandbox_command(IMAGE, ["x"]), "--cpus") == expected

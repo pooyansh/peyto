@@ -160,6 +160,8 @@ services:
       context: ./deploy/mlflow
       args:
         MLFLOW_VERSION: ${MLFLOW_VERSION:-3.18.0}
+        # Pins the base image; set it together with MLFLOW_VERSION (the build checks the pair).
+        MLFLOW_BASE_DIGEST: ${MLFLOW_BASE_DIGEST:-sha256:257204c77980b0f3450a26eb6089e487603fcdd4509529eadaf88f90669f5c13}
     restart: unless-stopped
     command:
       - sh

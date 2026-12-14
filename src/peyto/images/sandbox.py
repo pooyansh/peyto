@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +10,8 @@ from pathlib import Path
 from peyto.executor.port import ImageRef
 
 __all__ = [
-    "CPU_LIMIT",
+    "MAX_CPUS",
+    "cpu_limit",
     "MEMORY_LIMIT",
     "PIDS_LIMIT",
     "RUNNER_GID",
@@ -24,7 +26,12 @@ RUNNER_UID = 10001
 RUNNER_GID = 10001
 MEMORY_LIMIT = "2g"  # a swap limit equal to it means no swap
 PIDS_LIMIT = "512"
-CPU_LIMIT = "2"
+MAX_CPUS = 2
+
+
+def cpu_limit() -> str:
+    """At most ``MAX_CPUS``, and never more than this host has (docker refuses more)."""
+    return str(max(1, min(MAX_CPUS, os.cpu_count() or 1)))
 
 
 @dataclass(frozen=True)
@@ -64,7 +71,7 @@ def sandbox_command(
         "--memory", MEMORY_LIMIT,
         "--memory-swap", MEMORY_LIMIT,
         "--pids-limit", PIDS_LIMIT,
-        "--cpus", CPU_LIMIT,
+        "--cpus", cpu_limit(),
         "--user", user,
     ]  # fmt: skip
     for mount in mounts:

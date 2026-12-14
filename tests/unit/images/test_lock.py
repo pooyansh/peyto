@@ -177,3 +177,12 @@ def test_a_dependency_the_target_needs_but_this_environment_lacks_fails(site: Pa
 
     with pytest.raises(LockError, match="linuxonly"):
         plugin_lock(_plugin("plugmod"), TargetEnv(python_full_version="3.12.8"))
+
+
+def test_lock_hash_changes_with_the_build_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    from peyto.images import lock as lock_module
+
+    lock = Lock(("dep==1.4.0",), ())
+    before = lock_hash(lock, "3.12", BASE)
+    monkeypatch.setattr(lock_module, "BUILD_FORMAT", lock_module.BUILD_FORMAT + 1)
+    assert lock_hash(lock, "3.12", BASE) != before
