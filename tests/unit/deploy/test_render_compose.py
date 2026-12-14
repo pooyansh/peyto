@@ -206,6 +206,7 @@ def test_docker_models_adds_executor_profile_and_env() -> None:
     assert launcher["PEYTO_LAUNCHER_ALLOWED_REPOS"] == "localhost:5050/peyto/models"
     assert launcher["PEYTO_RUNS_VOLUME"] == "peyto_peyto-runs"
     assert launcher["PEYTO_LAUNCHER_INSECURE_DEV"] == "1"
+    assert launcher["PEYTO_LAUNCHER_INSECURE_NETWORK"] == "internal"
     assert services["api"]["environment"]["PEYTO_EXECUTOR_BACKEND"] == "docker"
     monitor = services["monitor"]["environment"]  # it places the retrains it submits
     assert monitor["PEYTO_EXECUTOR_BACKEND"] == "docker"

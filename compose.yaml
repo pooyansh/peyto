@@ -402,8 +402,14 @@ services:
     <<: *peyto
     profiles: ["executor"]
     command: ["peyto-launcher", "--host", "0.0.0.0", "--port", "8090"]
-    # The socket's group on the host (stat -c %g /var/run/docker.sock); 0 works on Docker Desktop.
-    user: "10001:${DOCKER_GID:-0}"
+    # Set DOCKER_GID to the socket's group on the host (stat -c %g /var/run/docker.sock; on Docker
+    # Desktop that is 0, set it in .env). The default is the unprivileged group of the image, not
+    # root's: with it the launcher cannot open the socket and exits with a message that says so.
+    user: "10001:${DOCKER_GID:-10001}"
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       PEYTO_RUNS_VOLUME: ${PEYTO_RUNS_VOLUME:-peyto_peyto-runs}
     volumes:

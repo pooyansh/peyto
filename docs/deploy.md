@@ -544,7 +544,13 @@ subpaths of the runs volume (`<run_key>/in` read-only and `<run_key>/launches/<i
 read-write); it never touches run files. A compromised worker can therefore at most start allowed
 images, with no network, on those subpaths. The launcher sits on an internal `launcher` network
 that only the workers join, and answers only to a bearer token (`launcher_token`, a secret on
-`compose-cloud`; the dev target runs it with `PEYTO_LAUNCHER_INSECURE_DEV=1`).
+`compose-cloud`; the dev target runs it with `PEYTO_LAUNCHER_INSECURE_DEV=1`, and the launcher
+refuses to start without a token on a non-loopback address unless
+`PEYTO_LAUNCHER_INSECURE_NETWORK=internal` says its network is internal, which the dev target sets).
+The launcher container is read-only, drops every capability and sets `no-new-privileges`. Set
+`DOCKER_GID` to the group of the Docker socket (`stat -c %g /var/run/docker.sock`; `0` on Docker
+Desktop, in `.env`): it has no default that grants root's group, and without it the launcher cannot
+open the socket and exits with a message that names the variable.
 
 The grant is still root-equivalent for whoever controls the launcher process. Rootless Docker or
 Podman, or gVisor (`runsc`) as the daemon's default runtime, are host hardening that this stack
@@ -959,7 +965,8 @@ rotate the bootstrap secret on a schedule as described next. The API refuses a k
 
 Request bodies to the API are limited to `PEYTO_API_MAX_BODY_BYTES` (default 1048576, 413 above
 it) and the interactive docs can be switched off with `PEYTO_API_DOCS=off` (default `on`; hides
-`/docs`, `/redoc` and `/openapi.json`). Set the Caddy and load balancer limits at or below the same
+`/docs`, `/redoc` and `/openapi.json`). The Caddy and AWS front doors do not route those three
+paths at all. Set the Caddy and load balancer limits at or below the same
 size.
 
 Rotation with the compose overlay: `peyto-secrets init --force`, run the `bootstrap-key` one-shot
@@ -987,7 +994,7 @@ sits on `edge` and on `app`, where it also answers to the name `peyto.localhost`
 | URL | Goes to |
 |---|---|
 | `https://peyto.localhost:8443/v1/online/*` | `serve` (2 replicas) |
-| `https://peyto.localhost:8443/v1/*`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` | `api` (2 replicas) |
+| `https://peyto.localhost:8443/v1/*`, `/healthz` | `api` (2 replicas) |
 | `https://peyto.localhost:8443/oauth2/*` | `oauth2-proxy` (login flow) |
 | `https://peyto.localhost:8443/dex/*` | `dex` (identity provider) |
 | `https://peyto.localhost:8443/` (anything else), after login | `console` |
