@@ -210,7 +210,9 @@ def test_consumer_roles_select_but_cannot_write(clean: Db, name: str) -> None:
 
 def test_create_api_key_stores_only_the_hash(clean: Db) -> None:
     api = clean["api"]
-    row = api.execute("SELECT core.create_api_key('bob', ARRAY['viewer','modeler'])").fetchone()
+    row = api.execute(
+        "SELECT core.create_api_key('bob', ARRAY['viewer','modeler'], NULL)"
+    ).fetchone()
     assert row is not None
     key: str = row[0]
     digest = hashlib.sha256(key.encode()).digest()
@@ -220,26 +222,39 @@ def test_create_api_key_stores_only_the_hash(clean: Db) -> None:
     assert stored == ("bob", ["viewer", "modeler"], None)
     dump = clean["super"].execute("SELECT api_keys::text FROM core.api_keys").fetchall()
     assert key not in str(dump)
-    other = api.execute("SELECT core.create_api_key('bob', ARRAY['viewer'])").fetchone()
+    other = api.execute("SELECT core.create_api_key('bob', ARRAY['viewer'], NULL)").fetchone()
     assert other is not None and other[0] != key
 
 
 def test_create_api_key_rejects_unknown_role(clean: Db) -> None:
     with pytest.raises(psycopg.errors.CheckViolation):
-        clean["api"].execute("SELECT core.create_api_key('bob', ARRAY['root'])")
+        clean["api"].execute("SELECT core.create_api_key('bob', ARRAY['root'], NULL)")
 
 
-def test_revoke_api_key_sets_revoked_at(clean: Db) -> None:
+def test_revoke_api_key_at_sets_revoked_at(clean: Db) -> None:
     api = clean["api"]
-    row = api.execute("SELECT core.create_api_key('carol', ARRAY['admin'])").fetchone()
+    row = api.execute("SELECT core.create_api_key('carol', ARRAY['admin'], NULL)").fetchone()
     assert row is not None
+    other = api.execute("SELECT core.create_api_key('dave', ARRAY['admin'], NULL)").fetchone()
+    assert other is not None  # another admin key, so the last-admin guard allows the revoke
     digest = hashlib.sha256(row[0].encode()).digest()
-    assert api.execute("SELECT core.revoke_api_key(%s)", (digest,)).fetchone() == (True,)
+    api.execute("SELECT core.revoke_api_key_at(%s, NULL, NULL, 'test')", (digest.hex(),)).fetchone()
     revoked = api.execute(
         "SELECT revoked_at FROM core.api_keys WHERE key_sha256 = %s", (digest,)
     ).fetchone()
     assert revoked is not None and revoked[0] is not None
-    assert api.execute("SELECT core.revoke_api_key(%s)", (digest,)).fetchone() == (False,)
+
+
+def test_api_role_cannot_run_the_unguarded_revoke_or_the_old_create(clean: Db) -> None:
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        clean["api"].execute("SELECT core.revoke_api_key('\\x00')")
+    with pytest.raises(psycopg.errors.UndefinedFunction):
+        clean["api"].execute("SELECT core.create_api_key('x', ARRAY['viewer'])")
+
+
+def test_create_api_key_rejects_an_empty_role_list(clean: Db) -> None:
+    with pytest.raises(psycopg.errors.RaiseException, match="roles required"):
+        clean["api"].execute("SELECT core.create_api_key('x', ARRAY[]::text[], NULL)")
 
 
 def test_api_role_cannot_write_api_keys_directly(clean: Db) -> None:
@@ -252,6 +267,6 @@ def test_api_role_cannot_write_api_keys_directly(clean: Db) -> None:
 @pytest.mark.parametrize("role", ["exp", "inf", "monitor", "console"])
 def test_only_api_role_executes_key_functions(clean: Db, role: str) -> None:
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        clean[role].execute("SELECT core.create_api_key('x', ARRAY['viewer'])")
+        clean[role].execute("SELECT core.create_api_key('x', ARRAY['viewer'], NULL)")
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         clean[role].execute("SELECT core.revoke_api_key('\\x00')")

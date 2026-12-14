@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
 
 import pyarrow as pa
@@ -339,6 +340,23 @@ class ArtifactManifest:
     plugin_version: str
     params: Mapping[str, Any]
     extra: Mapping[str, Any] = field(default_factory=dict)
+
+    def file_path(self, directory: str | Path, key: str) -> Path:
+        """The path of the artifact file named ``key``, inside ``directory``.
+
+        The manifest comes from a stored artifact, so a file name that is absolute or climbs out
+        of ``directory`` (``..``, a symlink) is refused instead of being read.
+
+        Raises:
+            KeyError: If the manifest names no such file.
+            ValueError: If the file name leaves ``directory``.
+        """
+        name = self.files[key]
+        root = Path(directory).resolve()
+        path = (root / name).resolve()
+        if Path(name).is_absolute() or not path.is_relative_to(root):
+            raise ValueError(f"artifact file {key!r} is outside the artifact directory: {name!r}")
+        return path
 
     def to_json(self) -> dict[str, Any]:
         """The manifest as a JSON-ready dict."""

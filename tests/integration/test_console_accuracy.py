@@ -14,6 +14,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from peyto.console import queries
 from peyto.console.app import create_app
+from peyto.console.auth import AuthMode
 
 pytestmark = pytest.mark.integration
 
@@ -47,7 +48,9 @@ def scored(db: Db) -> Db:
 def client(postgres_container: PostgresContainer, scored: Db) -> TestClient:
     host = postgres_container.get_container_host_ip()
     port = postgres_container.get_exposed_port(5432)
-    return TestClient(create_app(f"postgresql://console_role@{host}:{port}/forecast_app"))
+    return TestClient(
+        create_app(f"postgresql://console_role@{host}:{port}/forecast_app", auth_mode=AuthMode.NONE)
+    )
 
 
 def test_queries_read_the_summary_as_console_role(scored: Db) -> None:
@@ -83,7 +86,7 @@ def test_page_is_in_the_navigation_and_survives_no_data(client: TestClient, db: 
 
 
 def test_page_without_a_database_shows_a_banner() -> None:
-    page = TestClient(create_app("postgresql://console_role@127.0.0.1:1/forecast_app")).get(
-        "/accuracy"
-    )
+    page = TestClient(
+        create_app("postgresql://console_role@127.0.0.1:1/forecast_app", auth_mode=AuthMode.NONE)
+    ).get("/accuracy")
     assert page.status_code == 200 and "database unreachable" in page.text

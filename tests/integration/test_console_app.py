@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from testcontainers.community.postgres import PostgresContainer
 
 from peyto.console.app import create_app
+from peyto.console.auth import AuthMode
 
 pytestmark = pytest.mark.integration
 
@@ -27,7 +28,9 @@ def seeded(db: Db) -> Iterator[Seeded]:
 def client(postgres_container: PostgresContainer, seeded: Seeded) -> TestClient:
     host = postgres_container.get_container_host_ip()
     port = postgres_container.get_exposed_port(5432)
-    return TestClient(create_app(f"postgresql://console_role@{host}:{port}/forecast_app"))
+    return TestClient(
+        create_app(f"postgresql://console_role@{host}:{port}/forecast_app", auth_mode=AuthMode.NONE)
+    )
 
 
 def test_overview_shows_queue_leases_and_chains(client: TestClient, seeded: Seeded) -> None:
@@ -109,7 +112,7 @@ def test_healthz_reports_database_state(client: TestClient) -> None:
 
 
 def test_unreachable_database_renders_banner_not_traceback() -> None:
-    app = create_app("postgresql://console_role@127.0.0.1:1/forecast_app")
+    app = create_app("postgresql://console_role@127.0.0.1:1/forecast_app", auth_mode=AuthMode.NONE)
     c = TestClient(app, raise_server_exceptions=True)
     for path in ("/", "/chains", "/runs", "/publishing", "/models"):
         r = c.get(path)
@@ -120,7 +123,7 @@ def test_unreachable_database_renders_banner_not_traceback() -> None:
 
 def test_no_dsn_shows_banner_and_time_page_works(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PEYTO_CONSOLE_DSN", raising=False)
-    c = TestClient(create_app(None))
+    c = TestClient(create_app(None, auth_mode=AuthMode.NONE))
     r = c.get("/")
     assert r.status_code == 200 and "no database configured" in r.text
     assert c.get("/healthz").json() == {"status": "ok", "database": "unconfigured"}
@@ -140,7 +143,7 @@ def test_no_dsn_shows_banner_and_time_page_works(monkeypatch: pytest.MonkeyPatch
 
 
 def test_time_page_reports_bad_input_inline() -> None:
-    c = TestClient(create_app(None))
+    c = TestClient(create_app(None, auth_mode=AuthMode.NONE))
     r = c.get("/time", params={"tz": "Mars/Base"})
     assert r.status_code == 200 and "unknown time zone" in r.text
     r = c.get(
@@ -189,6 +192,11 @@ def test_overview_wording_depends_on_dsn_configuration(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("PEYTO_CONSOLE_DSN", raising=False)
-    assert "Configure a database" in TestClient(create_app(None)).get("/").text
-    down = TestClient(create_app("postgresql://console_role@127.0.0.1:1/forecast_app")).get("/")
+    assert (
+        "Configure a database"
+        in TestClient(create_app(None, auth_mode=AuthMode.NONE)).get("/").text
+    )
+    down = TestClient(
+        create_app("postgresql://console_role@127.0.0.1:1/forecast_app", auth_mode=AuthMode.NONE)
+    ).get("/")
     assert "Queue data unavailable" in down.text and "Configure a database" not in down.text

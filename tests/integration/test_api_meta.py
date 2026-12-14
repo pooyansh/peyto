@@ -60,7 +60,8 @@ def test_readyz_503_with_bad_dsn(tmp_path: Path) -> None:
     with TestClient(create_app(settings)) as client:  # startup must survive the dead DB
         r = client.get("/readyz")
     assert r.status_code == 503
-    assert any("postgres" in reason for reason in r.json()["reasons"])
+    assert "postgres unreachable" in r.json()["reasons"]
+    assert "127.0.0.1" not in r.text and "api_role" not in r.text
 
 
 def test_startup_reconcile_closes_pending_promotion(
@@ -99,7 +100,10 @@ def test_startup_survives_a_registry_error_during_reconcile(
     )
     with TestClient(create_app(api_settings, _ExplodingRegistry(tmp_path / "reg3"))) as client:
         assert client.get("/healthz").status_code == 200
-        assert client.get("/readyz").status_code == 503
+        ready = client.get("/readyz")
+        assert ready.status_code == 503
+        assert "registry unreachable" in ready.json()["reasons"]
+        assert "blew up" not in ready.text and "RuntimeError" not in ready.text
     row = db["super"].execute("SELECT state FROM core.promotions WHERE model_name='rm'").fetchone()
     assert row is not None and row[0] == "PENDING"
 

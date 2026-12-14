@@ -35,6 +35,7 @@ from peyto.serve.forecast import (
     TooManySeries,
     online_forecast,
 )
+from peyto.serve.key_events import KeyEventListener
 from peyto.serve.models import (
     LoadedModel,
     ModelCache,
@@ -350,9 +351,13 @@ def create_app(
         cfg.dsn, min_size=1, max_size=POOL_MAX_SIZE, kwargs=connect_kwargs(), open=False
     )
 
+    principals = PrincipalCache()
+    key_events = KeyEventListener(cfg.dsn, principals)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         pool.open()
+        key_events.start()
         if owned_cache:
             registry = ReadOnlyRegistry(build_registry(cfg))
             app.state.cache = ModelCache(
@@ -367,6 +372,7 @@ def create_app(
         try:
             yield
         finally:
+            key_events.stop()
             if owned_cache:
                 app.state.cache.stop()
             pool.close()
@@ -377,7 +383,7 @@ def create_app(
     app.state.cache = cache
     app.state.online = online if online is not None else FeastOnlineSource(build_feast_store())
     app.state.pool = pool
-    app.state.principals = PrincipalCache()
+    app.state.principals = principals
     app.state.clock = clock or _utc_now
     app.state.request_log = request_log or postgres_request_log(pool)
 

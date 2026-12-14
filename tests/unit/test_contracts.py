@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, ClassVar, Self
 from zoneinfo import ZoneInfo
 
@@ -448,3 +449,32 @@ def test_history_valid_large_table_is_fast() -> None:
     assert inputs.horizon == 2
     # Measured on M-series Mac: ~0.05 s for 1M rows; allow generous upper bound.
     assert elapsed < 1.0, f"validation took {elapsed:.3f}s, expected < 1.0s"
+
+
+@pytest.mark.parametrize("name", ["../outside.json", "/etc/passwd", "sub/../../x.json"])
+def test_artifact_file_path_refuses_names_that_leave_the_directory(
+    tmp_path: Path, name: str
+) -> None:
+    manifest = ArtifactManifest(files={"params": name}, plugin="p", plugin_version="1", params={})
+    with pytest.raises(ValueError, match="outside the artifact directory"):
+        manifest.file_path(tmp_path, "params")
+
+
+def test_artifact_file_path_refuses_a_symlink_out_of_the_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "secret.json"
+    outside.write_text("{}")
+    inside = tmp_path / "art"
+    inside.mkdir()
+    (inside / "params.json").symlink_to(outside)
+    manifest = ArtifactManifest(
+        files={"params": "params.json"}, plugin="p", plugin_version="1", params={}
+    )
+    with pytest.raises(ValueError, match="outside"):
+        manifest.file_path(inside, "params")
+
+
+def test_artifact_file_path_accepts_a_plain_name(tmp_path: Path) -> None:
+    manifest = ArtifactManifest(
+        files={"params": "params.json"}, plugin="p", plugin_version="1", params={}
+    )
+    assert manifest.file_path(tmp_path, "params") == tmp_path.resolve() / "params.json"

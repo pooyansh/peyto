@@ -10,6 +10,7 @@ from typing import Annotated, Any
 
 import psycopg
 import yaml
+from anyio import to_thread
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
@@ -139,12 +140,24 @@ def _invalid(errors: list[IssueOut], warnings: list[IssueOut] | None = None) -> 
     return JSONResponse(status_code=422, content=body)
 
 
-async def spec_document(request: Request) -> dict[str, Any]:
-    """The request body as a mapping: YAML for ``Content-Type: *yaml*``, otherwise JSON."""
+_modeler = require_role(MODELER)
+
+
+def _parse_text(raw: str, is_yaml: bool) -> Any:
+    return parse_spec_yaml(raw) if is_yaml else json.loads(raw)
+
+
+async def spec_document(request: Request, _: Principal = Depends(_modeler)) -> dict[str, Any]:
+    """The request body as a mapping: YAML for ``Content-Type: *yaml*``, otherwise JSON.
+
+    Depends on the role check so the body is neither read nor parsed for an unauthorised caller;
+    parsing runs in a worker thread so a large document cannot stall the event loop. The body size
+    is capped app-wide (``PEYTO_API_MAX_BODY_BYTES``).
+    """
     raw = (await request.body()).decode("utf-8", errors="replace")
-    ctype = request.headers.get("content-type", "")
+    is_yaml = "yaml" in request.headers.get("content-type", "")
     try:
-        loaded = parse_spec_yaml(raw) if "yaml" in ctype else json.loads(raw)
+        loaded = await to_thread.run_sync(_parse_text, raw, is_yaml)
     except (yaml.YAMLError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=422, detail=f"body is not valid spec text: {exc}") from exc
     if not isinstance(loaded, dict):
@@ -202,7 +215,7 @@ def _window(start: datetime, end: datetime, limit: timedelta) -> tuple[datetime,
 @router.post("/specs:validate", response_model=ValidationOut)
 def validate_only(
     document: dict[str, Any] = Depends(spec_document),
-    _: Principal = Depends(require_role(MODELER)),
+    _: Principal = Depends(_modeler),
     conn: psycopg.Connection[Any] = Depends(get_conn),
     catalog: PluginCatalog = Depends(get_catalog),
     profiles: frozenset[str] = Depends(get_profile_names),
@@ -226,7 +239,7 @@ def validate_only(
 @router.post("/specs", response_model=Registered, status_code=201)
 def register(
     document: dict[str, Any] = Depends(spec_document),
-    principal: Principal = Depends(require_role(MODELER)),
+    principal: Principal = Depends(_modeler),
     conn: psycopg.Connection[Any] = Depends(get_conn),
     catalog: PluginCatalog = Depends(get_catalog),
     profiles: frozenset[str] = Depends(get_profile_names),
