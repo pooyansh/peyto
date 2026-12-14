@@ -15,6 +15,13 @@ unknown major exits with code 2.
 |---|---|---|
 | in-process | `PEYTO_EXECUTOR=inprocess` (default) | Calls the plugin inside the worker. Nothing is written to disk, and a plugin's own exception reaches the handler unchanged. |
 | subprocess | `PEYTO_EXECUTOR=subprocess` | Runs `peyto-model-runner` in a child process through the run directory. The child's environment is cut to `PATH`, `HOME=/tmp` and `PYTHONUNBUFFERED`, so a plugin does not receive the worker's connection strings by accident. This is not a security boundary (see below). |
+| launcher | `PEYTO_EXECUTOR=launcher`, `PEYTO_LAUNCHER_URL`, `PEYTO_LAUNCHER_TOKEN` (or `_FILE`), `PEYTO_RUNS_DIR` | Asks `peyto-launcher`, the only service that holds the Docker socket, to start the run as a container from a fixed template (no network, read-only root, no capabilities, uid 10001, the profile's limits, `HOME=/tmp` only) on subpaths of the runs volume. What compose renders for `models.executor: docker` (`docs/deploy.md`). |
+| docker | `PEYTO_EXECUTOR=docker`, `PEYTO_RUNS_DIR` (a path on the Docker host) | The same container template, but the worker drives the Docker socket itself with bind mounts. That gives the worker a root-equivalent grant, so it is for tests and for workers that run on the Docker host. |
+| ecs | `PEYTO_EXECUTOR=ecs`, `PEYTO_ECS_CLUSTER`, `PEYTO_ECS_SUBNETS`, `PEYTO_ECS_SECURITY_GROUP`, `PEYTO_ECS_EXECUTION_ROLE_ARN`, `PEYTO_ECS_EFS_ID`, `PEYTO_ECS_LOG_GROUP`, `PEYTO_ECS_REGION`, `PEYTO_RUNS_DIR` | One Fargate task per run, from a task definition the worker registers once per image digest: no task role, no secrets, read-only root, no capabilities, uid 10001. Run directories live on EFS behind one access point per image digest (`<runs>/<digest12>/<run_key>`). Rendered for `models.executor: ecs` (`docs/deploy-aws.md`). |
+
+The `launcher`, `docker` and `ecs` executors are container backends: their runs outlive the worker,
+which detaches on stop, and the next attempt adopts them. The API and the monitor read
+`PEYTO_EXECUTOR_BACKEND` (the workers' executor) to refuse work no worker could place.
 
 **The subprocess executor is not a security boundary.** The child runs under the same user, in the
 same container and on the same network as the worker. Anything the worker can read, a plugin can
@@ -81,8 +88,9 @@ The image is chosen once, when the job is created, and stored in the job payload
 It is the pinned `model.image`, else the newest active catalog image whose plugin version the
 spec accepts. When none exists, or the API's `PEYTO_EXECUTOR_BACKEND` is `inprocess` or
 `subprocess`, creating the chain or run is refused with 422. The backtest and the train of one
-chain carry the same `fit_image`, and the promotion gate only accepts a backtest whose run
-manifest records the same `executor.fit_image` as the train (none for in-process).
+chain carry the same `fit_image`, and a train only takes as its evidence a backtest whose run
+manifest records the same `executor.fit_image` (none for in-process), so the gate compares a
+version with a backtest of the same environment.
 
 ### The model image catalog
 

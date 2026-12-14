@@ -502,7 +502,7 @@ deployment without these settings runs every model in the worker's own process.
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `PEYTO_EXECUTOR` | workers | `inprocess` (default), `subprocess`, `launcher` (model containers through `peyto-launcher`, see below) or `docker` (the Docker socket in the worker itself, for tests and workers that run on the Docker host). `ecs` comes with the AWS work. |
+| `PEYTO_EXECUTOR` | workers | `inprocess` (default), `subprocess`, `launcher` (model containers through `peyto-launcher`, see below), `docker` (the Docker socket in the worker itself, for tests and workers that run on the Docker host) or `ecs` (Fargate tasks, see `docs/deploy-aws.md`). |
 | `PEYTO_EXECUTOR_BACKEND` | api, monitor | The executor the workers use, so job creation and the promotion gate can refuse what no worker could place. Only a container backend (`launcher`, `docker`, `ecs`) lets a spec use a model image. Default `inprocess`. |
 | `PEYTO_EXECUTOR_PROFILES` | api, workers, monitor | A JSON object of named resource profiles for `model.compute`, for example `{"big": {"cpu": 4, "memory_mib": 16384, "isolated": true}}`. Keys: `cpu`, `memory_mib`, `gpu`, `wall_seconds`, `disk_gib`, `isolated`; a key left out takes the default profile's value, and `default` always exists. A profile with `gpu > 0` is isolated. An unknown name in a spec is a validation error. |
 | `PEYTO_RUNS_DIR` | workers | Where file-based executors keep run directories (default `<PEYTO_WORKDIR>/runs`). |
