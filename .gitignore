@@ -30,3 +30,7 @@ secrets/
 
 # Decision log is private (kept in notes/decisions.md, local only)
 docs/decisions.md
+
+# model showcase: downloaded data, reports, bundled model weights
+showcase/out/
+showcase/plugins/*/src/*/weights/
