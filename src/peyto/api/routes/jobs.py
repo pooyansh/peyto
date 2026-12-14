@@ -35,7 +35,11 @@ STATES = ("PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UPSTREAM_FA
 _COLUMNS = (
     "id, queue, kind, spec_name, spec_version, origin, as_of, pin_as_of, purpose,"
     " model_version, state, attempts, error, chain_id, submitted_by, created_at, started_at,"
-    " finished_at"
+    " finished_at,"
+    # The run of the latest attempt (UNIQUE (job_id, attempt) indexes this): what
+    # GET /v1/runs/{id}/metrics and /manifest take. NULL until a worker claims the job.
+    " (SELECT r.id FROM core.runs r WHERE r.job_id = core.jobs.id"
+    " ORDER BY r.attempt DESC LIMIT 1) AS run_id"
 )
 
 
@@ -60,6 +64,7 @@ class JobView(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    run_id: UUID | None = None
 
 
 class JobState(BaseModel):
