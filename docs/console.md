@@ -21,7 +21,8 @@ statement timeout.
 | `/healthz` | JSON: `{"status": "ok", "database": "up" \| "unconfigured"}`, or 503 when the database is down |
 
 Live pages reload every 5 s; add `?refresh=0` (or use the pause link) to stop. Champions are
-replayed from completed promotion rows; the model registry is the source of truth.
+replayed from completed promotion rows, which are the source of truth: the champion is the latest
+DONE row of `core.promotions`, and MLflow's `@champion` alias only mirrors it.
 The accuracy page reads the same query as the API's `GET /v1/monitoring/{spec}/accuracy`
 (`peyto.monitor.queries.accuracy_rows`), so the two always agree. Where a cell was scored more
 than once, its latest score counts, and bias is the mean of forecast minus actual, so a positive
