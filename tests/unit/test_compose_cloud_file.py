@@ -473,6 +473,14 @@ def test_caddyfile_gates_only_the_console_and_mlflow_and_strips_forged_identity_
     assert "sso" not in api_part  # api and serve keep their X-API-Key authentication
 
 
+def test_caddyfile_does_not_route_the_interactive_api_docs() -> None:
+    text = (ROOT / "deploy/caddy/Caddyfile").read_text()
+    routes = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert path not in routes, path
+    assert "@api path /healthz\n" in text
+
+
 def test_caddy_adds_the_proxy_secret_to_the_console_and_strips_the_clients_own() -> None:
     text = (ROOT / "deploy/caddy/Caddyfile").read_text()
     assert "request_header -X-Peyto-Proxy-Secret" in text  # a client value is never forwarded
