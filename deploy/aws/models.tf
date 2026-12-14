@@ -3,7 +3,8 @@
 # directories on EFS. Everything here is off (count 0) unless var.models is set.
 #
 # models.network picks how a model task reaches its image. endpoints: the models route table has
-# no default route, and ECR, CloudWatch Logs and S3 (the ECR layer bucket only) are reached
+# no default route (the VPC resolver still answers DNS, a known exfiltration limit: see
+# docs/deploy-aws.md), and ECR, CloudWatch Logs and S3 (the ECR layer bucket only) are reached
 # through VPC endpoints. nat: the models route table leaves through the NAT gateway, and the
 # task can reach the internet over HTTPS.
 
@@ -136,6 +137,30 @@ resource "aws_vpc_endpoint" "models_interface" {
   security_group_ids  = [aws_security_group.endpoints[0].id]
   private_dns_enabled = true
   tags                = { Name = "${var.name}-${each.key}" }
+  # Without a policy a model task could use the endpoint to reach another account's ECR or
+  # log groups. ECR admits principals of this account; Logs also only takes log events for this
+  # deployment's groups (the services' own awslogs traffic uses these endpoints too).
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [merge(
+      {
+        Sid       = "ThisAccountOnly"
+        Effect    = "Allow"
+        Principal = "*"
+        Condition = { StringEquals = { "aws:PrincipalAccount" = data.aws_caller_identity.current.account_id } }
+      },
+      each.key == "logs" ? {
+        Action = tolist(["logs:CreateLogStream", "logs:PutLogEvents"])
+        Resource = tolist([
+          "arn:aws:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:/peyto/${var.name}/*",
+          "arn:aws:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:/peyto/${var.name}/*:*",
+        ])
+        } : {
+        Action   = tolist(["*"])
+        Resource = tolist(["*"])
+      },
+    )]
+  })
 }
 
 resource "aws_vpc_security_group_ingress_rule" "endpoints" {
@@ -302,24 +327,48 @@ resource "aws_iam_role_policy" "worker_models" {
         Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
       },
       {
-        Sid       = "WatchAndStopTasks"
+        Sid       = "WatchModelTasks"
         Effect    = "Allow"
-        Action    = ["ecs:StopTask", "ecs:DescribeTasks"]
+        Action    = "ecs:DescribeTasks"
         Resource  = "*"
         Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
       },
       {
-        Sid      = "ListTasks"
+        # The tags are set by RunTask; the services of the cluster carry none of them, so a
+        # worker cannot stop the api or another service.
+        Sid      = "StopOwnModelTasks"
         Effect   = "Allow"
-        Action   = "ecs:ListTasks"
-        Resource = aws_ecs_cluster.main.arn
+        Action   = "ecs:StopTask"
+        Resource = "*"
+        Condition = {
+          ArnEquals    = { "ecs:cluster" = aws_ecs_cluster.main.arn }
+          StringEquals = { "aws:ResourceTag/peyto:deployment" = var.name }
+          Null         = { "aws:ResourceTag/peyto:run_key" = "false" }
+        }
       },
       {
-        # Neither action supports resource scoping.
-        Sid      = "TaskDefinitions"
+        # ListTasks authorizes against container instances, so it takes Resource * and the
+        # cluster condition key.
+        Sid       = "ListTasks"
+        Effect    = "Allow"
+        Action    = "ecs:ListTasks"
+        Resource  = "*"
+        Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.main.arn } }
+      },
+      {
+        # Read-only, and the API supports no resource scoping.
+        Sid      = "DescribeTaskDefinitions"
         Effect   = "Allow"
-        Action   = ["ecs:DescribeTaskDefinition", "ecs:RegisterTaskDefinition"]
+        Action   = "ecs:DescribeTaskDefinition"
         Resource = "*"
+      },
+      {
+        # AWS allows no resource scoping here; the tag condition ties it to this deployment.
+        Sid       = "RegisterTaggedTaskDefinitions"
+        Effect    = "Allow"
+        Action    = "ecs:RegisterTaskDefinition"
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestTag/peyto:deployment" = var.name } }
       },
       {
         Sid       = "TagWhatItCreates"
@@ -349,10 +398,17 @@ resource "aws_iam_role_policy" "worker_models" {
         Condition = { StringEquals = { "aws:RequestTag/peyto:deployment" = var.name } }
       },
       {
+        # Tags given at creation are authorized against the new access point.
+        Sid       = "CreateTaggedAccessPoints"
+        Effect    = "Allow"
+        Action    = ["elasticfilesystem:CreateAccessPoint", "elasticfilesystem:TagResource"]
+        Resource  = "arn:aws:elasticfilesystem:${var.region}:${data.aws_caller_identity.current.account_id}:access-point/*"
+        Condition = { StringEquals = { "aws:RequestTag/peyto:deployment" = var.name } }
+      },
+      {
         Sid    = "UseTheRunsFileSystem"
         Effect = "Allow"
         Action = [
-          "elasticfilesystem:TagResource",
           "elasticfilesystem:DescribeAccessPoints",
           "elasticfilesystem:ClientMount",
           "elasticfilesystem:ClientWrite",

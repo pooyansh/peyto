@@ -211,7 +211,7 @@ run "runtask_scoped_to_model_family_and_cluster" {
   assert {
     condition = alltrue([
       for k, p in aws_iam_role_policy.worker_models :
-      one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "elasticfilesystem:CreateAccessPoint")]).Condition.StringEquals["aws:RequestTag/peyto:deployment"] == var.name
+      one([for s in jsondecode(p.policy).Statement : s if s.Sid == "CreateAccessPoints"]).Condition.StringEquals["aws:RequestTag/peyto:deployment"] == var.name
     ])
     error_message = "access points can only be created with this deployment's tag"
   }
@@ -458,4 +458,95 @@ run "worker_units_must_be_services" {
     }
   }
   expect_failures = [var.models]
+}
+
+run "listtasks_is_wildcard_resource_scoped_by_cluster_condition" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:ListTasks")]).Resource == "*"
+      && one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:ListTasks")]).Condition.ArnEquals["ecs:cluster"] == aws_ecs_cluster.main.arn
+    ])
+    error_message = "ListTasks authorizes against container instances: Resource * with the ecs:cluster condition"
+  }
+}
+
+run "stoptask_only_for_this_deployments_model_tasks" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:StopTask")]).Condition.StringEquals["aws:ResourceTag/peyto:deployment"] == var.name
+      && one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:StopTask")]).Condition.Null["aws:ResourceTag/peyto:run_key"] == "false"
+      && one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:StopTask")]).Condition.ArnEquals["ecs:cluster"] == aws_ecs_cluster.main.arn
+    ])
+    error_message = "StopTask needs this deployment's tag and a run_key tag on the task, so the api and other services cannot be stopped"
+  }
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      !contains(flatten([for s in jsondecode(p.policy).Statement : s.Action if s.Sid != "StopOwnModelTasks"]), "ecs:StopTask")
+    ])
+    error_message = "StopTask appears only in the tagged statement"
+  }
+}
+
+run "register_task_definition_requires_the_deployment_tag" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      one([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:RegisterTaskDefinition")]).Condition.StringEquals["aws:RequestTag/peyto:deployment"] == var.name
+    ])
+    error_message = "a task definition can only be registered with this deployment's tag"
+  }
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      length([for s in jsondecode(p.policy).Statement : s if contains(flatten([s.Action]), "ecs:RegisterTaskDefinition") && contains(flatten([s.Action]), "ecs:DescribeTaskDefinition")]) == 0
+    ])
+    error_message = "the read-only describe is not tied to the register condition"
+  }
+}
+
+run "access_point_tag_on_create_is_scoped_to_the_deployment_tag" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      one([for s in jsondecode(p.policy).Statement : s if s.Sid == "CreateTaggedAccessPoints"]).Resource == "arn:aws:elasticfilesystem:${var.region}:123456789012:access-point/*"
+      && toset(one([for s in jsondecode(p.policy).Statement : s if s.Sid == "CreateTaggedAccessPoints"]).Action) == toset(["elasticfilesystem:CreateAccessPoint", "elasticfilesystem:TagResource"])
+      && one([for s in jsondecode(p.policy).Statement : s if s.Sid == "CreateTaggedAccessPoints"]).Condition.StringEquals["aws:RequestTag/peyto:deployment"] == var.name
+    ])
+    error_message = "CreateAccessPoint and TagResource on access points need this deployment's request tag"
+  }
+  assert {
+    condition = alltrue([
+      for k, p in aws_iam_role_policy.worker_models :
+      !contains(flatten([for s in jsondecode(p.policy).Statement : s.Action if s.Sid == "UseTheRunsFileSystem"]), "elasticfilesystem:TagResource")
+    ])
+    error_message = "no unconditioned TagResource on the file system"
+  }
+}
+
+run "interface_endpoint_policies_keep_traffic_in_this_account" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, e in aws_vpc_endpoint.models_interface :
+      jsondecode(e.policy).Statement[0].Effect == "Allow"
+      && jsondecode(e.policy).Statement[0].Condition.StringEquals["aws:PrincipalAccount"] == "123456789012"
+    ])
+    error_message = "every interface endpoint admits principals of this account only"
+  }
+  assert {
+    condition     = alltrue([for r in jsondecode(aws_vpc_endpoint.models_interface["logs"].policy).Statement[0].Resource : strcontains(r, "log-group:/peyto/${var.name}/")]) && toset(jsondecode(aws_vpc_endpoint.models_interface["logs"].policy).Statement[0].Action) == toset(["logs:CreateLogStream", "logs:PutLogEvents"])
+    error_message = "the logs endpoint only lets log events into this deployment's log groups"
+  }
 }

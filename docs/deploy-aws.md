@@ -168,12 +168,20 @@ peyto-model image build --plugin my_plugin --repository "$repo" \
   --api https://<host> --key-file <api key file>
 ```
 
-**`models.network`.** `endpoints` (the default) gives the model subnets no route out. They reach
-ECR, CloudWatch Logs and the ECR layer bucket through VPC endpoints: about $45 a month for
-2 AZs, and the services' own ECR and Logs traffic uses the same endpoints. `nat` routes the model
-subnets through the NAT gateway, so a model container can reach the internet over HTTPS; use it
-only when you trust the plugins. In both modes a model task has no ingress and no route to
-Postgres.
+**`models.network`.** `endpoints` (the default) gives the model subnets no default route, so
+nothing in them can open a connection to the internet. They reach ECR, CloudWatch Logs and the
+ECR layer bucket through VPC endpoints: about $45 a month for 2 AZs, and the services' own ECR
+and Logs traffic uses the same endpoints. The interface endpoints carry a policy: ECR admits
+principals of this account only, and Logs takes only log events for this deployment's
+`/peyto/<name>/*` groups, so a model task cannot use them to reach another account. `nat` routes
+the model subnets through the NAT gateway, so a model container can reach the internet over
+HTTPS; use it only when you trust the plugins. In both modes a model task has no ingress and no
+route to Postgres.
+
+**Known limit: DNS.** "No route out" is about connections. The VPC resolver still answers DNS
+queries from the model subnets, and a plugin that wants to leak data can encode it in lookups of
+a name it controls. Route 53 Resolver DNS Firewall (an allow-list of the names a model task may
+resolve) would close this; it is a follow-up and is not in the module.
 
 **Run directories and integrity.** Each image digest has its own EFS access point
 (`/runs/<digest12>`), so a task sees the runs of its own image and no other image. It can still
