@@ -86,7 +86,11 @@ def download(
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last = exc
             partial.unlink(missing_ok=True)
-            time.sleep(_BACKOFF_SECONDS * (attempt + 1))
+            if attempt < _ATTEMPTS - 1:
+                time.sleep(_BACKOFF_SECONDS * (attempt + 1))
+        except BaseException:
+            partial.unlink(missing_ok=True)  # e.g. DownloadError for an oversized file
+            raise
     else:
         raise DownloadError(f"could not download {url}: {last}") from last
     if md5 is not None and file_md5(partial) != md5:

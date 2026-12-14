@@ -24,6 +24,8 @@ class FakeApi:
         self.version_spec: dict[int, int] = {}
         self.champion: int | None = None
         self.promotions: list[dict[str, Any]] = []
+        self.job_state: dict[str, str] = {}  # job id -> state (default SUCCEEDED)
+        self.job_state: dict[str, str] = {}  # job id -> state (default SUCCEEDED)
 
     def wait_jobs(self, key: str, job_ids: list[str], timeout: float, what: str) -> None:
         """Every job is already done."""
@@ -33,6 +35,10 @@ class FakeApi:
         """Dispatch on method and path."""
         self.calls.append((method, path, kw))
         body = kw.get("json", {})
+        if method == "GET" and path.startswith("/v1/jobs/"):
+            return {"state": self.job_state.get(path.rsplit("/", 1)[1], "SUCCEEDED")}
+        if method == "GET" and path.startswith("/v1/jobs/"):
+            return {"state": self.job_state.get(path.rsplit("/", 1)[1], "SUCCEEDED")}
         if (method, path) == ("POST", "/v1/specs"):
             return self._register(body)
         if (method, path) == ("POST", "/v1/runs"):

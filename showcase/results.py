@@ -90,6 +90,7 @@ class Results(_Record):
     models: list[ModelRecord] = Field(default_factory=list)
     backfills: list[BackfillRecord] = Field(default_factory=list)
     promotions: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
     def model(self, label: str) -> ModelRecord | None:
         """The record named ``label``, if any."""

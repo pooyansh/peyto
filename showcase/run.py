@@ -139,6 +139,9 @@ def _finish(session: Session, name: str, started: float) -> None:
     session.save()
 
 
+_DEAD_STATES = ("FAILED", "CANCELLED", "DEAD")
+
+
 def _record(session: Session, label: str, plugin: str, params: dict[str, Any]) -> ModelRecord:
     found = session.results.model(label)
     if found is not None:
@@ -159,6 +162,17 @@ def _job(session: Session, kind: str, key: str, version: int, origin: datetime) 
     return str(job["job_id"])
 
 
+def _usable_job(session: Session, key: str, job_id: str | None) -> str | None:
+    """``job_id`` unless the API reports it FAILED, CANCELLED or DEAD (then ``None``: resubmit)."""
+    if job_id is None:
+        return None
+    job = session.api.call("GET", f"/v1/jobs/{job_id}", key, (200,))
+    if job["state"] in _DEAD_STATES:
+        session.say(f"job {job_id} is {job['state']}: submitting a new one")
+        return None
+    return job_id
+
+
 def evaluate_model(session: Session, record: ModelRecord, doc: dict[str, Any]) -> None:
     """Register ``doc`` as a spec version, backtest it, train it and fill ``record``."""
     modeler = session.keys["modeler"]
@@ -169,6 +183,8 @@ def evaluate_model(session: Session, record: ModelRecord, doc: dict[str, Any]) -
         session.save()
         session.say(f"{record.label}: spec {session.spec_name} v{record.spec_version}")
     assert record.spec_version is not None
+    if record.backtest_seconds is None:
+        record.backtest_job = _usable_job(session, modeler, record.backtest_job)
     if record.backtest_job is None:
         record.backtest_job = _job(session, "backtest", modeler, record.spec_version, last)
         session.save()
@@ -178,6 +194,8 @@ def evaluate_model(session: Session, record: ModelRecord, doc: dict[str, Any]) -
         record.backtest_seconds = session.clock() - started
         _collect_backtest(session, record)
         session.save()
+    if record.train_seconds is None:
+        record.train_job = _usable_job(session, modeler, record.train_job)
     if record.train_job is None:
         record.train_job = _job(session, "train", modeler, record.spec_version, last)
         session.save()
@@ -269,6 +287,17 @@ def backfill(session: Session, champion: ModelRecord) -> None:
             "GET", "/v1/forecasts", session.keys["viewer"], (200,),
             params={"spec": session.spec_name, "origin": origin.isoformat(), "limit": 1},
         )  # fmt: skip
+        served = page["model_version"]
+        if served != champion.model_version:
+            print(
+                f"warning: backfill {origin:%Y-%m-%d} was served by v{served}, not the champion "
+                f"v{champion.model_version} (an earlier official job may have been replayed)",
+                file=sys.stderr,
+            )
+            session.results.warnings.append(
+                f"backfill {origin:%Y-%m-%d}: served by v{served}, champion is "
+                f"v{champion.model_version}"
+            )
         session.results.backfills.append(
             BackfillRecord(
                 origin=origin,

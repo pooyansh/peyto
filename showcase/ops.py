@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -16,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Protocol
 
-from scripts.compose_smoke import compose
+from scripts.compose_smoke import REPO_ROOT, compose
 from showcase.results import HorizonRow, ImageRecord
 
 __all__ = ["DockerOps", "Ops", "OpsError", "image_commands"]
@@ -31,13 +32,29 @@ PLUGIN = "mlf_gbm"
 _BY_H_SQL = (
     "SELECT h, count(*), sum(abs_err) / nullif(sum(abs(y)), 0), avg(abs_err)"
     " FROM forecast.backtest_cells WHERE job_id = '{job}' AND scored = 'candidate'"
+    " AND attempt = (SELECT max(attempt) FROM core.runs WHERE job_id = '{job}')"
     " GROUP BY h ORDER BY h"
 )
+LONG_TIMEOUT_SECONDS = 1800.0  # compose cp of the data file and the peyto-load exec
 _RUN_SQL = "SELECT id FROM core.runs WHERE job_id = '{job}' ORDER BY attempt DESC LIMIT 1"
 
 
 class OpsError(RuntimeError):
     """A host command failed."""
+
+
+def _compose_long(project: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """``compose`` with a long timeout; a timeout becomes :class:`OpsError`."""
+    cmd = ["docker", "compose", "-p", project, "--profile", "serve", *args]
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, check=False, cwd=REPO_ROOT,
+            timeout=LONG_TIMEOUT_SECONDS,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired as exc:
+        raise OpsError(
+            f"{shlex.join(cmd[:7])} timed out after {LONG_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
 
 
 class Ops(Protocol):
@@ -107,11 +124,11 @@ class DockerOps:
 
     def load_observations(self, parquet: Path, loaded_at: str) -> None:
         """Copy the file into the api container and run ``peyto-load`` there (Feast target)."""
-        copied = compose(self.project, "cp", str(parquet), f"api:{CONTAINER_FILE}")
+        copied = _compose_long(self.project, "cp", str(parquet), f"api:{CONTAINER_FILE}")
         if copied.returncode != 0:
             raise OpsError(f"compose cp failed: {copied.stderr.strip()[-400:]}")
         print(f"peyto-load: {parquet} -> api:{CONTAINER_FILE}", flush=True)
-        done = compose(
+        done = _compose_long(
             self.project, "exec", "-T",
             "-e", f"PEYTO_FEATURES_LOADER_DSN={FEATURES_DSN}", "-e", "PEYTO_FEATURE_SOURCE=feast",
             "api", "peyto-load", "--dataset", "target_values", "--file", CONTAINER_FILE,
@@ -125,8 +142,16 @@ class DockerOps:
         """Build the base image and ``mlf_gbm``'s image into the local registry."""
         self.work_dir.mkdir(parents=True, exist_ok=True)
         key_file = self.work_dir / "admin.key"
-        key_file.touch(mode=0o600)
-        key_file.write_text(admin_key, encoding="utf-8")
+        fd = os.open(key_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(admin_key)
+        key_file.chmod(0o600)  # the mode of a file that already existed is not changed by open
+        try:
+            return self._build(key_file)
+        finally:
+            key_file.unlink(missing_ok=True)
+
+    def _build(self, key_file: Path) -> list[ImageRecord]:
         venv = self.work_dir / "imgvenv"
         started = time.monotonic()
         base_ref: str | None = None
@@ -136,15 +161,18 @@ class DockerOps:
                 command[command.index("--base") + 1] = base_ref
             print("+ " + shlex.join(command), flush=True)
             done = subprocess.run(
-                command, stdout=subprocess.PIPE, text=True, check=False
+                command, stdout=subprocess.PIPE, text=True, check=False, cwd=REPO_ROOT
             )  # stderr shows
             if done.returncode != 0:
                 raise OpsError(f"{shlex.join(command[:3])} failed (exit {done.returncode})")
             lines = done.stdout.strip().splitlines()
-            if "base" in command:
-                base_ref = lines[-1]
-            elif "image" in command:
-                model_ref = lines[-1]
+            if "base" in command or "image" in command:
+                if not lines:
+                    raise OpsError(f"{shlex.join(command[:3])} printed no image reference")
+                if "base" in command:
+                    base_ref = lines[-1]
+                else:
+                    model_ref = lines[-1]
         elapsed = time.monotonic() - started
         return [
             ImageRecord(

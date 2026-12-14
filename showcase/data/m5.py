@@ -20,7 +20,7 @@ import argparse
 import csv
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -136,17 +136,27 @@ def build_observations(
     ]
     keep = _top_rows(units.sum(axis=1), ids, top)
     days = [dates[c] for c in day_columns]
-    starts = [local_midnight_utc(d, TZ) for d in days]
-    known = [next_day_midnight_utc(d, TZ) for d in days]
+    n_days = len(days)
+    starts = _micros([local_midnight_utc(d, TZ) for d in days])
+    known = _micros([next_day_midnight_utc(d, TZ) for d in days])
+    kept_ids = pa.array([ids[i] for i in keep], pa.string())
     return pa.table(
         {
-            "series_id": pa.array([ids[i] for i in keep for _ in days], pa.string()),
-            "ds": pa.array(starts * len(keep), _US),
+            "series_id": pa.DictionaryArray.from_arrays(
+                np.repeat(np.arange(len(keep), dtype=np.int32), n_days), kept_ids
+            ).cast(pa.string()),
+            "ds": pa.array(np.tile(starts, len(keep)), pa.int64()).cast(_US),
             "y": pa.array(units[keep].ravel(), pa.float64()),
-            "event_timestamp": pa.array(known * len(keep), _US),
+            "event_timestamp": pa.array(np.tile(known, len(keep)), pa.int64()).cast(_US),
         },
         schema=_OBSERVATIONS,
     )
+
+
+def _micros(moments: list[datetime]) -> npt.NDArray[np.int64]:
+    """Aware datetimes as int64 microseconds since the Unix epoch."""
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    return np.array([(m - epoch) // timedelta(microseconds=1) for m in moments], dtype=np.int64)
 
 
 def build_events(calendar_csv: Path) -> pa.Table:
@@ -169,12 +179,21 @@ def build_events(calendar_csv: Path) -> pa.Table:
     return pa.table(columns)
 
 
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Load M5 unit sales into observation Parquet.")
     parser.add_argument("--out", type=Path, default=Path("showcase/out/m5.parquet"))
     parser.add_argument("--events-out", type=Path, default=None, help="default: m5_events.parquet")
     parser.add_argument("--store", default=DEFAULT_STORE, help="store_id to keep")
-    parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="top N series by total units")
+    parser.add_argument(
+        "--top", type=_positive, default=DEFAULT_TOP, help="top N series by total units"
+    )
     parser.add_argument("--full", action="store_true", help="all stores and items")
     parser.add_argument("--cache-dir", type=Path, default=CACHE_DIR)
     return parser

@@ -117,3 +117,22 @@ def test_an_interrupted_run_continues_from_the_recorded_job(tmp_path: Path) -> N
     first.save()
     run_m5(_session(tmp_path, api, ops), [])
     assert ops.loaded == []  # the load step was recorded as done
+
+
+def test_a_failed_recorded_job_is_resubmitted_on_resume(tmp_path: Path) -> None:
+    api, ops = FakeApi(), FakeOps()
+    first = _session(tmp_path, api, ops)
+    run_m5(first, [])
+    stale = first.results.models[0]
+    failed = stale.backtest_job
+    assert failed is not None
+    stale.backtest_seconds = None  # as if the run stopped while waiting for this job
+    del first.results.done["benchmark"]
+    first.save()
+    api.job_state[failed] = "FAILED"
+
+    resumed = _session(tmp_path, api, ops)
+    run_m5(resumed, [])
+
+    assert resumed.results.models[0].backtest_job not in (None, failed)
+    assert resumed.results.models[0].backtest_seconds is not None
