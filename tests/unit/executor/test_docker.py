@@ -401,3 +401,31 @@ def test_status_of_a_provisional_handle_finds_the_container_by_labels(tmp_path: 
     client.containers.get.assert_called_once_with("cid")
     client.containers.list.return_value = []
     assert executor.status(handle).state == "gone"
+
+
+def test_spec_has_no_storage_opt_by_default() -> None:
+    assert "storage_opt" not in container_spec(_spec(), volume("runs"), _labels())
+
+
+def test_spec_storage_opt_follows_disk_gib_when_enabled() -> None:
+    profile = ResourceProfile("big", cpu=1, memory_mib=1024, disk_gib=50)
+    body = container_spec(_spec(profile=profile), volume("runs"), _labels(), storage_opt=True)
+    assert body["storage_opt"] == {"size": "50G"}
+
+
+def test_executor_logs_once_that_disk_gib_is_not_enforced(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PEYTO_DOCKER_STORAGE_OPT", raising=False)
+    with caplog.at_level("INFO", logger="peyto.executor.docker"):
+        executor = _executor(_client())
+    assert sum("disk_gib is not enforced" in r.message for r in caplog.records) == 1
+    assert executor.enforces_disk is False
+
+
+@pytest.mark.parametrize("value", ["on", "1", "true"])
+def test_executor_enables_storage_opt_from_the_environment(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PEYTO_DOCKER_STORAGE_OPT", value)
+    assert _executor(_client()).enforces_disk is True

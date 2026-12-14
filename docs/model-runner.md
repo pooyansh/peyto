@@ -21,6 +21,29 @@ than `PEYTO_RUN_MAX_OUTPUT_MB` (default 512) are refused. A container placement 
 executor is `inprocess` or `subprocess` fails the job with "needs model image X; this worker has
 no container executor (PEYTO_EXECUTOR)".
 
+## Disk limits
+
+A launch writes only to `out/` of its run directory, which lives on the shared runs volume
+(compose: the `peyto-runs` volume; AWS: EFS). What bounds it:
+
+- **Artifact budget.** `read_outcome` walks `out/` before it trusts anything. Files of
+  `out/artifact/` count against `PEYTO_RUN_MAX_ARTIFACT_MB` (default 4096) and
+  `PEYTO_RUN_MAX_ARTIFACT_FILES` (default 10000); going over fails the run permanently with
+  "model output invalid: artifact is too large" (or "too many files"). Forecast and fold files keep
+  their own `PEYTO_RUN_MAX_OUTPUT_MB` cap.
+- **Profile `disk_gib`, ECS.** Sets the task's Fargate ephemeral storage (21 to 200 GiB).
+- **Profile `disk_gib`, Docker.** Not enforced by default. The model container's root filesystem is
+  read-only and `/tmp` is a size-limited tmpfs, so the limit would only cover Docker's container
+  layer, never `out/`. On a host with overlay2 on XFS mounted with `pquota`, set
+  `PEYTO_DOCKER_STORAGE_OPT=on` on the launcher (or on workers that start containers) to pass
+  `storage_opt size=<disk_gib>G`; the daemon refuses the container on other storage drivers.
+  Without it the executor logs once at start that `disk_gib` is not enforced.
+
+The budget is checked after a launch ends, so a model can still write up to the free space of the
+runs volume while it runs. The volume (and EFS, which grows without a hard limit) is bounded only
+by the wall-time of the profile and by monitoring it; put the Docker runs volume on its own
+filesystem if the host also runs Postgres or object storage.
+
 ## Where a model runs
 
 A fit (a train, and the candidate of a backtest) runs in a container only when it needs one:

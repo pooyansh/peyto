@@ -16,6 +16,8 @@ from fakes import make_request
 from peyto.executor.port import ExecutorUnavailable, RunFailed, RunStatus
 from peyto.executor.rundir import (
     materialize,
+    max_artifact_bytes,
+    max_artifact_files,
     new_launch_id,
     out_dir,
     read_outcome,
@@ -293,3 +295,35 @@ def test_read_outcome_refuses_a_socket_in_the_output(
         sock.bind("s")
         with pytest.raises(RunFailed, match="not a regular file"):
             read_outcome(directory, LAUNCH, OK)
+
+
+def test_read_outcome_refuses_an_artifact_over_the_byte_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    (out_dir(directory, LAUNCH) / "artifact" / "big.bin").write_bytes(b"x" * 4096)
+    with pytest.raises(RunFailed, match="artifact is too large") as raised:
+        read_outcome(directory, LAUNCH, OK, max_artifact_bytes=1024)
+    assert raised.value.category == "output"
+
+
+def test_read_outcome_refuses_an_artifact_over_the_file_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    artifact = out_dir(directory, LAUNCH) / "artifact"
+    for index in range(10):
+        (artifact / f"f{index}").write_text("x")
+    with pytest.raises(RunFailed, match="too many files"):
+        read_outcome(directory, LAUNCH, OK, max_artifact_files=5)
+
+
+def test_read_outcome_accepts_an_artifact_within_budget(tmp_path: Path) -> None:
+    directory = _prepare(tmp_path)
+    _run(directory)
+    outcome = read_outcome(directory, LAUNCH, OK, max_artifact_bytes=1 << 20, max_artifact_files=50)
+    assert outcome.artifact is not None
+
+
+def test_artifact_budgets_come_from_the_environment() -> None:
+    assert max_artifact_bytes({"PEYTO_RUN_MAX_ARTIFACT_MB": "3"}) == 3 << 20
+    assert max_artifact_files({"PEYTO_RUN_MAX_ARTIFACT_FILES": "7"}) == 7
+    assert max_artifact_bytes({}) > 0 and max_artifact_files({}) > 0

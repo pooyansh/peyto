@@ -16,6 +16,7 @@ which is a root-equivalent grant (docs/deploy.md).
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import threading
 from collections.abc import Callable, Mapping
@@ -57,6 +58,9 @@ __all__ = [
 ]
 
 log = logging.getLogger(__name__)
+
+STORAGE_OPT_ENV = "PEYTO_DOCKER_STORAGE_OPT"
+_TRUE = frozenset({"on", "1", "true", "yes"})
 
 CONTAINER_RUNS = "/runs"  # where a run directory appears inside a model container
 KILL_GRACE_SECONDS = 30
@@ -147,10 +151,18 @@ def _mount_list(mounts: Mounts, spec: LaunchSpec) -> list[Mount]:
     return found
 
 
-def container_spec(spec: LaunchSpec, mounts: Mounts, labels: Mapping[str, str]) -> dict[str, Any]:
+def container_spec(
+    spec: LaunchSpec,
+    mounts: Mounts,
+    labels: Mapping[str, str],
+    *,
+    storage_opt: bool = False,
+) -> dict[str, Any]:
     """The keyword arguments of ``containers.create``: the fixed, locked-down template.
 
     Pure: nothing here depends on a request but the image, the profile and the run's ids.
+    ``storage_opt`` adds a ``size`` limit from the profile's ``disk_gib``; the daemon accepts it
+    only on overlay2 over XFS mounted with ``pquota``, so it is opt-in.
     """
     profile = spec.profile
     memory = f"{profile.memory_mib}m"
@@ -183,6 +195,8 @@ def container_spec(spec: LaunchSpec, mounts: Mounts, labels: Mapping[str, str]) 
         "mounts": _mount_list(mounts, spec),
         "detach": True,
     }  # no auto_remove: a finished run is read back before its container goes
+    if storage_opt:
+        body["storage_opt"] = {"size": f"{profile.disk_gib}G"}
     if profile.gpu > 0:
         body["device_requests"] = [DeviceRequest(count=profile.gpu, capabilities=[["gpu"]])]
     return body
@@ -211,13 +225,30 @@ class DockerExecutor:
         deployment: str = "peyto",
         kill_grace_seconds: int = KILL_GRACE_SECONDS,
         spawn: Callable[[Callable[[], None]], None] = _spawn,
+        enforce_disk: bool | None = None,
     ) -> None:
+        self._enforce_disk = (
+            os.environ.get(STORAGE_OPT_ENV, "").lower() in _TRUE
+            if enforce_disk is None
+            else enforce_disk
+        )
         self._client = client if client is not None else docker.from_env(version="auto")
         self._mounts = mounts
         self._deployment = deployment
         self._grace = kill_grace_seconds
         self._spawn = spawn
         self._check_engine()
+        if not self._enforce_disk:
+            log.info(
+                "profile disk_gib is not enforced on Docker (set %s=on on overlay2/XFS with "
+                "pquota to pass storage_opt); out/ is bounded only by the artifact budget",
+                STORAGE_OPT_ENV,
+            )
+
+    @property
+    def enforces_disk(self) -> bool:
+        """Whether containers are created with a ``storage_opt`` size from ``disk_gib``."""
+        return self._enforce_disk
 
     def _check_engine(self) -> None:
         try:
@@ -252,7 +283,12 @@ class DockerExecutor:
         self._stop_siblings(spec.run_key)
         self.check_image(spec.image)
         started_at = datetime.now(UTC)
-        body = container_spec(spec, self._mounts, run_labels(spec, self._deployment, started_at))
+        body = container_spec(
+            spec,
+            self._mounts,
+            run_labels(spec, self._deployment, started_at),
+            storage_opt=self._enforce_disk,
+        )
         container = self._create_and_start(spec, body)
         run_dir = "" if isinstance(self._mounts, VolumeMounts) else self._host_run_dir(spec.run_key)
         return RunHandle(

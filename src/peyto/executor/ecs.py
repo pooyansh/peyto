@@ -67,6 +67,7 @@ AP_POLLS = 5  # looks at a new access point before giving up (ExecutorUnavailabl
 AP_POLL_SECONDS = 2.0
 DESCRIBE_BATCH = 100  # DescribeTasks takes up to 100 tasks
 DEFAULT_DISK_GIB = 21
+MAX_EPHEMERAL_GIB = 200  # the Fargate ceiling
 # Fargate: task cpu units -> (smallest, largest) memory in MiB; memory moves in 1 GiB steps
 # (a 256-unit task also takes 512 MiB). deploy/config.py keeps the same table (a test checks).
 FARGATE_MEMORY: dict[int, tuple[int, int]] = {
@@ -318,6 +319,11 @@ def _chunks(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
         yield items[start : start + size]
 
 
+def _ephemeral_gib(disk_gib: int) -> int:
+    """Fargate ephemeral storage for a profile: at least the 21 GiB default, at most 200."""
+    return min(max(disk_gib, DEFAULT_DISK_GIB), MAX_EPHEMERAL_GIB)
+
+
 class EcsExecutor:
     """Runs model runs as ECS Fargate tasks, one task definition per image digest."""
 
@@ -562,7 +568,7 @@ class EcsExecutor:
             overrides={
                 "cpu": str(units),
                 "memory": str(memory),
-                "ephemeralStorage": {"sizeInGiB": max(spec.profile.disk_gib, DEFAULT_DISK_GIB)},
+                "ephemeralStorage": {"sizeInGiB": _ephemeral_gib(spec.profile.disk_gib)},
                 "containerOverrides": [
                     {
                         "name": CONTAINER_NAME,

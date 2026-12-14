@@ -45,6 +45,8 @@ __all__ = [
     "StagedInputs",
     "launch_dir",
     "materialize",
+    "max_artifact_bytes",
+    "max_artifact_files",
     "max_output_bytes",
     "new_launch_id",
     "out_dir",
@@ -56,6 +58,8 @@ __all__ = [
 ]
 
 DEFAULT_MAX_OUTPUT_MB = 512
+DEFAULT_MAX_ARTIFACT_MB = 4096
+DEFAULT_MAX_ARTIFACT_FILES = 10_000
 OOM_EXIT_CODE = 137
 SIGTERM_EXIT_CODE = 143
 MAX_RESULT_BYTES = 1 << 20
@@ -63,12 +67,30 @@ _BYTES_PER_MB = 1 << 20
 _LAUNCH_ID = re.compile(r"^[0-9a-f]{16}$")
 _FOLD_KEY = re.compile(r"^[0-9a-f]{64}$")
 _MAX_OUTPUT_ENV = "PEYTO_RUN_MAX_OUTPUT_MB"
+_MAX_ARTIFACT_ENV = "PEYTO_RUN_MAX_ARTIFACT_MB"
+_MAX_ARTIFACT_FILES_ENV = "PEYTO_RUN_MAX_ARTIFACT_FILES"
 
 
 def max_output_bytes(env: dict[str, str] | None = None) -> int:
     """The cap on forecast and fold files, from ``PEYTO_RUN_MAX_OUTPUT_MB`` (default 512)."""
     source = os.environ if env is None else env
     return int(source.get(_MAX_OUTPUT_ENV) or DEFAULT_MAX_OUTPUT_MB) * _BYTES_PER_MB
+
+
+def max_artifact_bytes(env: dict[str, str] | None = None) -> int:
+    """The cap on ``out/artifact/`` bytes, from ``PEYTO_RUN_MAX_ARTIFACT_MB`` (default 4096)."""
+    source = os.environ if env is None else env
+    return int(source.get(_MAX_ARTIFACT_ENV) or DEFAULT_MAX_ARTIFACT_MB) * _BYTES_PER_MB
+
+
+def max_artifact_files(env: dict[str, str] | None = None) -> int:
+    """The cap on the files of ``out/artifact/``, from ``PEYTO_RUN_MAX_ARTIFACT_FILES``."""
+    source = os.environ if env is None else env
+    return int(source.get(_MAX_ARTIFACT_FILES_ENV) or DEFAULT_MAX_ARTIFACT_FILES)
+
+
+_default_artifact_bytes = max_artifact_bytes  # read_outcome's parameters shadow the names
+_default_artifact_files = max_artifact_files
 
 
 def new_launch_id() -> str:
@@ -182,11 +204,28 @@ def _invalid(message: str) -> RunFailed:
     return RunFailed(f"model output invalid: {message}", category="output")
 
 
-def _refuse_unsafe_files(out: Path) -> None:
+@dataclass
+class _ArtifactBudget:
+    """What is left of the byte and file allowance of ``out/artifact/`` during the walk."""
+
+    bytes_left: int
+    files_left: int
+
+    def take(self, size: int) -> None:
+        self.bytes_left -= size
+        self.files_left -= 1
+        if self.files_left < 0:
+            raise RunFailed("model output invalid: artifact has too many files", category="output")
+        if self.bytes_left < 0:
+            raise RunFailed("model output invalid: artifact is too large", category="output")
+
+
+def _refuse_unsafe_files(out: Path, budget: _ArtifactBudget) -> None:
     """Reject anything under ``out`` that is not a regular file or a directory.
 
     A symlink could point at host files; a FIFO, socket or device could block a reader forever.
-    The walk uses ``lstat`` so nothing is followed or opened.
+    The walk uses ``lstat`` so nothing is followed or opened. Files of ``out/artifact/`` are
+    counted against ``budget``, stopping the walk as soon as it is spent.
     """
     try:
         top = os.lstat(out)
@@ -194,19 +233,23 @@ def _refuse_unsafe_files(out: Path) -> None:
         return
     if stat.S_ISLNK(top.st_mode):
         raise _invalid("out directory is a symlink")
+    artifact = out / ARTIFACT_DIR
     pending = [out]
     while pending:
         directory = pending.pop()
         with os.scandir(directory) as entries:
             for entry in entries:
-                mode = entry.stat(follow_symlinks=False).st_mode
-                name = Path(entry.path).relative_to(out)
-                if stat.S_ISDIR(mode):
-                    pending.append(Path(entry.path))
-                elif stat.S_ISLNK(mode):
+                info = entry.stat(follow_symlinks=False)
+                path = Path(entry.path)
+                name = path.relative_to(out)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif stat.S_ISLNK(info.st_mode):
                     raise _invalid(f"symlink {name} in output")
-                elif not stat.S_ISREG(mode):
+                elif not stat.S_ISREG(info.st_mode):
                     raise _invalid(f"{name} in output is not a regular file")
+                elif path.is_relative_to(artifact):
+                    budget.take(info.st_size)
 
 
 def _missing_result(status: RunStatus) -> Exception:
@@ -329,19 +372,28 @@ def read_outcome(
     status: RunStatus,
     *,
     max_bytes: int | None = None,
+    max_artifact_bytes: int | None = None,
+    max_artifact_files: int | None = None,
 ) -> RunOutcome:
     """Read and re-validate what a launch wrote; trust nothing in it.
 
     ``result.json`` is the source of truth; the exit code only explains a missing result.
     Forecasts are checked against the request's quantiles, folds against the request's fold
-    count, the artifact against its manifest. Symlinks and oversized outputs are refused.
+    count, the artifact against its manifest. Symlinks, special files and outputs over the byte or
+    file budgets (``max_bytes`` for forecasts and folds; the artifact has its own) are refused.
 
     Raises:
         RunFailed: If the run failed or its output is invalid.
         ExecutorUnavailable: If it ended for a transient reason (terminated without a result).
     """
     out = out_dir(run_dir, launch_id)
-    _refuse_unsafe_files(out)
+    _refuse_unsafe_files(
+        out,
+        _ArtifactBudget(
+            _default_artifact_bytes() if max_artifact_bytes is None else max_artifact_bytes,
+            _default_artifact_files() if max_artifact_files is None else max_artifact_files,
+        ),
+    )
     result = _read_result(out, status)
     if result.status != "ok":
         raise _failure(result)
