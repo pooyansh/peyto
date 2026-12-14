@@ -150,11 +150,14 @@ def get_alerts(
     _: Principal = Depends(require_role(VIEWER)),
     conn: psycopg.Connection[Any] = Depends(get_conn),
 ) -> Page[AlertView]:
-    """Alerts of the spec (key is the spec name or starts with ``spec/``), newest first."""
+    """Alerts raised by per-spec checks of the spec, newest first.
+
+    The monitor records the owning spec in the alert's details when it opens it; alerts of
+    cross-spec checks (queues, heartbeats) carry none and are never listed here.
+    """
     load_spec(conn, spec)
-    like = spec.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
-    where = ["(key = %s OR key LIKE %s)"]
-    params: list[Any] = [spec, like]
+    where = ["details->>'spec' = %s"]
+    params: list[Any] = [spec]
     if state is not None:
         where.append("state = %s")
         params.append(state)

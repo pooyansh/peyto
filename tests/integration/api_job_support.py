@@ -144,9 +144,9 @@ def image_only_spec(db: Db, connect: Callable[[], psycopg.Connection[Any]]) -> s
     return name
 
 
-def new_spec(db: Db) -> str:
-    """Register a fresh spec (unique name) and return its name."""
-    name = f"s_{uuid4().hex[:10]}"
+def new_spec(db: Db, name: str | None = None) -> str:
+    """Register a fresh spec (unique name unless given) and return its name."""
+    name = name or f"s_{uuid4().hex[:10]}"
     SpecStore().register(
         db["api"],
         ForecastSpec.model_validate(spec_content(name)),

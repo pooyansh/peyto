@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -159,12 +160,16 @@ def test_checks_newest_first_paged_and_filtered(api_client: ApiClientFactory, db
     assert api_client(roles=None).get(f"/v1/monitoring/{spec}/checks").status_code == 401
 
 
-def _alert(db: Db, rule: str, key: str, first_seen: Any, state: str = "open") -> None:
+def _alert(
+    db: Db, rule: str, key: str, first_seen: Any, state: str = "open", spec: str | None = None
+) -> None:
     resolved = first_seen + timedelta(minutes=5) if state == "resolved" else None
+    details = json.dumps({"spec": spec} if spec is not None else {})
     db["super"].execute(
-        "INSERT INTO monitoring.alerts (rule, key, state, first_seen, last_seen, resolved_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s)",
-        (rule, key, state, first_seen, first_seen, resolved),
+        "INSERT INTO monitoring.alerts"
+        " (rule, key, state, first_seen, last_seen, resolved_at, details)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (rule, key, state, first_seen, first_seen, resolved, details),
     )
 
 
@@ -173,10 +178,10 @@ def test_alerts_of_the_spec_newest_first_paged_and_filtered(
 ) -> None:
     db["super"].execute("TRUNCATE monitoring.alerts")
     spec = new_spec(db)
-    _alert(db, "job_failed", f"{spec}/predict", AT, "resolved")
-    _alert(db, "deadline_missed", spec, AT + timedelta(hours=1))
-    _alert(db, "job_failed", f"{spec}/train", AT + timedelta(hours=2))
-    _alert(db, "job_failed", "someone_else/predict", AT + timedelta(hours=3))
+    _alert(db, "job_failed", f"{spec}/predict", AT, "resolved", spec)
+    _alert(db, "deadline_missed", spec, AT + timedelta(hours=1), spec=spec)
+    _alert(db, "job_failed", f"{spec}/train", AT + timedelta(hours=2), spec=spec)
+    _alert(db, "job_failed", "someone_else/predict", AT + timedelta(hours=3), spec="other")
     _alert(db, "heartbeat_age_s", f"{spec}x/predict", AT + timedelta(hours=4))
     client = api_client()
     items = _pages(client, spec, "alerts", "items")
@@ -188,3 +193,21 @@ def test_alerts_of_the_spec_newest_first_paged_and_filtered(
     assert client.get(f"/v1/monitoring/{spec}/alerts", params={"cursor": "x"}).status_code == 422
     assert client.get("/v1/monitoring/nope/alerts").status_code == 404
     assert api_client(roles=None).get(f"/v1/monitoring/{spec}/alerts").status_code == 401
+
+
+def test_cross_spec_alerts_are_not_listed_under_a_spec_named_like_their_key(
+    api_client: ApiClientFactory, db: Db
+) -> None:
+    db["super"].execute("TRUNCATE monitoring.alerts")
+    spec = "inference"  # the name of a queue, so a key-based scope would leak its alerts
+    api_dsn_spec = new_spec(db, name=spec)
+    assert api_dsn_spec == spec
+    own = new_spec(db)
+    _alert(db, "queue_oldest_pending_s", "inference", AT)  # a queue, no owning spec
+    _alert(db, "job_durations", "inference/predict", AT)
+    _alert(db, "heartbeat_age_s", "running", AT)
+    _alert(db, "job_failed", "inference/predict", AT + timedelta(hours=1), spec=spec)
+    _alert(db, "job_failed", f"{own}/predict", AT, spec=own)
+    items = api_client().get(f"/v1/monitoring/{spec}/alerts").json()["items"]
+    assert [i["key"] for i in items] == ["inference/predict"]
+    assert [i["rule"] for i in items] == ["job_failed"]

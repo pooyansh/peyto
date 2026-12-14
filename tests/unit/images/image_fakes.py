@@ -105,6 +105,8 @@ class FakeCatalog:
     def __init__(self, rows: list[dict[str, object]] | None = None) -> None:
         self.rows: list[dict[str, object]] = rows or []
         self.requests: list[str] = []
+        self.page_size = 2
+        self.legacy_list = False  # answer with a bare list, as an API from before paging did
         self.posted: list[dict[str, object]] = []
 
     def transport(self) -> httpx.MockTransport:
@@ -116,14 +118,22 @@ class FakeCatalog:
         if request.method == "GET":
             plugin = request.url.params.get("plugin")
             everything = request.url.params.get("include_retired") == "true"
+            rows = [
+                r
+                for r in self.rows
+                if (plugin is None or r["plugin"] == plugin)
+                and (everything or not r.get("retired_at"))
+            ]
+            if self.legacy_list:
+                return httpx.Response(200, json=rows)
+            start = int(request.url.params.get("cursor", "0"))
+            end = start + self.page_size
             return httpx.Response(
                 200,
-                json=[
-                    r
-                    for r in self.rows
-                    if (plugin is None or r["plugin"] == plugin)
-                    and (everything or not r.get("retired_at"))
-                ],
+                json={
+                    "items": rows[start:end],
+                    "next_cursor": str(end) if end < len(rows) else None,
+                },
             )
         body = json.loads(request.content)
         self.posted.append(body)

@@ -105,6 +105,13 @@ def _out(row: tuple[Any, ...]) -> ModelImageOut:
     return ModelImageOut.model_validate(dict(zip(keys, row, strict=True)))
 
 
+def _is_ts(value: str) -> bool:
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
 @router.post("/model-images", status_code=201, response_model=ModelImageOut)
 def record_image(
     body: ModelImageIn,
@@ -152,7 +159,7 @@ def list_images(
     after: tuple[str, str] | None = None
     if cursor is not None:
         created, last_ref = decode_cursor(cursor, 2)
-        if not (isinstance(created, str) and isinstance(last_ref, str)):
+        if not (isinstance(created, str) and isinstance(last_ref, str) and _is_ts(created)):
             raise HTTPException(status_code=422, detail="invalid cursor")
         after = (created, last_ref)
     rows = conn.execute(

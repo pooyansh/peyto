@@ -71,12 +71,17 @@ def accuracy_rows(
         conn: Any connection able to read ``monitoring`` (any row factory).
         spec: Spec name.
         by: The grouping.
-        limit: At most this many rows (``h`` and ``origin`` groupings).
+        limit: At most this many rows (every grouping).
         newest_first: Order the ``origin`` grouping by origin descending instead of ascending.
         after: Keyset of the last row of the previous page: ``(model_version, h)``,
             ``(model_version, origin)`` or ``(model_version,)`` by grouping. Only valid with the
             default (ascending) order.
+
+    Raises:
+        ValueError: If ``after`` is combined with ``newest_first``.
     """
+    if after is not None and newest_first:
+        raise ValueError("after cannot be combined with newest_first")
     suffix = "" if limit is None else f" LIMIT {int(limit)}"
     cond = "" if after is None else _AFTER[by]
     extra: tuple[Any, ...] = () if after is None else after

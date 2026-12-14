@@ -186,3 +186,16 @@ def test_get_pages_newest_first_without_gaps(api_client: ApiClientFactory) -> No
     assert sorted(seen) == sorted(refs)
     assert seen == list(reversed(refs))  # created in order, listed newest first
     assert admin.get("/v1/model-images", params={"cursor": "x"}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "garbage",
+        # urlsafe-base64 JSON lists: a naive timestamp, and a non-timestamp string
+        "WyIyMDI2LTEyLTA3VDEyOjAwOjAwIiwgInIiXQ==",
+        "WyJub3QtYS1kYXRlIiwgInIiXQ==",
+    ],
+)
+def test_get_with_a_malformed_cursor_is_422(api_client: ApiClientFactory, cursor: str) -> None:
+    assert api_client().get("/v1/model-images", params={"cursor": cursor}).status_code == 422
