@@ -487,3 +487,13 @@ def test_a_planned_target_stops_with_the_planned_message(
     assert f"target {target} is planned (I-41)" in err
     assert "Traceback" not in err
     assert not (tmp_path / "build").exists()
+
+
+def test_check_prints_the_ecs_cost_note(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "out"
+    config = EXAMPLES / "aws-ecs.peyto.deploy.yaml"
+    base = ["-c", str(config), "--root", str(ROOT)]
+    assert cli.main([*base, "render", "--out", str(out)]) == 0
+    capsys.readouterr()
+    assert cli.main([*base, "check", "--out", str(out)]) == 0
+    assert "$45 a month" in capsys.readouterr().out

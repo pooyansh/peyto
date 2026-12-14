@@ -13,12 +13,13 @@ import httpx
 from peyto.deploy.check import (
     compose_secret_names,
     missing_file_secrets,
+    model_notes,
     probes_for,
     resolve_to_loopback,
     run_probes,
     stale_files,
 )
-from peyto.deploy.config import load_config
+from peyto.deploy.config import DeployConfig, load_config
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = ROOT / "deploy" / "examples"
@@ -168,3 +169,23 @@ def test_an_aws_console_that_redirects_elsewhere_fails_the_probe() -> None:
     with _client({"/healthz": httpx.Response(200), "/": elsewhere}, seen) as client:
         results = run_probes(probes_for(config), client)
     assert not next(r for r in results if r.probe.name == "console sign-in").ok
+
+
+def _ecs_config(network: str) -> DeployConfig:
+    ecs = load_config(EXAMPLES / "aws-ecs.peyto.deploy.yaml")
+    return ecs.model_copy(update={"models": ecs.models.model_copy(update={"network": network})})
+
+
+def test_ecs_endpoints_prints_the_cost_note() -> None:
+    notes = model_notes(_ecs_config("endpoints"))
+    assert len(notes) == 1 and notes[0].startswith("note:") and "$45" in notes[0]
+
+
+def test_ecs_nat_warns_that_models_reach_the_internet() -> None:
+    (note,) = model_notes(_ecs_config("nat"))
+    assert note.startswith("warning:")
+    assert "model containers can reach the internet through the NAT" in note
+
+
+def test_other_executors_have_no_model_notes() -> None:
+    assert model_notes(load_config(EXAMPLES / "aws.peyto.deploy.yaml")) == []

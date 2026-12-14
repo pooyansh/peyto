@@ -5,7 +5,10 @@ definition per entry of ``one_shots``. This file decides what each unit runs, wi
 environment and which secrets. Secrets are names only; the module turns a name into the ARN
 of ``<secret_prefix><name>``. Values known only after apply are placeholders the module
 substitutes in environment and command strings: ``{app_db_host}``, ``{features_db_host}``,
-``{artifacts_bucket}``, ``{alb_arn}``, ``{cognito_issuer}`` and ``{cognito_client_id}``.
+``{artifacts_bucket}``, ``{alb_arn}``, ``{cognito_issuer}`` and ``{cognito_client_id}``. With
+``models.executor: ecs`` the workers also use ``{cluster_name}``, ``{models_subnets}``,
+``{models_sg}``, ``{model_execution_role}``, ``{runs_efs}`` and ``{models_log_group}``, and the
+tfvars carry a ``models`` block (without it ``models`` is unset and the module makes nothing).
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from peyto.deploy.config import DeployConfig
+from peyto.deploy.render.compose import profiles_json
 from peyto.secrets_cli.catalog import APP_DB, APP_ROLES, FEATURE_ROLES, FEATURES_DB
 
 __all__ = ["ROLLOUT", "SINGLETON_ROLLOUT", "render_aws"]
@@ -27,6 +31,8 @@ ADMIN_DSN = {
 }
 MLFLOW_URI = "http://mlflow:5000/mlflow"  # Service Connect name, MLflow's static prefix
 WORKDIR = "/var/lib/peyto/work"  # scratch only
+RUNS_DIR = "/var/lib/peyto/runs"  # the workers' EFS mount (models.executor: ecs)
+MODEL_WORKERS = ("worker-exp", "worker-inf")  # the units whose task role may start model tasks
 ONE_SHOT_SIZE = {"replicas": 0, "cpu": 512, "memory": 1024}
 # Gradual updates: a new task must be healthy before an old one stops, so capacity never drops
 # during a deployment. The grace period covers the start of a service behind a load balancer.
@@ -215,7 +221,40 @@ def _services(c: DeployConfig, region: str, vpc_cidr: str) -> dict[str, dict[str
             )
             | SCHEDULER_SIZE
         )
+    if c.models.executor == "ecs":
+        _add_models(units, c, region)
     return units
+
+
+def _models_env(c: DeployConfig, region: str) -> dict[str, dict[str, str]]:
+    """Environment added to the workers and the api for ``models.executor: ecs``.
+
+    The ``{...}`` values are placeholders the module fills in after apply.
+    """
+    shared = {"PEYTO_EXECUTOR_PROFILES": profiles_json(c), "PEYTO_DEPLOYMENT": c.name}
+    worker = {
+        **shared,
+        "PEYTO_EXECUTOR": "ecs",
+        "PEYTO_ECS_CLUSTER": "{cluster_name}",
+        "PEYTO_ECS_SUBNETS": "{models_subnets}",
+        "PEYTO_ECS_SECURITY_GROUP": "{models_sg}",
+        "PEYTO_ECS_EXECUTION_ROLE_ARN": "{model_execution_role}",
+        "PEYTO_ECS_EFS_ID": "{runs_efs}",
+        "PEYTO_ECS_LOG_GROUP": "{models_log_group}",
+        "PEYTO_ECS_REGION": region,
+        "PEYTO_RUNS_DIR": RUNS_DIR,
+        "PEYTO_RUN_DIR_RETENTION_HOURS": str(c.models.run_dir_retention_hours),
+        "PEYTO_RUN_GRACE_SECONDS": str(c.models.run_grace_seconds),
+    }
+    return {"worker": worker, "api": {**shared, "PEYTO_EXECUTOR_BACKEND": "ecs"}}
+
+
+def _add_models(units: dict[str, dict[str, Any]], c: DeployConfig, region: str) -> None:
+    env = _models_env(c, region)
+    for name in MODEL_WORKERS:
+        units[name]["environment"].update(env["worker"])
+    for name in ("api", "monitor"):  # they place work the workers run
+        units[name]["environment"].update(env["api"])
 
 
 def _role_passwords(roles: Sequence[str]) -> dict[str, str]:
@@ -287,7 +326,7 @@ def render_aws(c: DeployConfig) -> dict[str, str]:
     names = sorted(
         {s for u in (*services.values(), *shots.values()) for s in u["secrets"].values()}
     )
-    doc = {
+    doc: dict[str, Any] = {
         "name": c.name,
         "region": c.aws.region,
         "domain": c.front_door.host,
@@ -308,4 +347,10 @@ def render_aws(c: DeployConfig) -> dict[str, str]:
         "services": services,
         "one_shots": shots,
     }
+    if c.models.executor == "ecs":
+        doc["models"] = {
+            "network": c.models.network,
+            "worker_units": list(MODEL_WORKERS),
+            "repository": None,
+        }
     return {"terraform.tfvars.json": json.dumps(doc, indent=2, sort_keys=True) + "\n"}

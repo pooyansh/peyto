@@ -60,6 +60,10 @@ api = [
 worker = [
     "psycopg[binary]>=3.2",
 ]
+# ECS RunTask model runs (models.executor: ecs); boto3 is imported where the adapter is built.
+executor-ecs = [
+    "boto3>=1.34",
+]
 # psycopg: peyto.executor.port imports peyto.jobqueue, which imports it at module level.
 images = [
     "httpx>=0.27",
@@ -147,6 +151,7 @@ dev = [
     "pyjwt[crypto]>=2.8",
     "keyring>=25",
     "docker>=7.2",
+    "boto3>=1.34",
 ]
 
 [build-system]
@@ -197,5 +202,5 @@ module = ["pandas", "pandas.*", "jsonschema", "jsonschema.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["boto3", "docker", "docker.*", "azure.*", "google.cloud", "google.cloud.*"]
+module = ["boto3", "boto3.*", "botocore", "botocore.*", "docker", "docker.*", "azure.*", "google.cloud", "google.cloud.*"]
 ignore_missing_imports = true

@@ -24,6 +24,7 @@ __all__ = [
     "compose_secret_names",
     "dex_port_problem",
     "missing_file_secrets",
+    "model_notes",
     "probes_for",
     "resolve_to_loopback",
     "run_probes",
@@ -50,6 +51,21 @@ class ProbeResult:
     probe: Probe
     ok: bool
     detail: str
+
+
+def model_notes(config: DeployConfig) -> list[str]:
+    """Cost and exposure notes for ``models.executor: ecs`` (none for the other executors)."""
+    if config.models.executor != "ecs":
+        return []
+    if config.models.network == "nat":
+        return [
+            "warning: models.network nat: model containers can reach the internet "
+            "through the NAT gateway (use endpoints to keep them off it)"
+        ]
+    return [
+        "note: models.network endpoints adds interface endpoints for ECR (api, dkr) and "
+        "CloudWatch Logs in every AZ, about $45 a month for 2 AZs"
+    ]
 
 
 def stale_files(rendered: dict[str, str], out_dir: Path) -> list[str]:

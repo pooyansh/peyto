@@ -21,7 +21,13 @@ from pathlib import Path
 import pyarrow as pa
 
 from peyto.contracts import ArtifactManifest, ForecastOutput
-from peyto.executor.port import ExecutorUnavailable, RunFailed, RunOutcome, RunStatus
+from peyto.executor.port import (
+    ExecutorUnavailable,
+    ImageRef,
+    RunFailed,
+    RunOutcome,
+    RunStatus,
+)
 from peyto.registry.port import FetchedArtifact
 from peyto.runner.contract import (
     ContractError,
@@ -44,6 +50,7 @@ __all__ = [
     "read_outcome",
     "reuse_launch_ids",
     "run_dir_for",
+    "runs_root_for",
     "stage_inputs",
 ]
 
@@ -66,6 +73,18 @@ def max_output_bytes(env: dict[str, str] | None = None) -> int:
 def new_launch_id() -> str:
     """A fresh launch id: 16 hex characters."""
     return secrets.token_hex(8)
+
+
+def runs_root_for(executor: object, runs_root: Path, image: ImageRef | None) -> Path:
+    """The directory that holds the run directories of ``image`` on ``executor``.
+
+    Most executors keep every run directly under ``runs_root``. One whose runs are isolated per
+    image (ECS: an EFS access point per digest) names a subdirectory with ``image_subdir``.
+    """
+    subdir = getattr(executor, "image_subdir", None)
+    if image is None or subdir is None:
+        return runs_root
+    return runs_root / str(subdir(image))
 
 
 def run_dir_for(runs_root: Path, run_key: str) -> Path:

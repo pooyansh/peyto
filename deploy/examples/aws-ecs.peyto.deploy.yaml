@@ -1,0 +1,25 @@
+# AWS with model containers: image-only models train, backtest and predict in their own Fargate
+# tasks (docs/deploy-aws.md, "Model images and model runs"). Every value here is public.
+# network: endpoints keeps the model tasks off the internet (VPC endpoints for ECR and Logs,
+# about $45 a month for 2 AZs); nat lets them reach the internet through the NAT gateway.
+version: 1
+name: prod
+target: aws
+image: {tag: "0.1.0"}
+secrets: {store: aws}
+sso: {provider: cognito}
+lineage: false
+front_door: {host: peyto.example.com}
+services:
+  worker_exp: {replicas: 1, cpu: 1024, memory: 4096, drain_seconds: 90}
+  worker_inf: {replicas: 1, cpu: 1024, memory: 2048, drain_seconds: 90}
+models:
+  executor: ecs
+  network: endpoints
+  profiles:
+    default: {cpu: 1, memory_mib: 2048}
+    large: {cpu: 4, memory_mib: 16384, disk_gib: 50}
+aws:
+  region: ca-central-1
+  certificate_arn: arn:aws:acm:ca-central-1:123456789012:certificate/00000000-0000-0000-0000-000000000000
+  manage_dns: false

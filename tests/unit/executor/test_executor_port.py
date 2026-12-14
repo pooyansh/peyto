@@ -201,3 +201,38 @@ def test_build_executor_knows_the_container_backends(tmp_path: Path) -> None:
         build_executor({"PEYTO_EXECUTOR": "launcher"})
     with pytest.raises(ValueError, match="PEYTO_RUNS_DIR"):
         build_executor({"PEYTO_EXECUTOR": "docker"})
+
+
+def test_build_executor_builds_ecs_from_its_settings(tmp_path: Path) -> None:
+    from peyto.executor import BACKENDS, build_executor, is_detachable
+    from peyto.executor.ecs import EcsExecutor
+
+    env = {
+        "PEYTO_EXECUTOR": "ecs",
+        "PEYTO_ECS_CLUSTER": "c",
+        "PEYTO_ECS_SUBNETS": "subnet-a",
+        "PEYTO_ECS_SECURITY_GROUP": "sg-1",
+        "PEYTO_ECS_EXECUTION_ROLE_ARN": "arn:aws:iam::123456789012:role/x",
+        "PEYTO_ECS_EFS_ID": "fs-1",
+        "PEYTO_ECS_LOG_GROUP": "/g",
+        "PEYTO_ECS_REGION": "eu-west-1",
+        "PEYTO_RUNS_DIR": str(tmp_path),
+    }
+    assert isinstance(build_executor(env), EcsExecutor)
+    assert "ecs" in BACKENDS and is_detachable("ecs")
+    with pytest.raises(ValueError, match="PEYTO_ECS_CLUSTER"):
+        build_executor({"PEYTO_EXECUTOR": "ecs"})
+
+
+def test_runs_root_for_uses_the_executors_image_subdirectory(tmp_path: Path) -> None:
+    from peyto.executor.rundir import runs_root_for
+
+    image = ImageRef.parse(f"reg.example/x@sha256:{'d' * 64}")
+
+    class PerImage:
+        def image_subdir(self, image: ImageRef) -> str:
+            return image.digest[:12]
+
+    assert runs_root_for(PerImage(), tmp_path, image) == tmp_path / ("d" * 12)
+    assert runs_root_for(PerImage(), tmp_path, None) == tmp_path
+    assert runs_root_for(object(), tmp_path, image) == tmp_path

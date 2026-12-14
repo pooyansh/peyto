@@ -34,6 +34,7 @@ __all__ = [
     "ExecutorUnavailable",
     "ImageRef",
     "ImageUnavailable",
+    "LaunchSpec",
     "PreparedRun",
     "ResourceProfile",
     "RunFailed",
@@ -192,6 +193,20 @@ class RunStatus:
     state: Literal["running", "exited", "gone"]
     exit_code: int | None = None
     oom: bool = False
+
+
+@dataclass(frozen=True)
+class LaunchSpec:
+    """What a container or ECS task needs to know about one launch (the rest is the template)."""
+
+    image: ImageRef
+    run_key: str
+    launch_id: str
+    profile: ResourceProfile
+    role: Role = "train"
+    job_id: str = ""
+    queue: str | None = None
+    reuse_launches: tuple[str, ...] = ()  # earlier launches whose fold files may be reused
 
 
 @dataclass(frozen=True)

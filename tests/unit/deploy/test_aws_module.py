@@ -6,6 +6,7 @@ Docker is not available. Nothing here uses AWS credentials: ``mock_provider`` ne
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -16,7 +17,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 MODULE = ROOT / "deploy" / "aws"
-GOLDEN = ROOT / "tests" / "unit" / "deploy" / "golden" / "aws" / "terraform.tfvars.json"
+GOLDEN_DIR = ROOT / "tests" / "unit" / "deploy" / "golden"
+GOLDEN = GOLDEN_DIR / "aws" / "terraform.tfvars.json"
+GOLDEN_ECS = GOLDEN_DIR / "aws-ecs" / "terraform.tfvars.json"
 WRAPPER = ROOT / "scripts" / "tofu"
 CHDIR = "-chdir=deploy/aws"
 
@@ -71,6 +74,20 @@ def test_the_offline_suite_passes_with_the_rendered_variables(initialised: None)
     var_file = os.path.relpath(GOLDEN, MODULE)  # relative to -chdir, inside the container too
     done = _tofu("test", f"-var-file={var_file}")
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+@needs_tofu
+def test_the_offline_suite_passes_with_models_on(initialised: None) -> None:
+    var_file = os.path.relpath(GOLDEN_ECS, MODULE)
+    done = _tofu("test", f"-var-file={var_file}")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("golden", [GOLDEN, GOLDEN_ECS], ids=["aws", "aws-ecs"])
+def test_every_rendered_key_is_a_declared_variable(golden: Path) -> None:
+    declared = set(re.findall(r'(?m)^variable "([a-z_]+)"', (MODULE / "variables.tf").read_text()))
+    rendered = set(json.loads(golden.read_text()))
+    assert rendered <= declared, sorted(rendered - declared)
 
 
 def _module_text() -> str:
