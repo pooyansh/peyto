@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from peyto.deploy.config import DeployConfig
+from peyto.deploy.storage import volume_dirs
 from peyto.secrets_cli.catalog import COMPOSE_SECRETS, EXECUTOR_SECRETS, env_var_for
 
 __all__ = ["compose_args", "render_compose"]
@@ -163,6 +164,15 @@ def _overlay(config: DeployConfig) -> str:
             name: _Override({"environment": env_var_for(name)})
             for name in (*COMPOSE_SECRETS, *(EXECUTOR_SECRETS if _docker_models(config) else ()))
         }
+    volumes = {
+        name: {
+            "driver": "local",
+            "driver_opts": {"type": "none", "o": "bind", "device": str(path)},
+        }
+        for name, path in volume_dirs(config).items()
+    }
+    if volumes:
+        doc["volumes"] = volumes
     body = yaml.dump(doc, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
     return _header(config) + body
 

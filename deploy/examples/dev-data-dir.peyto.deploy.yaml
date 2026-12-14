@@ -1,0 +1,12 @@
+# The dev stack with its persistent data in a folder you choose (docs/deploy.md, "Where the data
+# lives"). Change data_dir to an absolute path on your machine; peyto-deploy compose creates it.
+# The data then survives `docker compose down -v`.
+version: 1
+name: peyto
+target: compose
+secrets:
+  store: none
+sso:
+  provider: none
+storage:
+  data_dir: /srv/peyto-data

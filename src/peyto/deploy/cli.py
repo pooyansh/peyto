@@ -39,6 +39,7 @@ from peyto.deploy.config import (
 )
 from peyto.deploy.render import RenderError, default_out, render, write_rendered
 from peyto.deploy.render.compose import compose_args
+from peyto.deploy.storage import data_dir_problems, ensure_data_dirs
 from peyto.secrets_cli.catalog import COMPOSE_SECRETS, DERIVED_AT_USE, EXECUTOR_SECRETS
 from peyto.secrets_cli.cli import secret_env
 from peyto.secrets_cli.stores import SecretStore, StoreError, open_keychain
@@ -49,6 +50,16 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 DEFAULT_TIMEOUT = 10.0
 MIN_COMPOSE = (2, 24)  # several --env-file flags
 ALL_INTERFACES = ("0.0.0.0", "::")
+# Compose subcommands that never mount a volume: they need no data folders.
+READ_ONLY_COMMANDS = (
+    *("ps", "logs", "config", "down", "ls", "images", "top", "version", "port", "events"),
+    *("stop", "kill", "rm", "pause", "unpause", None),
+)
+# Global options that take a separate value (``--profile executor``, ``--ansi never``).
+OPTIONS_WITH_VALUE = (
+    *("--profile", "--ansi", "--env-file", "-f", "--file", "-p", "--project-name", "--parallel"),
+    *("--project-directory", "--progress"),
+)
 
 
 def _out(config: DeployConfig, root: Path, given: Path | None) -> tuple[Path, str]:
@@ -75,6 +86,8 @@ def _render(config: DeployConfig, root: Path, out: Path | None) -> int:
     files = render(config, shown, repo_env=_repo_env(root))
     for written in write_rendered(files, path):
         print(f"wrote {written}")
+    for created in ensure_data_dirs(config):  # the printed command needs them to exist
+        print(f"created {created}")
     if "command.txt" in files:
         print(files["command.txt"], end="")
     if "terraform.tfvars.json" in files:
@@ -100,12 +113,16 @@ def _check(config: DeployConfig, root: Path, out: Path | None, live: bool, timeo
     if config.target == "compose-cloud" and config.secrets.store == "keychain":
         keychain = open_keychain(config.secret_namespace)
         problems += [f"missing secret: {name}" for name in _missing_in(keychain, config)]
+    problems += data_dir_problems(config)
     for line in model_notes(config):
         print(line)
     for line in problems:
         print(line)
     if problems:
-        print("run `peyto-deploy render` (and create the secrets) first")
+        print(
+            "run `peyto-deploy render` (and create the secrets) first; "
+            "`peyto-deploy compose` creates missing data dirs"
+        )
         return EXIT_FAILED
     print(f"ok: {config.name} ({config.target}) is valid and rendered")
     return _live(config, root, timeout) if live else EXIT_OK
@@ -174,6 +191,24 @@ def _compose_version_problem() -> str | None:
     return None
 
 
+def _subcommand(args: list[str]) -> str | None:
+    """The compose subcommand: the first argument that is not an option or an option's value."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in OPTIONS_WITH_VALUE:
+            skip = True
+        elif not arg.startswith("-"):
+            return arg
+    return None
+
+
+def _may_start_containers(args: list[str]) -> bool:
+    """Everything but the known read-only or stopping commands may mount a bind volume."""
+    return _subcommand(args) not in READ_ONLY_COMMANDS
+
+
 def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]) -> int:
     if config.target not in COMPOSE_TARGETS:
         print(f"peyto-deploy: target {config.target!r} does not use compose", file=sys.stderr)
@@ -202,6 +237,9 @@ def _compose(config: DeployConfig, root: Path, out: Path | None, args: list[str]
             )
             return EXIT_FAILED
         env.update(secret_env(store, https_port=config.front_door.https_port))
+    if _may_start_containers(args):
+        for created in ensure_data_dirs(config):  # a bind volume fails on a missing directory
+            print(f"peyto-deploy: created {created}", file=sys.stderr)
     cmd = ["docker", "compose", *compose_args(config, shown, repo_env=repo_env), *args]
     return subprocess.run(cmd, cwd=root, env=env, check=False).returncode
 

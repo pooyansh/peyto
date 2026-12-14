@@ -422,11 +422,12 @@ could: unknown keys are rejected and an error message names fields, never the va
 `compose.yaml` and `compose.cloud.yaml` stay the hand-written source of truth. `peyto-deploy` only
 writes what they need on top, and nothing in the services reads the deployment file.
 
-Four examples sit in `deploy/examples/`.
+Five examples sit in `deploy/examples/`.
 
 | File | Target | Use |
 |---|---|---|
 | `dev.peyto.deploy.yaml` | `compose` | The local dev stack with the serve and lineage profiles. |
+| `dev-data-dir.peyto.deploy.yaml` | `compose` | The dev stack with its data in a folder you choose (Where the data lives). |
 | `cloud.peyto.deploy.yaml` | `compose-cloud` | The cloud rehearsal with secret files in `./secrets`, two replicas of api and serve. |
 | `cloud-keychain.peyto.deploy.yaml` | `compose-cloud` | The same rehearsal with every secret in the OS keychain (Secrets on your machine). |
 | `aws.peyto.deploy.yaml` | `aws` | AWS on ECS Fargate, rendered to OpenTofu variables (see [deploy-aws.md](deploy-aws.md)). |
@@ -479,6 +480,7 @@ off, so the command names `.env` first and `peyto.env` second, and the rendered 
 | `image` | `tag` of the peyto image (default `local`), `mlflow_tag`, and for aws a `repository`. |
 | `secrets` | `store` (`none` for compose, `file` or `keychain` for compose-cloud, `aws` for aws), `dir` for the file store, and optional `namespace` and `prefix`. |
 | `services` | Per unit `replicas` (and on aws `cpu` and `memory`); `worker_exp` and `worker_inf` also have `drain_seconds` (default 90); `serve` also has `enabled` and `specs`; `scheduler` is `builtin`, `prefect` or `off`. |
+| `storage` | `data_dir`: an absolute host path for the persistent data of the compose targets (Where the data lives). Unset keeps Docker-managed volumes. |
 | `front_door` | `host`, and for compose-cloud `https_port` and `bind`. |
 | `sso` | `provider`: `none` for compose, `dex` for compose-cloud, `cognito` for aws. |
 | `lineage` | Marquez on or off. Compose targets always run it. |
@@ -494,6 +496,64 @@ The rules per target are checked when the file loads.
 - On `aws`, a worker's `drain_seconds` is at most 105 (see Worker drain and preemption).
 - `aws` needs an `aws` section, a public host name, `lineage: false` and a scheduler other than
   `prefect`, and each unit's CPU and memory must be a Fargate combination.
+
+## Where the data lives
+
+By default every compose stack keeps its data in Docker named volumes, prefixed with the project
+name (`peyto_pgdata`, `peyto_mlartifacts` and so on for the dev stack). `docker volume ls` lists
+them and `docker volume inspect peyto_pgdata` shows the `Mountpoint`, which on Docker Desktop is
+inside its virtual machine and not a folder you can open. `docker compose down -v` deletes them.
+
+For a permanent, known location, set `storage.data_dir` in the deployment file (see
+`deploy/examples/dev-data-dir.peyto.deploy.yaml`).
+
+```yaml
+storage:
+  data_dir: /srv/peyto-data
+```
+
+The path must be absolute. `peyto-deploy` then declares each persistent volume as a local-driver
+volume bound to `<data_dir>/<name>/<volume>` (`<name>` is the deployment name, so two deployments can share one `data_dir` without sharing a database), so the service definitions stay as they are and the model
+launcher's volume-subpath mounts of `peyto-runs` keep working. The folders are
+`pgdata`, `feastdata`, `marquezdata`, `mlartifacts`, `schedulerdata`, `prefectdata`,
+`registry-data` and `peyto-runs` on `compose`, with `miniodata` and `caddy-data` in place of
+`mlartifacts` on `compose-cloud`. The `workdir-*` volumes stay Docker-managed: they are scratch
+space that a worker rebuilds on every job (see Local dev stack). `aws` rejects the field, because
+its data lives in RDS, EFS and S3.
+
+`peyto-deploy render` creates the folders, and `compose` creates any that are missing before every
+command except the read-only ones (`ps`, `logs`, `config`, `down`, `stop` and the like), because Docker refuses to start a bind volume whose folder does not exist. `check`
+reports a missing folder, and a `data_dir` this user cannot write to. With `data_dir` set,
+`down -v` no longer deletes the data: it removes the volume definitions, and the next `up` binds
+the same folders again. To start empty on purpose, stop the stack and delete the folder.
+
+Back up by stopping the stack (`compose -- down`) and copying the whole `data_dir`, or, with the
+stack running, by taking `pg_dump` of the databases (`docker compose exec postgres pg_dump -U
+postgres forecast_app`, and the same for `mlflow`, and on `feast-db` and `marquez-db`). A copy of
+a running Postgres folder is not consistent. Model run files in `peyto-runs` and MLflow artifacts
+in `mlartifacts` are plain files and can be copied at any time.
+
+Permissions. On Docker Desktop (macOS) file sharing maps ownership, so nothing needs setting; the
+folder must sit in a path Docker Desktop shares (your home folder or `/private/tmp` are). On
+Linux, create `data_dir` yourself or run `peyto-deploy` as a user who can write it; the folders
+it creates belong to that user. The Postgres images change the owner of their own folders
+(`pgdata`, `feastdata`, `marquezdata`) when they start as root. The services that run as uid
+10001 (`mlflow`, the workers, the scheduler and the launcher's model runs) need to write the
+others, so change their owner once, after `render` and before the first start.
+
+```bash
+uv run peyto-deploy -c peyto.deploy.yaml render
+sudo chown -R 10001:10001 /srv/peyto-data/peyto/{mlartifacts,schedulerdata,peyto-runs}
+```
+
+On compose-cloud, `miniodata` and `caddy-data` take the place of `mlartifacts`; their images
+run as root, so they need no change.
+
+Do not move `data_dir` under a running stack: Compose refuses a volume whose
+definition changed. After changing it, or after adding it to a deployment that already has named
+volumes, run `down -v` once; the old named volumes (and their data) are then deleted, so copy
+anything you need first. The `docker compose up` without `peyto-deploy` always uses the named
+volumes: the data folder is a `peyto-deploy` feature.
 
 ## Model execution settings
 

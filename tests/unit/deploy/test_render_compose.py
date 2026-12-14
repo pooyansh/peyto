@@ -27,7 +27,7 @@ def _example(name: str) -> DeployConfig:
     return load_config(EXAMPLES / f"{name}.peyto.deploy.yaml")
 
 
-@pytest.mark.parametrize("example", ["dev", "cloud", "dev-docker"])
+@pytest.mark.parametrize("example", ["dev", "cloud", "dev-docker", "dev-data-dir"])
 def test_rendering_matches_the_golden_files(example: str, check_golden: GoldenCheck) -> None:
     check_golden(example, render(_example(example)))
 

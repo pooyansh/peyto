@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
 import yaml
@@ -37,6 +37,7 @@ __all__ = [
     "Serve",
     "Services",
     "Sso",
+    "Storage",
     "Target",
     "Unit",
     "WorkerUnit",
@@ -107,6 +108,33 @@ class Secrets(_Model):
     dir: EnvValue = "secrets"  # file store: one file per secret
     namespace: str | None = None  # keychain service name; default peyto/<name>
     prefix: str | None = None  # aws: Secrets Manager name prefix; default peyto/<name>/
+
+
+class Storage(_Model):
+    """Where the compose targets keep their persistent data.
+
+    ``data_dir`` unset leaves the volumes Docker-managed (named volumes). Set, each persistent
+    volume is bound to ``<data_dir>/<volume>`` on the host.
+    """
+
+    data_dir: str | None = None
+
+    @field_validator("data_dir")
+    @classmethod
+    def _absolute_plain_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith("/"):
+            raise ValueError(f"must be an absolute path (starts with /), got {value!r}")
+        # Compose interpolates $ in values and a NUL cannot be a path
+        if "$" in value or "\x00" in value or "\n" in value:
+            raise ValueError("must not contain $, newline or NUL")
+        path = PurePosixPath(value)
+        if ".." in path.parts:
+            raise ValueError("must not contain '..'")
+        if path == PurePosixPath("/"):
+            raise ValueError("must not be the filesystem root")
+        return str(path)
 
 
 class Unit(_Model):
@@ -248,6 +276,7 @@ class DeployConfig(_Model):
     image: Image = Image()
     models: Models = Models()
     secrets: Secrets
+    storage: Storage = Storage()
     services: Services = Services()
     front_door: FrontDoor = FrontDoor()
     sso: Sso
@@ -307,6 +336,11 @@ def _target_problems(c: DeployConfig) -> list[str]:
         problems.append(
             f"sso.provider {c.sso.provider!r} does not work with target {c.target!r} "
             f"(use {allowed})"
+        )
+    if c.storage.data_dir is not None and c.target not in COMPOSE_TARGETS:
+        problems.append(
+            "storage.data_dir works with the compose targets only "
+            "(aws keeps its data in RDS, EFS and S3)"
         )
     if c.services.monitor.replicas > 1:
         problems.append("services.monitor.replicas: the monitor is a singleton (0 or 1)")

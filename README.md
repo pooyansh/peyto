@@ -200,6 +200,8 @@ Three groups sit behind compose profiles and are off by default. `--profile serv
 
 The scheduler calls the API with its own key and stays idle until one exists, either in `PEYTO_SCHEDULER_KEY` or in the file `PEYTO_SCHEDULER_KEY_PATH` points at. See [docs/deploy.md](docs/deploy.md) for how to create that key.
 
+To keep the data in a folder you choose, which also survives `docker compose down -v`, set `storage.data_dir` in a deployment file as described under "Where the data lives" in [docs/deploy.md](docs/deploy.md).
+
 Every published port (api, serve, console, MLflow, Marquez, Prefect) is bound to `127.0.0.1` only, so the stack is not reachable from the network. [docs/deploy.md](docs/deploy.md) describes the cloud overlay, which puts Caddy and single sign-on in front of the console and MLflow, and covers migrations, the DSN each service uses and production notes.
 
 To run the stack from a deployment file instead, see [Deployment file](docs/deploy.md#deployment-file).
