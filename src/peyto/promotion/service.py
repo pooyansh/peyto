@@ -426,17 +426,20 @@ def mirror_champion(registry: ModelRegistry, name: str) -> int | None:
 
 def backfill_champions(
     conn: psycopg.Connection[Any], registry: ModelRegistry, names: Sequence[str]
-) -> list[str]:
+) -> dict[str, int]:
     """Give each model that has a registry ``@champion`` but no audit row a DONE row for it.
 
     The champion now comes from ``core.promotions``, so a deployment that promoted before this
     change would otherwise have no champion. Models with any DONE or PENDING row are left alone
     (reconcile closes PENDING ones first). The row's actor is ``backfill``.
 
+    This is an operator step (``peyto-api backfill-champions``), never automatic: it trusts the
+    registry alias, which is exactly what the audit exists to avoid.
+
     Returns:
-        The names that got a row.
+        The version recorded for each name that got a row.
     """
-    added: list[str] = []
+    added: dict[str, int] = {}
     for name in names:
         lock = _ModelLock(conn, name)
         if not lock.try_acquire():
@@ -454,7 +457,7 @@ def backfill_champions(
                 (name, version, "backfilled from the registry @champion alias"),
             )
             conn.commit()
-            added.append(name)
+            added[name] = version
         finally:
             lock.release()
     return added

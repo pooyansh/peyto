@@ -438,12 +438,12 @@ def test_backfill_gives_a_legacy_champion_a_done_row_once(pdb: Db) -> None:
 
     reg = ByName()
     reg.aliases["champion"] = 3
-    assert service.backfill_champions(pdb["api"], reg, [NAME, "no_alias"]) == [NAME]
+    assert service.backfill_champions(pdb["api"], reg, [NAME, "no_alias"]) == {NAME: 3}
     assert db_champion(pdb["api"], NAME) == 3
-    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []  # already audited
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == {}  # already audited
     assert [(r.actor, r.state) for r in service.history(pdb["api"], NAME)] == [("backfill", "DONE")]
     reg.aliases["champion"] = 9  # a tampered alias never overrides an audited champion
-    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == {}
     assert db_champion(pdb["api"], NAME) == 3
 
 
@@ -455,4 +455,4 @@ def test_backfill_leaves_a_pending_model_to_reconcile(pdb: Db) -> None:
         "VALUES (%s, 1, 'promote', 'a')",
         (NAME,),
     )
-    assert service.backfill_champions(pdb["api"], reg, [NAME]) == []
+    assert service.backfill_champions(pdb["api"], reg, [NAME]) == {}

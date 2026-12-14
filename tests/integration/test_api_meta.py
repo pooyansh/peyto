@@ -144,3 +144,55 @@ def test_plugins_list_includes_active_model_images(api_client: ApiClientFactory,
         assert client.get("/v1/plugins/img_plugin").json()["version"] == "2.0.0"
     finally:
         db["super"].execute("DELETE FROM core.model_images")
+
+
+def _registered(tmp_path: Path, name: str) -> FilesystemRegistry:
+    reg = FilesystemRegistry(tmp_path / "regbf")
+    model_dir = tmp_path / "mbf"
+    model_dir.mkdir()
+    _, artifact = save_model(model_dir)
+    version = reg.register(name, str(model_dir), artifact, make_manifest("run-0"), {"m": 1.0})
+    reg.set_alias(name, "champion", version)
+    return reg
+
+
+def _seed_spec(db: Db, name: str) -> None:
+    db["super"].execute("TRUNCATE core.promotions")
+    db["super"].execute(
+        "INSERT INTO core.specs (name, latest_version) VALUES (%s, 1) ON CONFLICT DO NOTHING",
+        (name,),
+    )
+
+
+def test_reconcile_never_backfills_a_champion_from_the_registry_alias(
+    db: Db, api_settings: ApiSettings, tmp_path: Path
+) -> None:
+    from peyto.api.app import _reconcile
+
+    reg = _registered(tmp_path, "bfspec")
+    _seed_spec(db, "bfspec")
+    with TestClient(create_app(api_settings, reg)):  # startup reconcile
+        pass
+    _reconcile(api_settings, reg)  # what the periodic loop runs
+    count = db["super"].execute("SELECT count(*) FROM core.promotions").fetchone()
+    assert count == (0,)  # an alias anyone could move is not a champion
+
+
+def test_backfill_command_records_the_alias_once_and_says_so(
+    db: Db,
+    api_settings: ApiSettings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reg = _registered(tmp_path, "bfspec")
+    _seed_spec(db, "bfspec")
+    monkeypatch.setattr("peyto.api.app.build_registry", lambda _settings: reg)
+    monkeypatch.setattr("peyto.api.app.ApiSettings.from_env", classmethod(lambda c: api_settings))
+    for _ in range(2):
+        main(["backfill-champions", "--dsn", api_settings.dsn])
+    out = capsys.readouterr().out
+    assert out.count("recorded bfspec champion v1") == 1
+    assert "0 champion(s) recorded" in out
+    rows = db["super"].execute("SELECT actor, state, to_version FROM core.promotions").fetchall()
+    assert rows == [("backfill", "DONE", 1)]

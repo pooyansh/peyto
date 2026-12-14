@@ -55,19 +55,24 @@ def _reconcile(settings: ApiSettings, registry: ModelRegistry) -> None:
         with connect(settings.dsn) as conn:
             fixed = reconcile_pending(conn, registry)
             conn.commit()
-            names = [r[0] for r in conn.execute("SELECT DISTINCT name FROM core.specs")]
-            conn.commit()
-            added = backfill_champions(conn, registry, sorted(names))
-        if fixed or added:
-            _LOG.info(
-                "reconcile closed %d pending promotion(s) and backfilled champion(s) of %s",
-                len(fixed),
-                added,
-            )
+        if fixed:
+            _LOG.info("reconcile closed %d pending promotion(s)", len(fixed))
     except (psycopg.Error, OSError) as exc:
-        _LOG.error("startup reconcile skipped: %s", exc)
+        _LOG.error("reconcile skipped: %s", exc)
     except Exception:
-        _LOG.exception("startup reconcile skipped: registry error (see /readyz)")
+        _LOG.exception("reconcile skipped: registry error (see /readyz)")
+
+
+def backfill_command(dsn: str, registry: ModelRegistry) -> dict[str, int]:
+    """Record the registry's current ``@champion`` of every stored spec that has no audit row.
+
+    Run by an operator once after upgrading, never by the running API (see
+    :func:`peyto.promotion.service.backfill_champions`).
+    """
+    with connect(dsn) as conn:
+        names = [r[0] for r in conn.execute("SELECT DISTINCT name FROM core.specs ORDER BY name")]
+        conn.commit()
+        return backfill_champions(conn, registry, names)
 
 
 def _connector(settings: ApiSettings) -> Callable[[], psycopg.Connection[Any]]:
@@ -186,7 +191,7 @@ def _parse_at(text: str) -> datetime:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point of ``peyto-api``: serve with uvicorn, or ``create-key`` to bootstrap a key."""
+    """Entry point of ``peyto-api``: serve with uvicorn, or run an operator subcommand."""
     resolve_or_exit()
     parser = argparse.ArgumentParser(prog="peyto-api", description="peyto control-plane API")
     parser.add_argument("--host", default=os.environ.get("PEYTO_API_HOST", DEFAULT_HOST))
@@ -227,7 +232,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     lk = sub.add_parser("list-keys", help="list stored keys by id prefix (never the key itself)")
     lk.add_argument("--principal")
     lk.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
+    bf = sub.add_parser(
+        "backfill-champions",
+        help="one-off, after upgrading: record each spec's current registry @champion in the audit",
+    )
+    bf.add_argument("--dsn", default=os.environ.get("PEYTO_API_DSN"))
     args = parser.parse_args(argv)
+    if args.command == "backfill-champions":
+        if not args.dsn:
+            parser.error("--dsn or PEYTO_API_DSN is required")
+        try:
+            settings = ApiSettings.from_env()
+            recorded = backfill_command(args.dsn, build_registry(settings))
+        except ValueError as exc:
+            print(f"peyto-api: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        for name, version in recorded.items():
+            print(f"peyto-api: recorded {name} champion v{version} (actor backfill)")
+        print(f"peyto-api: {len(recorded)} champion(s) recorded; specs with an audit row skipped")
+        return
     if args.command == "revoke-key":
         if not args.dsn:
             parser.error("--dsn or PEYTO_API_DSN is required")

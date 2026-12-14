@@ -953,6 +953,11 @@ are untouched. Keys bootstrapped before this feature carry no mark: run `bootstr
 the current secrets before the first `init --force`, which marks them (registering the same secret
 again marks it), or end them by hand with `list-keys` and `revoke-key --grace`.
 
+**Upgrading to audit-based champions.** The champion is the latest DONE row of `core.promotions`, not
+MLflow's alias. After upgrading a deployment that already promoted models, run
+`peyto-api backfill-champions` once before relying on serve or the workers; a model without an
+audited champion has no champion until then (`docs/security-limits.md`).
+
 A bootstrap key has no expiry of its own (`list-keys` shows `ends=-` and the `bootstrap` flag), so
 its secret is as long-lived as the file or secret-store entry that holds it. A default lifetime
 would lock the platform out when it ran out, because the same secret cannot be registered again

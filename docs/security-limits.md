@@ -34,3 +34,19 @@ What peyto does not protect against today, so nobody assumes more than is there.
 
 No ALB access logs, VPC flow logs, RDS log exports or S3 access logging are configured. Turn
 them on, and CloudTrail at the account level, before a live launch.
+
+## Upgrading to audit-based champions
+
+The champion is the latest DONE row of `core.promotions`, not MLflow's `@champion` alias. A
+deployment that promoted models before this change has aliases but no audit rows, so after
+upgrading run this once, before relying on serve or the workers:
+
+```bash
+peyto-api backfill-champions --dsn "$PEYTO_API_DSN"
+```
+
+It prints each spec it recorded (actor `backfill`) and skips specs that already have an audit
+row. Until it runs, a model without an audited champion has no champion: serve refuses it and an
+official predict fails with "no champion". Check the alias first if you do not trust who could
+reach MLflow, since the command records whatever it finds. The running API never does this on its
+own; it only closes PENDING promotions.
