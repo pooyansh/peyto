@@ -207,3 +207,21 @@ variable "start_services" {
   type        = bool
   default     = false
 }
+
+variable "models" {
+  description = "Model containers launched by the workers (I-23). null: off."
+  type = object({
+    network      = string       # "endpoints" | "nat"
+    worker_units = list(string) # services whose task role may start model tasks
+    repository   = string       # an existing ECR repository name; null makes <name>/models
+  })
+  default = null
+  validation {
+    condition     = var.models == null || contains(["endpoints", "nat"], try(var.models.network, ""))
+    error_message = "models.network must be endpoints or nat."
+  }
+  validation {
+    condition     = var.models == null || alltrue([for u in try(var.models.worker_units, []) : contains(keys(var.services), u)])
+    error_message = "models.worker_units must name services."
+  }
+}

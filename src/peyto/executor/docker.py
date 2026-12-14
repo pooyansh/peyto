@@ -33,8 +33,8 @@ from peyto.executor.port import (
     ExecutorUnavailable,
     ImageRef,
     ImageUnavailable,
+    LaunchSpec,
     PreparedRun,
-    ResourceProfile,
     RunFailed,
     RunHandle,
     RunOutcome,
@@ -42,7 +42,6 @@ from peyto.executor.port import (
 )
 from peyto.executor.rundir import launch_dir, read_outcome, reuse_launch_ids
 from peyto.images.sandbox import RUNNER_USER
-from peyto.runner.contract import Role
 
 __all__ = [
     "CONTAINER_RUNS",
@@ -100,20 +99,6 @@ def volume(name: str) -> VolumeMounts:
 def bind(host_runs_dir: Path, user: str | None = None) -> BindMounts:
     """Bind-mount directories of ``host_runs_dir``; ``user`` replaces ``10001:10001``."""
     return BindMounts(host_runs_dir, user)
-
-
-@dataclass(frozen=True)
-class LaunchSpec:
-    """What a container needs to know about one launch (everything else is the template)."""
-
-    image: ImageRef
-    run_key: str
-    launch_id: str
-    profile: ResourceProfile
-    role: Role = "train"
-    job_id: str = ""
-    queue: str | None = None
-    reuse_launches: tuple[str, ...] = ()  # earlier launches whose fold files may be reused
 
 
 def run_labels(

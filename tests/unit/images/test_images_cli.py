@@ -298,3 +298,61 @@ def test_a_describe_missing_a_key_fails_before_anything_is_recorded(
     assert code == 1
     assert catalog.posted == []
     assert "params_schema" in capsys.readouterr().err
+
+
+ECR_REPOSITORY = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/prod/models"
+
+
+def _platform(argv: Sequence[str]) -> str | None:
+    return argv[argv.index("--platform") + 1] if "--platform" in argv else None
+
+
+def test_default_platform_arm64_for_ecr_repo(key_file: Path) -> None:
+    docker, catalog = FakeDocker(), FakeCatalog()
+
+    assert _build(docker, catalog, key_file, repository=ECR_REPOSITORY) == 0
+
+    (buildx,) = [a for a in docker.argvs if a[:3] == ["docker", "buildx", "build"]]
+    assert _platform(buildx) == "linux/arm64"
+
+
+def test_an_explicit_platform_wins_over_the_ecr_default(key_file: Path) -> None:
+    docker, catalog = FakeDocker(), FakeCatalog()
+
+    code = _build(docker, catalog, key_file, "--platform", "linux/amd64", repository=ECR_REPOSITORY)
+    assert code == 0
+    (buildx,) = [a for a in docker.argvs if a[:3] == ["docker", "buildx", "build"]]
+    assert _platform(buildx) == "linux/amd64"
+
+
+def test_no_platform_is_added_for_another_registry(key_file: Path) -> None:
+    docker, catalog = FakeDocker(), FakeCatalog()
+
+    assert _build(docker, catalog, key_file) == 0
+    (buildx,) = [a for a in docker.argvs if a[:3] == ["docker", "buildx", "build"]]
+    assert _platform(buildx) is None
+
+
+def test_base_build_defaults_to_arm64_for_an_ecr_repo(tmp_path: Path) -> None:
+    project = tmp_path / "peyto"
+    (project / "deploy" / "model-base").mkdir(parents=True)
+    (project / "deploy" / "model-base" / "Dockerfile").write_text("FROM scratch\n")
+    seen: list[list[str]] = []
+
+    def run(
+        argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None
+    ) -> CommandResult:
+        seen.append(list(argv))
+        if argv[0] == "uv":
+            out = Path(argv[argv.index("--out-dir") + 1])
+            out.mkdir(parents=True)
+            (out / "peyto-0.1.0-py3-none-any.whl").write_bytes(b"w")
+        else:
+            Path(argv[argv.index("--metadata-file") + 1]).write_text(
+                json.dumps({"containerimage.digest": BUILT_DIGEST})
+            )
+        return CommandResult(0)
+
+    args = ["base", "build", "--repository", ECR_REPOSITORY, "--project", str(project)]
+    assert main(args, run=run) == 0
+    assert _platform(seen[1]) == "linux/arm64"

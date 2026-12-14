@@ -231,3 +231,72 @@ def test_the_aws_monitor_gets_the_drain_windows_and_the_fargate_maximum() -> Non
     assert env["PEYTO_DRAIN_SECONDS_EXPERIMENT"] == "90"
     assert env["PEYTO_DRAIN_SECONDS_INFERENCE"] == "90"
     assert env["PEYTO_DRAIN_MAX_SECONDS"] == "105"
+
+
+ECS_CONFIG = load_config(ROOT / "deploy" / "examples" / "aws-ecs.peyto.deploy.yaml")
+
+
+def test_ecs_rendering_matches_the_golden_file(check_golden: GoldenCheck) -> None:
+    check_golden("aws-ecs", render(ECS_CONFIG))
+
+
+def test_without_ecs_there_is_no_models_block_and_no_model_environment() -> None:
+    tfvars = _vars()
+    assert "models" not in tfvars
+    for unit in tfvars["services"].values():
+        assert not any(name.startswith("PEYTO_ECS_") for name in unit["environment"])
+        assert "PEYTO_EXECUTOR" not in unit["environment"]
+
+
+def test_ecs_renders_the_models_block() -> None:
+    assert _vars(ECS_CONFIG)["models"] == {
+        "network": "endpoints",
+        "worker_units": ["worker-exp", "worker-inf"],
+        "repository": None,
+    }
+
+
+def test_ecs_nat_network_reaches_the_module() -> None:
+    models = ECS_CONFIG.models.model_copy(update={"network": "nat"})
+    assert _vars(ECS_CONFIG.model_copy(update={"models": models}))["models"]["network"] == "nat"
+
+
+def test_ecs_workers_get_the_executor_environment() -> None:
+    services = _vars(ECS_CONFIG)["services"]
+    for name in ("worker-exp", "worker-inf"):
+        env = services[name]["environment"]
+        assert env["PEYTO_EXECUTOR"] == "ecs"
+        assert env["PEYTO_ECS_CLUSTER"] == "{cluster_name}"
+        assert env["PEYTO_ECS_SUBNETS"] == "{models_subnets}"
+        assert env["PEYTO_ECS_SECURITY_GROUP"] == "{models_sg}"
+        assert env["PEYTO_ECS_EXECUTION_ROLE_ARN"] == "{model_execution_role}"
+        assert env["PEYTO_ECS_EFS_ID"] == "{runs_efs}"
+        assert env["PEYTO_ECS_LOG_GROUP"] == "{models_log_group}"
+        assert env["PEYTO_ECS_REGION"] == "ca-central-1"
+        assert env["PEYTO_RUNS_DIR"] == "/var/lib/peyto/runs"
+        assert env["PEYTO_DEPLOYMENT"] == "prod"
+        assert env["PEYTO_RUN_DIR_RETENTION_HOURS"] == "24"
+        assert env["PEYTO_RUN_GRACE_SECONDS"] == "3600"
+        assert set(json.loads(env["PEYTO_EXECUTOR_PROFILES"])) == {"default", "large"}
+
+
+def test_ecs_api_knows_the_backend_and_the_profiles_and_other_units_nothing() -> None:
+    services = _vars(ECS_CONFIG)["services"]
+    api = services["api"]["environment"]
+    assert api["PEYTO_EXECUTOR_BACKEND"] == "ecs"
+    assert "PEYTO_EXECUTOR_PROFILES" in api
+    for name in ("serve", "console", "mlflow", "scheduler"):
+        assert "PEYTO_EXECUTOR" not in services[name]["environment"]
+        assert "PEYTO_EXECUTOR_BACKEND" not in services[name]["environment"]
+
+
+def test_ecs_monitor_knows_the_backend_and_the_profiles() -> None:
+    env = _vars(ECS_CONFIG)["services"]["monitor"]["environment"]
+    assert env["PEYTO_EXECUTOR_BACKEND"] == "ecs"
+    assert set(json.loads(env["PEYTO_EXECUTOR_PROFILES"])) == {"default", "large"}
+    assert "PEYTO_EXECUTOR" not in env  # the monitor runs no models itself
+
+
+def test_ecs_needs_no_new_secret() -> None:
+    assert _vars(ECS_CONFIG)["secret_names"] == _vars()["secret_names"]
+    assert "launcher_token" not in render(ECS_CONFIG)["terraform.tfvars.json"]

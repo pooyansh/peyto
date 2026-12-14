@@ -147,6 +147,70 @@ The tags are the `image.tag` and `image.mlflow_tag` of the deployment file, and 
 refuse to overwrite a tag. The upstream MLflow image has a `linux/arm64` build, so both images run
 on ARM64. The platform image carries `/etc/peyto/monitoring.yaml`, the monitor's alert rules.
 
+## Model images and model runs
+
+With `models.executor: ecs` (example: `deploy/examples/aws-ecs.peyto.deploy.yaml`) a model that
+is not installed in the platform image, or that asks for isolation, runs in its own Fargate task.
+The workers start the tasks themselves; nothing else needs a secret, because the task has no IAM
+role. Render and apply as usual: the module then adds the `models` subnets, an EFS file system
+for run directories, the `<name>/models` ECR repository, the model execution role and the
+workers' scoped rights.
+
+Build and push the images (the platform here is `linux/arm64`, the default for an ECR repository):
+
+```bash
+aws ecr get-login-password --region ca-central-1 \
+  | docker login --username AWS --password-stdin "$(tofu -chdir=deploy/aws output -raw ecr_models_url | cut -d/ -f1)"
+repo="$(tofu -chdir=deploy/aws output -raw ecr_models_url)"
+peyto-model base build --repository "$repo"
+peyto-model image build --plugin my_plugin --repository "$repo" \
+  --base "$repo@sha256:<base digest printed above>" \
+  --api https://<host> --key-file <api key file>
+```
+
+**`models.network`.** `endpoints` (the default) gives the model subnets no default route, so
+nothing in them can open a connection to the internet. They reach ECR, CloudWatch Logs and the
+ECR layer bucket through VPC endpoints: about $45 a month for 2 AZs, and the services' own ECR
+and Logs traffic uses the same endpoints. The interface endpoints carry a policy: ECR admits
+principals of this account only, and Logs takes only log events for this deployment's
+`/peyto/<name>/*` groups, so a model task cannot use them to reach another account. `nat` routes
+the model subnets through the NAT gateway, so a model container can reach the internet over
+HTTPS; use it only when you trust the plugins. In both modes a model task has no ingress and no
+route to Postgres.
+
+**Known limit: DNS.** "No route out" is about connections. The VPC resolver still answers DNS
+queries from the model subnets, and a plugin that wants to leak data can encode it in lookups of
+a name it controls. Route 53 Resolver DNS Firewall (an allow-list of the names a model task may
+resolve) would close this; it is a follow-up and is not in the module.
+
+**Run directories and integrity.** Each image digest has its own EFS access point
+(`/runs/<digest12>`), so a task sees the runs of its own image and no other image. It can still
+read and write other runs of the same image, so a run could tamper with another run's output
+before it is registered. The mitigations are a single tenant, no egress, prompt cleanup and the
+worker validating every output it reads.
+
+**What IAM does not bound.** RunTask lets the caller choose `networkConfiguration`, so IAM does
+not force the models subnets or group: a compromised worker could start one of our model task
+definitions in another security group. That gains little (the task has no role and no secrets, and
+the attacker already holds the worker's credentials), and `RegisterTaskDefinition` cannot be
+scoped, but registered families outside `<name>-model-*` cannot be run or given another role.
+
+**Latency.** Fargate does not cache images: a container start takes 30 to 180 seconds. An
+image-only model on a tight grid (for example 10 minutes) can miss its deadline. There is no GPU
+on Fargate.
+
+**First check (gated, not run by the offline suite).** Train one tiny image-only model, then:
+
+```bash
+aws ecs list-tasks --cluster prod --started-by peyto-prod --desired-status STOPPED
+aws ecs describe-tasks --cluster prod --tasks <arn>   # stopCode, exit code, no task role
+aws logs tail /peyto/prod/models --since 1h
+```
+
+Also check whether ECS network condition keys exist by now and can tighten RunTask to the models
+subnets and group, and that a task-level cpu/memory override in RunTask is accepted below the
+registered task size (the definitions are registered at 4 vCPU / 30 GiB).
+
 ## Secrets
 
 The module creates one empty slot per secret under `peyto/<name>/`. `peyto-secrets` fills them
@@ -302,7 +366,9 @@ scripts/tofu -chdir=deploy/aws test \
 
 `tofu test` uses a mocked AWS provider, so it needs no account, credentials or network except the
 one-time download of the provider. The test suite `tests/unit/deploy/test_aws_module.py` runs the
-same commands through `scripts/tofu` and skips when Docker is not available.
+same commands through `scripts/tofu` and skips when Docker is not available. It also runs the
+suite with `tests/unit/deploy/golden/aws-ecs/terraform.tfvars.json` (models on); the model tests in
+`tests/models.tftest.hcl` cover both `models.network` modes.
 
 ## Teardown
 

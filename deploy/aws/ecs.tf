@@ -15,6 +15,13 @@ locals {
     alb_arn           = aws_lb.main.arn
     cognito_issuer    = local.cognito_issuer
     cognito_client_id = aws_cognito_user_pool_client.alb.id
+    cluster_name      = aws_ecs_cluster.main.name
+    # Empty while var.models is null.
+    models_subnets       = join(",", aws_subnet.models[*].id)
+    models_sg            = join("", aws_security_group.models[*].id)
+    model_execution_role = join("", aws_iam_role.model_execution[*].arn)
+    runs_efs             = join("", aws_efs_file_system.runs[*].id)
+    models_log_group     = join("", aws_cloudwatch_log_group.models[*].name)
   }
 
   resolved = {
@@ -95,7 +102,26 @@ resource "aws_ecs_task_definition" "unit" {
       }
     },
     each.value.stop_timeout == null ? {} : { stopTimeout = each.value.stop_timeout },
+    contains(local.model_workers, each.key) ? {
+      mountPoints = [{ sourceVolume = "runs", containerPath = local.runs_mount_path, readOnly = false }]
+    } : {},
   )])
+
+  # Workers that start model tasks read and write the run directories.
+  dynamic "volume" {
+    for_each = contains(local.model_workers, each.key) ? [1] : []
+    content {
+      name = "runs"
+      efs_volume_configuration {
+        file_system_id     = aws_efs_file_system.runs[0].id
+        transit_encryption = "ENABLED"
+        authorization_config {
+          access_point_id = aws_efs_access_point.worker[0].id
+          iam             = "ENABLED"
+        }
+      }
+    }
+  }
 }
 
 resource "aws_ecs_service" "unit" {

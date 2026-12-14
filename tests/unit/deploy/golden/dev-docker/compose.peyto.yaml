@@ -57,6 +57,9 @@ services:
     environment:
       PEYTO_DRAIN_SECONDS_EXPERIMENT: '90'
       PEYTO_DRAIN_SECONDS_INFERENCE: '90'
+      PEYTO_EXECUTOR_PROFILES: '{"default":{"cpu":1,"disk_gib":21,"gpu":0,"isolated":false,"memory_mib":2048,"wall_seconds":21600}}'
+      PEYTO_DEPLOYMENT: peyto
+      PEYTO_EXECUTOR_BACKEND: docker
   mlflow:
     deploy:
       replicas: 1

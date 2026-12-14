@@ -97,14 +97,30 @@ def _sweep_runs(
         report.killed.append(handle.run_key)
 
 
+_IMAGE_DIR = re.compile(r"^[0-9a-f]{12}$")  # ECS: runs of one image digest live in a subdirectory
+
+
+def _run_dirs(runs_root: Path) -> list[Path]:
+    """Run directories under ``runs_root``, including those inside a per-image subdirectory."""
+    found: list[Path] = []
+    for entry in runs_root.iterdir():
+        if entry.is_symlink():
+            continue
+        if _IMAGE_DIR.match(entry.name) and entry.is_dir():
+            found += [child for child in entry.iterdir() if not child.is_symlink()]
+        else:
+            found.append(entry)
+    return found
+
+
 def _sweep_dirs(
     runs_root: Path, live: set[str], now: datetime, retention: timedelta, report: SweepReport
 ) -> None:
     if not runs_root.is_dir():
         return
     cutoff = now.timestamp() - retention.total_seconds()
-    for entry in runs_root.iterdir():
-        if not _KEY.match(entry.name) or entry.name in live or entry.is_symlink():
+    for entry in _run_dirs(runs_root):
+        if not _KEY.match(entry.name) or entry.name in live:
             continue
         if entry.stat().st_mtime < cutoff:
             shutil.rmtree(entry, ignore_errors=True)

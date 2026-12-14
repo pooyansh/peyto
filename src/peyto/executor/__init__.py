@@ -8,7 +8,7 @@ from peyto.executor.port import Executor
 
 __all__ = ["BACKENDS", "build_executor", "container_backend", "executor_for", "is_detachable"]
 
-BACKENDS = ("inprocess", "subprocess", "launcher", "docker")
+BACKENDS = ("inprocess", "subprocess", "launcher", "docker", "ecs")
 # A subprocess child dies with its worker container and its pid means nothing in another one, so
 # only container backends outlive a worker.
 DETACHABLE_KINDS = frozenset({"launcher", "docker", "ecs"})
@@ -32,7 +32,7 @@ def executor_for(kind: str) -> Executor:
         from peyto.executor.subprocess import SubprocessExecutor
 
         return SubprocessExecutor()
-    if kind in ("launcher", "docker"):
+    if kind in ("launcher", "docker", "ecs"):
         raise ValueError(f"the {kind} executor needs its environment; use build_executor")
     raise ValueError(f"unknown executor {kind!r}; available: {', '.join(BACKENDS)}")
 
@@ -50,6 +50,10 @@ def build_executor(env: Mapping[str, str]) -> Executor:
         return LauncherExecutor.from_env(env)
     if kind == "docker":
         return _docker_executor(env)
+    if kind == "ecs":
+        from peyto.executor.ecs import EcsExecutor
+
+        return EcsExecutor.from_env(env)
     return executor_for(kind)
 
 

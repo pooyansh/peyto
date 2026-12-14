@@ -207,6 +207,10 @@ def test_docker_models_adds_executor_profile_and_env() -> None:
     assert launcher["PEYTO_RUNS_VOLUME"] == "peyto_peyto-runs"
     assert launcher["PEYTO_LAUNCHER_INSECURE_DEV"] == "1"
     assert services["api"]["environment"]["PEYTO_EXECUTOR_BACKEND"] == "docker"
+    monitor = services["monitor"]["environment"]  # it places the retrains it submits
+    assert monitor["PEYTO_EXECUTOR_BACKEND"] == "docker"
+    assert json.loads(monitor["PEYTO_EXECUTOR_PROFILES"])["default"]["memory_mib"] == 2048
+    assert "PEYTO_WORKER_DRAIN_SECONDS" not in monitor
     assert "launcher" in services["worker-exp"]["networks"]
     assert "default" in services["worker-exp"]["networks"]  # naming networks drops the default
 

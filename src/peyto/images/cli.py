@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -27,6 +28,10 @@ from peyto.images.process import Runner, SubprocessRunner
 from peyto.plugins.discovery import PluginError, discover_plugins
 
 __all__ = ["main"]
+
+# ECR hosts: Fargate model tasks run on ARM64, so builds for ECR default to it.
+_ECR_HOST = re.compile(r"^\d{12}\.dkr\.ecr(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$")
+ECR_PLATFORM = "linux/arm64"
 
 Discover = Callable[[], Mapping[str, type[Forecaster]]]
 FAILURE = 1
@@ -58,6 +63,13 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("--api", required=True)
         sub.add_argument("--key-file", required=True, type=Path)
     return parser
+
+
+def default_platform(repository: str, platform: str | None) -> str | None:
+    """``platform`` as given, else ``linux/arm64`` when ``repository`` is on an ECR host."""
+    if platform or not _ECR_HOST.match(repository.partition("/")[0]):
+        return platform
+    return ECR_PLATFORM
 
 
 def _say(text: str) -> None:
@@ -96,7 +108,7 @@ def _image_build(
         plugin=args.plugin,
         repository=args.repository,
         base=base,
-        platform=args.platform,
+        platform=default_platform(args.repository, args.platform),
         allow_failing_conformance=args.allow_failing_conformance,
         smoke_params=_smoke_params(args.smoke_params),
     )
@@ -140,7 +152,11 @@ def main(
     try:
         if args.group == "base":
             ref = build_base(
-                args.repository, run=runner, project=args.project, platform=args.platform, log=_say
+                args.repository,
+                run=runner,
+                project=args.project,
+                platform=default_platform(args.repository, args.platform),
+                log=_say,
             )
             print(ref)
             return 0
