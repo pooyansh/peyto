@@ -11,13 +11,13 @@ from peyto.executor.port import ImageRef
 
 __all__ = [
     "MAX_CPUS",
-    "cpu_limit",
     "MEMORY_LIMIT",
     "PIDS_LIMIT",
     "RUNNER_GID",
     "RUNNER_UID",
     "RUNNER_USER",
     "Mount",
+    "cpu_limit",
     "sandbox_command",
 ]
 
