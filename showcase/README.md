@@ -16,12 +16,12 @@ detail below.
    uv run python -m showcase.data.m5 --out showcase/out/m5.parquet
    ```
 
-2. Bring the stack up after setting `storage.data_dir` in `showcase/deploy.showcase.yaml` (see
+2. Bring the stack up. Its data (Postgres, Feast, registry, MLflow, model runs) is kept in
+   `showcase/out/data`; pass `--data-dir` for another folder and `--down` to stop it (see
    [Run it on the stack](#run-it-on-the-stack)):
 
    ```
-   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
-     --profile registry --profile serve up -d --build
+   uv run python -m showcase.launch
    ```
 
 3. Run the driver: it trains and gates the models and backfills the official forecasts (about
@@ -112,15 +112,24 @@ The run needs Docker and uses the dev stack with model containers. The driver is
 fakes (`tests/unit/showcase`) and was run end to end on a laptop (`--project` is the deployment
 `name`, `peyto` unless you rename it).
 
-1. Edit `storage.data_dir` in `showcase/deploy.showcase.yaml` to an absolute path of your own
-   (for example `/Users/you/peyto-showcase-data`; no `$` or `..`; on Docker Desktop it must be a
-   shared folder). Postgres, Feast, the registry and the model runs keep their data there, so it
-   survives `down -v`.
+1. Pick the data folder. `showcase.launch` uses `showcase/out/data` (git-ignored) unless you pass
+   `--data-dir` with an absolute path (no `$`; on Docker Desktop it must be a shared folder).
+   Postgres, Feast, the registry, MLflow and the model runs keep their data in `<folder>/peyto`, so
+   it survives a restart and `down -v`.
 2. Bring the stack up, with the registry that holds the model images:
 
    ```
-   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
-     --profile registry --profile serve up -d --build
+   uv run python -m showcase.launch
+   ```
+
+   It writes `showcase/out/deploy.local.yaml` (the showcase deploy file with your folder as
+   `storage.data_dir`), renders it and runs `docker compose up -d --build` through
+   `peyto-deploy`. The equivalent by hand, after setting `storage.data_dir` in a copy of
+   `showcase/deploy.showcase.yaml`:
+
+   ```
+   uv run peyto-deploy -c <your copy> render
+   uv run peyto-deploy -c <your copy> compose -- --profile registry --profile serve up -d --build
    ```
 
 3. Load the data (above), then run the showcase. The compose project is the deployment name

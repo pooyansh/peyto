@@ -62,8 +62,7 @@ WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 REQUEST_TIMEOUT_SECONDS = 10.0
 STACK_HELP = (
     "The peyto API is not reachable or no key is set. Bring the stack up with\n"
-    "  uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- "
-    "--profile registry --profile serve up -d --build\n"
+    "  uv run python -m showcase.launch\n"
     "then run the driver, which backfills the official forecasts:\n"
     "  uv run python -m showcase.run m5 --engines lightgbm,catboost\n"
     "and create a viewer key (printed once) with\n"
