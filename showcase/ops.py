@@ -32,11 +32,10 @@ PLUGIN = "mlf_gbm"
 _BY_H_SQL = (
     "SELECT h, count(*), sum(abs_err) / nullif(sum(abs(y)), 0), avg(abs_err)"
     " FROM forecast.backtest_cells WHERE job_id = '{job}' AND scored = 'candidate'"
-    " AND attempt = (SELECT max(attempt) FROM core.runs WHERE job_id = '{job}')"
+    " AND attempt = (SELECT attempt FROM core.runs WHERE id = '{run}')"
     " GROUP BY h ORDER BY h"
 )
 LONG_TIMEOUT_SECONDS = 1800.0  # compose cp of the data file and the peyto-load exec
-_RUN_SQL = "SELECT id FROM core.runs WHERE job_id = '{job}' ORDER BY attempt DESC LIMIT 1"
 
 
 class OpsError(RuntimeError):
@@ -68,12 +67,8 @@ class Ops(Protocol):
         """Build the base and model images of the mlforecast plugin; return the model image."""
         ...
 
-    def run_id(self, job_id: str) -> str:
-        """The ``core.runs`` id of the latest attempt of a job."""
-        ...
-
-    def backtest_by_h(self, job_id: str) -> list[HorizonRow]:
-        """The candidate's backtest accuracy per step ahead."""
+    def backtest_by_h(self, job_id: str, run_id: str) -> list[HorizonRow]:
+        """The candidate's backtest accuracy per step ahead, for the attempt that ``run_id`` is."""
         ...
 
 
@@ -189,16 +184,13 @@ class DockerOps:
         )  # fmt: skip
         return int(json.loads(done.stdout)) if done.returncode == 0 else None
 
-    def run_id(self, job_id: str) -> str:
-        """Look the run up in Postgres: the API has no job-to-run route."""
-        rows = self._psql(_RUN_SQL.format(job=uuid.UUID(job_id)))
-        if not rows:
-            raise OpsError(f"job {job_id} has no run yet")
-        return rows[0][0]
+    def backtest_by_h(self, job_id: str, run_id: str) -> list[HorizonRow]:
+        """Aggregate the stored backtest cells per ``h`` (the API only has the overall metrics).
 
-    def backtest_by_h(self, job_id: str) -> list[HorizonRow]:
-        """Aggregate the stored backtest cells per ``h`` (the API only has the overall metrics)."""
-        rows = self._psql(_BY_H_SQL.format(job=uuid.UUID(job_id)))
+        Only the attempt of run ``run_id`` counts, so cells of an earlier, retried attempt of the
+        job are left out.
+        """
+        rows = self._psql(_BY_H_SQL.format(job=uuid.UUID(job_id), run=uuid.UUID(run_id)))
         return [
             HorizonRow(h=int(h), n_cells=int(n), wape=_maybe(wape), mae=_maybe(mae))
             for h, n, wape, mae in rows

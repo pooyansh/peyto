@@ -5,6 +5,43 @@ image, backtest, promotion gate, backfilled or scheduled forecasts). M5 comes fi
 `showcase/out/` is committed: downloads, caches, Parquet files and reports stay local and are
 git-ignored.
 
+## Launch the demo
+
+Four steps, from the repository root with `uv sync` done and Docker running. Each is described in
+detail below.
+
+1. Load the data (about 130 MB download the first time, see [Load the data](#load-the-data)):
+
+   ```
+   uv run python -m showcase.data.m5 --out showcase/out/m5.parquet
+   ```
+
+2. Bring the stack up. Its data (Postgres, Feast, registry, MLflow, model runs) is kept in
+   `showcase/out/data`; pass `--data-dir` for another folder and `--down` to stop it (see
+   [Run it on the stack](#run-it-on-the-stack)):
+
+   ```
+   uv run python -m showcase.launch
+   ```
+
+3. Run the driver: it trains and gates the models and backfills the official forecasts (about
+   16 minutes on a laptop):
+
+   ```
+   uv run python -m showcase.run m5 --engines lightgbm,catboost
+   ```
+
+4. Look at the results: the written report, and the [notebook](#the-notebook), which also reads the
+   official forecasts from the API:
+
+   ```
+   uv run python -m showcase.report m5
+   uv run --with marimo --with matplotlib marimo edit showcase/notebooks/m5.py
+   ```
+
+The notebook works after step 1 alone (data exploration and a local backtest); steps 2 and 3 are
+only needed for its last section.
+
 ## M5 (Walmart unit sales), replicating it
 
 ### Prerequisites
@@ -75,15 +112,24 @@ The run needs Docker and uses the dev stack with model containers. The driver is
 fakes (`tests/unit/showcase`) and was run end to end on a laptop (`--project` is the deployment
 `name`, `peyto` unless you rename it).
 
-1. Edit `storage.data_dir` in `showcase/deploy.showcase.yaml` to an absolute path of your own
-   (for example `/Users/you/peyto-showcase-data`; no `$` or `..`; on Docker Desktop it must be a
-   shared folder). Postgres, Feast, the registry and the model runs keep their data there, so it
-   survives `down -v`.
+1. Pick the data folder. `showcase.launch` uses `showcase/out/data` (git-ignored) unless you pass
+   `--data-dir` with an absolute path (no `$`; on Docker Desktop it must be a shared folder).
+   Postgres, Feast, the registry, MLflow and the model runs keep their data in `<folder>/peyto`, so
+   it survives a restart and `down -v`.
 2. Bring the stack up, with the registry that holds the model images:
 
    ```
-   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
-     --profile registry --profile serve up -d --build
+   uv run python -m showcase.launch
+   ```
+
+   It writes `showcase/out/deploy.local.yaml` (the showcase deploy file with your folder as
+   `storage.data_dir`), renders it and runs `docker compose up -d --build` through
+   `peyto-deploy`. The equivalent by hand, after setting `storage.data_dir` in a copy of
+   `showcase/deploy.showcase.yaml`:
+
+   ```
+   uv run peyto-deploy -c <your copy> render
+   uv run peyto-deploy -c <your copy> compose -- --profile registry --profile serve up -d --build
    ```
 
 3. Load the data (above), then run the showcase. The compose project is the deployment name
@@ -118,10 +164,52 @@ fakes (`tests/unit/showcase`) and was run end to end on a laptop (`--project` is
    It writes `showcase/out/m5/report.md`: overall metrics per model, WAPE and MAE by step ahead,
    the gate verdicts with reasons, the champion history, wall times, image size and the backfills.
 
-Two things come from the database rather than the API, through `docker compose exec postgres
-psql`: the run id of a backtest job (the API has no job-to-run route, and `GET
-/v1/runs/{id}/metrics` takes a run id) and the backtest accuracy by `h` (the metrics route returns
-only the overall numbers, so the driver aggregates `forecast.backtest_cells`).
+The run id of a backtest job comes from the API (`run_id` in `GET /v1/jobs/{id}`, the newest
+attempt's run, which `GET /v1/runs/{id}/metrics` takes). The backtest accuracy by `h` comes from the
+database, through `docker compose exec postgres psql`: the metrics route returns only the overall
+numbers, so the driver aggregates `forecast.backtest_cells` for the attempt of that run.
+
+### The notebook
+
+`showcase/notebooks/m5.py` (marimo) and `showcase/notebooks/m5.ipynb` (Jupyter, committed without
+outputs) have the same four sections; the logic is in `showcase/notebooks/m5_lib.py` and the
+figures in `m5_plots.py`.
+
+* Data: reads `showcase/out/m5.parquet` (set `M5_PARQUET` for another path). If the file is
+  missing it shows the loader command and stops.
+* EDA: series count and date range, total daily units, the weekday pattern, the share of
+  zero-sales days per series, the top items, and event and SNAP days against the others (from
+  `m5_events.parquet`).
+* Experiment: a local backtest with `peyto.experiment` on an in-memory feature source, using
+  the showcase spec. It compares `seasonal_naive` with `mlf_gbm` (LightGBM) by step ahead, as WAPE
+  and MAE. The default is the 20 busiest series and 3 origins (under a minute); the marimo
+  dropdown, or `N_SERIES` and `N_ORIGINS` in the Jupyter notebook, raise it. `mlf_gbm` needs
+  LightGBM and the plugin; without them the section runs `seasonal_naive` only and says how to add
+  them.
+* Official forecasts: reads the backfilled forecasts from `GET /v1/forecasts` (header `X-API-Key`)
+  and plots mean and q10-q90 band against actuals for the three busiest series. It needs a viewer
+  key in `PEYTO_API_KEY` and, if the API is not at `http://localhost:8000`, `PEYTO_API_URL`. The
+  driver's keys are not kept, so create a viewer key (printed once):
+  `docker compose -p peyto exec -T api peyto-api create-key --principal notebook --roles viewer`.
+  If the API is unreachable or no key is set, the section prints how to bring the stack up and stops.
+
+Marimo:
+
+```
+uv run --with marimo --with matplotlib marimo edit showcase/notebooks/m5.py
+uv run --with marimo --with matplotlib python showcase/notebooks/m5.py   # headless, with asserts
+```
+
+Jupyter:
+
+```
+uv run --with jupyter --with matplotlib jupyter lab showcase/notebooks/m5.ipynb
+```
+
+To include LightGBM, add `--with lightgbm --with-editable . --with-editable
+showcase/plugins/peyto-mlforecast` to either command (the plugin depends on peyto, so peyto is
+added as editable too). Matplotlib, marimo and Jupyter are not dependencies of the project; `--with`
+installs them for that run only. Before committing `m5.ipynb`, clear its outputs.
 
 ## Plugin tests
 

@@ -1,8 +1,10 @@
 # The model showcase deployment: the dev compose stack with model containers (executor docker),
 # a persistent data directory and a bigger, isolated profile for the gradient-boosted models.
 #
-# Before use, change storage.data_dir to an absolute path of your own (no $ or ..; on Docker
-# Desktop the path must be in a shared folder). Bring the stack up with
+# The simplest way up is `uv run python -m showcase.launch`, which writes a copy with
+# storage.data_dir set to a local folder (default showcase/out/data), renders it and starts the
+# stack. To use this file directly, change storage.data_dir to an absolute path of your own (no $
+# or ..; on Docker Desktop it must be a shared folder), then run `peyto-deploy render` and
 #   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
 #     --profile registry --profile serve up -d --build
 # The local registry (profile registry) listens on 127.0.0.1:5050; the models are built into it

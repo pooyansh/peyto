@@ -136,3 +136,14 @@ def test_a_failed_recorded_job_is_resubmitted_on_resume(tmp_path: Path) -> None:
 
     assert resumed.results.models[0].backtest_job not in (None, failed)
     assert resumed.results.models[0].backtest_seconds is not None
+
+
+def test_backtest_run_id_comes_from_the_job_view(tmp_path: Path) -> None:
+    api = FakeApi()
+    results = run_m5(_session(tmp_path, api, FakeOps()), [])
+
+    job = results.models[0].backtest_job
+    assert job is not None
+    assert results.models[0].backtest_run == f"run-{job[-4:]}"
+    assert ("GET", f"/v1/jobs/{job}", {}) in api.calls
+    assert not any("core.runs" in str(call) for call in api.calls)
