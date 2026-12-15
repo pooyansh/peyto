@@ -25,7 +25,6 @@ class FakeApi:
         self.champion: int | None = None
         self.promotions: list[dict[str, Any]] = []
         self.job_state: dict[str, str] = {}  # job id -> state (default SUCCEEDED)
-        self.job_state: dict[str, str] = {}  # job id -> state (default SUCCEEDED)
 
     def wait_jobs(self, key: str, job_ids: list[str], timeout: float, what: str) -> None:
         """Every job is already done."""
@@ -36,9 +35,11 @@ class FakeApi:
         self.calls.append((method, path, kw))
         body = kw.get("json", {})
         if method == "GET" and path.startswith("/v1/jobs/"):
-            return {"state": self.job_state.get(path.rsplit("/", 1)[1], "SUCCEEDED")}
-        if method == "GET" and path.startswith("/v1/jobs/"):
-            return {"state": self.job_state.get(path.rsplit("/", 1)[1], "SUCCEEDED")}
+            job_id = path.rsplit("/", 1)[1]
+            return {
+                "state": self.job_state.get(job_id, "SUCCEEDED"),
+                "run_id": f"run-{job_id[-4:]}",
+            }
         if (method, path) == ("POST", "/v1/specs"):
             return self._register(body)
         if (method, path) == ("POST", "/v1/runs"):
@@ -112,11 +113,7 @@ class FakeOps:
             )
         ]
 
-    def run_id(self, job_id: str) -> str:
-        """A run id derived from the job."""
-        return f"run-{job_id[-4:]}"
-
-    def backtest_by_h(self, job_id: str) -> list[HorizonRow]:
+    def backtest_by_h(self, job_id: str, run_id: str) -> list[HorizonRow]:
         """Two horizons of accuracy."""
         return [
             HorizonRow(h=1, n_cells=200, wape=0.7, mae=1.0),

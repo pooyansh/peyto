@@ -210,7 +210,10 @@ def evaluate_model(session: Session, record: ModelRecord, doc: dict[str, Any]) -
 
 def _collect_backtest(session: Session, record: ModelRecord) -> None:
     assert record.backtest_job is not None
-    record.backtest_run = session.ops.run_id(record.backtest_job)
+    job = session.api.call("GET", f"/v1/jobs/{record.backtest_job}", session.keys["viewer"], (200,))
+    if not job.get("run_id"):
+        raise RuntimeError(f"backtest job {record.backtest_job} has no run id yet")
+    record.backtest_run = str(job["run_id"])
     body = session.api.call(
         "GET", f"/v1/runs/{record.backtest_run}/metrics", session.keys["viewer"], (200,)
     )
@@ -219,7 +222,7 @@ def _collect_backtest(session: Session, record: ModelRecord) -> None:
     record.champion_metrics = (
         None if champion is None else {k: float(v) for k, v in champion.items()}
     )
-    record.by_h = session.ops.backtest_by_h(record.backtest_job)
+    record.by_h = session.ops.backtest_by_h(record.backtest_job, record.backtest_run)
 
 
 def _newest_version(session: Session) -> int:
