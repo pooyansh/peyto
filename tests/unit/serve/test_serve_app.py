@@ -498,3 +498,11 @@ def test_a_stale_answer_with_a_target_is_matched_at_the_origin_it_is_made_at(env
     # 12:14 is already observed against the clock origin but still forecastable from 12:00.
     assert data["stale"] is True and data["origin"] == "2026-12-08T12:00:00Z"
     assert data["h"] == 1
+
+
+def test_openapi_declares_the_api_key_header(env: Env) -> None:
+    spec = TestClient(env.app).get("/openapi.json").json()
+
+    (scheme,) = spec["components"]["securitySchemes"].values()
+    assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "X-API-Key")
+    assert spec["paths"][URL]["post"]["security"]

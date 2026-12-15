@@ -10,7 +10,8 @@ from datetime import datetime
 from typing import Any
 
 import psycopg
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 
 from peyto.api.settings import ApiSettings
 from peyto.executor.port import ResourceProfile
@@ -29,6 +30,7 @@ __all__ = [
     "VIEWER",
     "PlacementContext",
     "Principal",
+    "api_key_scheme",
     "connect",
     "connect_kwargs",
     "get_catalog",
@@ -58,6 +60,11 @@ _SATISFIED_BY: dict[str, frozenset[str]] = {
 }
 
 API_KEY_HEADER = "X-API-Key"
+# Declares the header as a security scheme, so the OpenAPI docs offer "Authorize" and send it.
+# auto_error=False: a missing key is answered by our own 401, not FastAPI's 403.
+api_key_scheme = APIKeyHeader(
+    name=API_KEY_HEADER, auto_error=False, description="An API key from peyto-api create-key."
+)
 KEY_FORMAT = re.compile(r"pk_[0-9a-f]{64}")  # what core.create_api_key issues
 CONNECT_TIMEOUT_S = 3
 STATEMENT_TIMEOUT_MS = 10_000
@@ -88,12 +95,11 @@ def valid_key(key: str) -> bool:
     return KEY_FORMAT.fullmatch(key) is not None
 
 
-def well_formed_key(request: Request) -> str:
+def well_formed_key(key: str | None = Security(api_key_scheme)) -> str:
     """The ``X-API-Key`` header, or 401 when it is missing or cannot be an issued key.
 
     Runs before any database access, so unauthenticated junk never costs a connection.
     """
-    key = request.headers.get(API_KEY_HEADER)
     if not key or not valid_key(key):
         raise HTTPException(status_code=401, detail="missing or unknown API key")
     return key
