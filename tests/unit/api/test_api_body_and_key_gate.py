@@ -154,3 +154,13 @@ def test_a_413_carries_the_instance_header(client: TestClient) -> None:
     response = client.post("/v1/specs", content="a" * (LIMIT + 1))
     assert response.status_code == 413
     assert "x-peyto-instance" in response.headers
+
+
+def test_openapi_declares_the_api_key_header_so_docs_can_authorize(client: TestClient) -> None:
+    spec = client.get("/openapi.json").json()
+
+    schemes = spec["components"]["securitySchemes"]
+    assert {"type": "apiKey", "in": "header", "name": "X-API-Key"}.items() <= next(
+        iter(schemes.values())
+    ).items()
+    assert spec["paths"]["/v1/plugins"]["get"]["security"]

@@ -16,13 +16,14 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Security
 from psycopg_pool import ConnectionPool
 
 from peyto.api.deps import (
     API_KEY_HEADER,
     PRINCIPAL_SQL,
     Principal,
+    api_key_scheme,
     hash_key,
     principal_from_row,
     valid_key,
@@ -108,8 +109,11 @@ def lookup_principal(pool: ConnectionPool[Any], digest: bytes) -> Principal | No
     return None if row is None else principal_from_row(row)
 
 
-def get_principal(request: Request) -> Principal:
-    """Resolve ``X-API-Key`` to a principal (cached, pooled) or raise 401."""
+def get_principal(request: Request, _scheme: str | None = Security(api_key_scheme)) -> Principal:
+    """Resolve ``X-API-Key`` to a principal (cached, pooled) or raise 401.
+
+    ``_scheme`` only declares the header in the OpenAPI docs; the key is read from ``request``.
+    """
     key = request.headers.get(API_KEY_HEADER)
     principal: Principal | None = None
     if key and valid_key(key):
