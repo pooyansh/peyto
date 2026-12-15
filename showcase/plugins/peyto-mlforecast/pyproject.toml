@@ -1,0 +1,36 @@
+# Global ML forecaster (LightGBM or CatBoost through mlforecast) for the model showcase.
+# Built into its own model image, like tests/fixtures/plugins/needs_extra_dep.
+[project]
+name = "peyto-mlforecast"
+version = "0.1.0"
+description = "peyto model plugin mlf_gbm: a global gradient-boosted forecaster on mlforecast"
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "peyto",
+    "mlforecast==1.1.0",
+    "lightgbm==4.7.0",
+    "catboost==1.2.10",
+    "pandas==2.3.3",
+    "scikit-learn==1.10.0",
+]
+
+[project.entry-points."peyto.models"]
+mlf_gbm = "peyto_mlforecast:MlfGbm"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/peyto_mlforecast"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+# the repo checkout of peyto (its installed copy has no type information)
+mypy_path = "../../../src"
+
+[[tool.mypy.overrides]]
+module = ["mlforecast", "mlforecast.*", "lightgbm", "lightgbm.*", "catboost", "catboost.*"]
+ignore_missing_imports = true

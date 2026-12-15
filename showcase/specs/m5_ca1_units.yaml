@@ -1,0 +1,49 @@
+# M5 (Walmart) daily unit sales of store CA_1: the showcase's first dataset.
+# Historic data (2011-01-29 .. 2016-05-22), so there are no scheduled runs: forecasts come from
+# the backtest and from backfill runs at origins in 2016 (POST /v1/runs, one per origin).
+# Each model is a new version of this spec with a different model block; this is the benchmark.
+apiVersion: forecast.platform/v0
+kind: ForecastSpec
+metadata:
+  name: m5_ca1_units
+  owner: showcase
+data:
+  series_keys: [entity_id]
+  target: { feature_view: target_values, column: y }
+  features:
+    feast_project: forecasting
+    feature_service: target_values_v1
+    history: { feature_view: target_recent, column: y_window }
+    static: []
+    lags: { source: plugin }
+    history_window: 730
+time:
+  timezone: America/Los_Angeles
+  grid: { kind: fixed, every: 1d }
+  # A day's total is known at the next local midnight (the loader's event_timestamp); the lag
+  # must be positive, so one minute.
+  data_lag: 1m
+  runs: []
+model:
+  plugin: seasonal_naive
+  plugin_version: ">=0.1,<1"
+  params: { season_length: 7 }
+  quantiles: [0.1, 0.5, 0.9]
+  seed: 42
+horizon: { steps: 28, gap: 0 }
+backtest:
+  strategy: expanding
+  n_origins: 10
+  step: 7
+  metrics: [wape, mae]
+  breakdowns: [h]
+promotion:
+  gate:
+    metric: skill_vs_snaive
+    min: 0.0
+    # Unit sales are intermittent: the 80% interval of a count series is not expected to be
+    # calibrated, so the coverage check is off.
+    coverage_band: null
+    approval: required
+monitoring:
+  actuals: { feature_service: labels_daily_v1 }

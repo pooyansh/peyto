@@ -1,0 +1,253 @@
+{
+  "dataset": "m5",
+  "spec": "m5_ca1_units",
+  "done": {
+    "load": 0.00003354399814270437,
+    "benchmark": 0.0025863049959298223,
+    "images": 0.00002649999805726111,
+    "engine:lightgbm": 0.002307009999640286,
+    "engine:catboost": 0.0023615550016984344,
+    "backfill": 0.001726049988064915
+  },
+  "images": [
+    {
+      "plugin": "mlf_gbm",
+      "ref": "localhost:5050/peyto/models/mlf_gbm@sha256:ab",
+      "size_bytes": 943718400,
+      "build_seconds": 240.0
+    }
+  ],
+  "models": [
+    {
+      "label": "seasonal_naive",
+      "plugin": "seasonal_naive",
+      "params": {
+        "season_length": 7
+      },
+      "spec_version": 1,
+      "backtest_job": "00000000-0000-0000-0000-000000000000",
+      "backtest_run": "run-0000",
+      "train_job": "00000000-0000-0000-0000-000000000001",
+      "model_version": 1,
+      "metrics": {
+        "wape": 0.85,
+        "mae": 1.2,
+        "skill_vs_snaive": 0.0,
+        "coverage80": 0.74,
+        "n_cells": 56000.0
+      },
+      "champion_metrics": null,
+      "by_h": [
+        {
+          "h": 1,
+          "n_cells": 200,
+          "wape": 0.773,
+          "mae": 1.092
+        },
+        {
+          "h": 2,
+          "n_cells": 200,
+          "wape": 0.782,
+          "mae": 1.104
+        }
+      ],
+      "gate": {
+        "candidate_version": 1,
+        "passed": true,
+        "checks": [
+          {
+            "name": "backtest_exists",
+            "status": "passed",
+            "reason": ""
+          },
+          {
+            "name": "skill_vs_snaive",
+            "status": "passed",
+            "reason": ""
+          },
+          {
+            "name": "approval",
+            "status": "pending",
+            "reason": "approver has not signed"
+          }
+        ]
+      },
+      "verdict": "promoted",
+      "reasons": [],
+      "backtest_seconds": 180.0,
+      "train_seconds": 20.0
+    },
+    {
+      "label": "mlf_gbm/lightgbm",
+      "plugin": "mlf_gbm",
+      "params": {
+        "engine": "lightgbm",
+        "clip_min": 0.0
+      },
+      "spec_version": 2,
+      "backtest_job": "00000000-0000-0000-0000-000000000002",
+      "backtest_run": "run-0002",
+      "train_job": "00000000-0000-0000-0000-000000000003",
+      "model_version": 2,
+      "metrics": {
+        "wape": 0.78,
+        "mae": 1.1,
+        "skill_vs_snaive": 0.082,
+        "coverage80": 0.79,
+        "n_cells": 56000.0
+      },
+      "champion_metrics": null,
+      "by_h": [
+        {
+          "h": 1,
+          "n_cells": 200,
+          "wape": 0.71,
+          "mae": 1.001
+        },
+        {
+          "h": 2,
+          "n_cells": 200,
+          "wape": 0.718,
+          "mae": 1.012
+        }
+      ],
+      "gate": {
+        "candidate_version": 2,
+        "passed": true,
+        "checks": [
+          {
+            "name": "backtest_exists",
+            "status": "passed",
+            "reason": ""
+          },
+          {
+            "name": "skill_vs_snaive",
+            "status": "passed",
+            "reason": ""
+          },
+          {
+            "name": "approval",
+            "status": "pending",
+            "reason": "approver has not signed"
+          }
+        ]
+      },
+      "verdict": "promoted",
+      "reasons": [],
+      "backtest_seconds": 200.0,
+      "train_seconds": 20.0
+    },
+    {
+      "label": "mlf_gbm/catboost",
+      "plugin": "mlf_gbm",
+      "params": {
+        "engine": "catboost",
+        "clip_min": 0.0
+      },
+      "spec_version": 3,
+      "backtest_job": "00000000-0000-0000-0000-000000000004",
+      "backtest_run": "run-0004",
+      "train_job": "00000000-0000-0000-0000-000000000005",
+      "model_version": 3,
+      "metrics": {
+        "wape": 0.84,
+        "mae": 1.19,
+        "skill_vs_snaive": 0.012,
+        "coverage80": 0.77,
+        "n_cells": 56000.0
+      },
+      "champion_metrics": null,
+      "by_h": [
+        {
+          "h": 1,
+          "n_cells": 200,
+          "wape": 0.764,
+          "mae": 1.083
+        },
+        {
+          "h": 2,
+          "n_cells": 200,
+          "wape": 0.773,
+          "mae": 1.095
+        }
+      ],
+      "gate": {
+        "candidate_version": 3,
+        "passed": false,
+        "checks": [
+          {
+            "name": "backtest_exists",
+            "status": "passed",
+            "reason": ""
+          },
+          {
+            "name": "skill_vs_snaive",
+            "status": "failed",
+            "reason": "skill_vs_snaive -0.02 is below the minimum 0.0"
+          },
+          {
+            "name": "approval",
+            "status": "pending",
+            "reason": "approver has not signed"
+          }
+        ]
+      },
+      "verdict": "refused",
+      "reasons": [
+        "skill_vs_snaive -0.02 is below the minimum 0.0"
+      ],
+      "backtest_seconds": 200.0,
+      "train_seconds": 20.0
+    }
+  ],
+  "backfills": [
+    {
+      "origin": "2016-04-03T07:00:00Z",
+      "job": "00000000-0000-0000-0000-000000000006",
+      "model_version": 2,
+      "n_rows": 5600,
+      "seconds": 0.00003336300142109394
+    },
+    {
+      "origin": "2016-04-10T07:00:00Z",
+      "job": "00000000-0000-0000-0000-000000000007",
+      "model_version": 2,
+      "n_rows": 5600,
+      "seconds": 0.000024376990040764213
+    },
+    {
+      "origin": "2016-04-17T07:00:00Z",
+      "job": "00000000-0000-0000-0000-000000000008",
+      "model_version": 2,
+      "n_rows": 5600,
+      "seconds": 0.000021671003196388483
+    },
+    {
+      "origin": "2016-04-24T07:00:00Z",
+      "job": "00000000-0000-0000-0000-000000000009",
+      "model_version": 2,
+      "n_rows": 5600,
+      "seconds": 0.000021153013221919537
+    }
+  ],
+  "promotions": [
+    {
+      "kind": "promote",
+      "from_version": 1,
+      "to_version": 2,
+      "actor": "approver",
+      "reason": "showcase: mlf_gbm on lightgbm",
+      "state": "DONE",
+      "created_at": "2016-01-01T00:00:00Z"
+    },
+    {
+      "kind": "promote",
+      "from_version": null,
+      "to_version": 1,
+      "actor": "approver",
+      "reason": "first champion: the seasonal naive benchmark",
+      "state": "DONE",
+      "created_at": "2016-01-01T00:00:00Z"
+    }
+  ]
+}

@@ -27,7 +27,8 @@ import psycopg
 import pyarrow as pa
 
 from peyto.contracts import ArtifactManifest, Forecaster, ForecastInputs, ForecastOutput
-from peyto.executor import is_detachable
+from peyto.executor import CONTAINER_BACKENDS, is_detachable
+from peyto.executor.inprocess import InProcessExecutor
 from peyto.executor.port import (
     DEFAULT_PROFILE,
     LAUNCH_ID_PATTERN,
@@ -350,11 +351,12 @@ def _run_in_memory(
         check=keeper.check,
         plugins=_plugins_of(ref),
     )
-    handle = ctx.executor.start(prepared)
+    executor = ctx.executor if not ctx.executor.file_based else InProcessExecutor()
+    handle = executor.start(prepared)
     try:
-        return ctx.executor.result(handle)
+        return executor.result(handle)
     finally:
-        ctx.executor.cleanup(handle)
+        executor.cleanup(handle)
 
 
 @dataclass(frozen=True)
@@ -643,6 +645,15 @@ def _release(executor: Executor, handles: Sequence[RunHandle], run_dir: Path) ->
     shutil.rmtree(run_dir, ignore_errors=True)
 
 
+def _runs_here(ctx: WorkerContext, ref: ModelRef) -> bool:
+    """Whether a run happens in the worker's own process although its executor is file-based.
+
+    A container backend runs model images only; a model without one (a plugin the platform image
+    has, on a non-isolated profile) keeps running in the worker, as the deployment guide says.
+    """
+    return ref.image is None and ctx.executor.kind in CONTAINER_BACKENDS
+
+
 def _execute(
     ctx: WorkerContext,
     conn: psycopg.Connection[Any],
@@ -657,7 +668,7 @@ def _execute(
     """Run ``request`` on the worker's executor; the callable releases the run's files."""
     if ref.image is not None and not ctx.executor.file_based:
         ctx.executor.check_image(ref.image)  # an in-process executor refuses, it never ignores
-    if not ctx.executor.file_based:
+    if not ctx.executor.file_based or _runs_here(ctx, ref):
         return _run_in_memory(ctx, lease, keeper, ref, request, workspace), _nothing
     if request.op in ("predict", "fit_incremental") and ref.artifact is None:
         raise ValueError(f"{request.op} on a file-based executor needs the version's artifact")

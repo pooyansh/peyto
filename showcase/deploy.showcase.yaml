@@ -1,0 +1,24 @@
+# The model showcase deployment: the dev compose stack with model containers (executor docker),
+# a persistent data directory and a bigger, isolated profile for the gradient-boosted models.
+#
+# Before use, change storage.data_dir to an absolute path of your own (no $ or ..; on Docker
+# Desktop the path must be in a shared folder). Bring the stack up with
+#   uv run peyto-deploy -c showcase/deploy.showcase.yaml compose -- \
+#     --profile registry --profile serve up -d --build
+# The local registry (profile registry) listens on 127.0.0.1:5050; the models are built into it
+# by showcase.run.
+version: 1
+name: peyto
+target: compose
+secrets:
+  store: none
+sso:
+  provider: none
+storage:
+  data_dir: /Users/CHANGE-ME/peyto-showcase-data
+models:
+  executor: docker
+  allowed_repositories: [localhost:5050/peyto/models]
+  profiles:
+    default: {}
+    big: {cpu: 4, memory_mib: 8192, isolated: true}

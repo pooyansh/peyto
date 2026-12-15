@@ -20,7 +20,7 @@ from uuid import UUID
 import psycopg
 import pytest
 
-from peyto.executor.port import Detached, RunHandle
+from peyto.executor.port import Detached, ImageRef, RunHandle
 from peyto.executor.subprocess import SubprocessExecutor
 from peyto.executor.sweep import sweep_once
 from peyto.jobqueue import Lease, QueueClient
@@ -37,7 +37,9 @@ pytestmark = pytest.mark.integration
 Db = dict[str, psycopg.Connection[Any]]
 FIT_SECONDS = 12
 WAIT = 90.0
-REF = ModelRef("ar_recursive", ARRecursive.version, {}, cls=ARRecursive)
+# An image-backed ref: only those go through the (container-kind) executor, which can be adopted.
+IMAGE = ImageRef.parse(f"registry.example.com/peyto/models@sha256:{'a' * 64}")
+REF = ModelRef("ar_recursive", ARRecursive.version, {}, image=IMAGE, cls=ARRecursive)
 
 
 class SwitchKeeper:
@@ -123,6 +125,9 @@ class DetachableSubprocess(SubprocessExecutor):
 
     kind = "launcher"
     detachable = True
+
+    def check_image(self, image: ImageRef) -> None:
+        """Accepts every image, as a container backend with the image pulled would."""
 
 
 def _claim(db: Db, worker: str) -> Lease:
